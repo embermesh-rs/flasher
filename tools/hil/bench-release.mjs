@@ -42,7 +42,8 @@ export function benchKey(flasherRoot) {
  * Sign a manifest over `files` and answer fetch() for it.
  * @param {{ privateKey: import("node:crypto").KeyObject, ota: string }} key
  * @param {{ path: string, bytes: Uint8Array, kind: string, board: string|null, role: string|null,
- *   sdReq?: number[], maintProtocol?: number }[]} files
+ *   sdReq?: number[], maintProtocol?: number, bootloader?: object }[]} files
+ *   `bootloader`: the OTAFIX object of an otafix-dfu entry, as the release job writes it.
  */
 export function serveBenchRelease(key, files) {
   const sha = (b) => createHash("sha256").update(b).digest("hex");
@@ -63,6 +64,7 @@ export function serveBenchRelease(key, files) {
       role: f.role,
       ...(f.sdReq ? { dfu: { sdReq: f.sdReq } } : {}),
       ...(f.maintProtocol !== undefined ? { maintProtocol: f.maintProtocol } : {}),
+      ...(f.bootloader !== undefined ? { bootloader: f.bootloader } : {}),
     })),
   };
   const body = Buffer.from(JSON.stringify(manifest, null, 2));

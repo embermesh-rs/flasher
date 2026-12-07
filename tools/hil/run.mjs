@@ -6,6 +6,7 @@
 //   node tools/hil/run.mjs <op> --probe <probe USB serial> --board <em board> [options] (nRF54L15)
 //
 // ops:  identify | read | backup | flash | restore | erase | reset | backup-open | ctrl-ap
+//       otafix | otafix-check (nRF52840: the OTAFIX bootloader update, and its package dry run)
 // See tools/hil/README.md.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -20,7 +21,19 @@ import { installProbeUsb } from "./usb.mjs";
 import { makeUserPort } from "./userport.mjs";
 
 const FLASHER = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const OPS = ["identify", "read", "backup", "flash", "restore", "erase", "reset", "backup-open", "ctrl-ap"];
+const OPS = [
+  "identify",
+  "read",
+  "backup",
+  "flash",
+  "restore",
+  "erase",
+  "reset",
+  "backup-open",
+  "ctrl-ap",
+  "otafix",
+  "otafix-check",
+];
 const ROLE_IN_NAME = /_(companion|repeater|room_server|sensor|kiss|observer)(-ota)?\.(zip|uf2|hex)$/;
 
 const { values: a, positionals } = parseArgs({
@@ -50,6 +63,16 @@ const { values: a, positionals } = parseArgs({
     "no-reset": { type: "boolean", default: false },
     // flash: take (and discard) a backup into the session first, as the app requires for a local file
     "backup-first": { type: "boolean", default: false },
+    // otafix / otafix-check (nRF52840): the updater DFU zip (otafix-pack output), the board's
+    // wipe DFU zip, the lock that pins the updater (for the manifest's bootloader object), what
+    // to do after the wipe, and (otafix-check) an INFO_UF2.TXT to run otafixCheck against.
+    // --image is the app DFU zip to install last; --out saves the step-2 backup there.
+    updater: { type: "string" },
+    wipe: { type: "string" },
+    lock: { type: "string" },
+    after: { type: "string", default: "restore" },
+    info: { type: "string" },
+    "no-app": { type: "boolean", default: false },
   },
 });
 const op = positionals[0];
@@ -140,7 +163,7 @@ try {
   let releaseImage = null;
   if (nrf || nrf54) {
     const files = [];
-    const sdReq = (bytes) => readDfuZip(bytes).manifest.application.initPacket.softdeviceReq;
+    const sdReq = (bytes) => readDfuZip(bytes).manifest.image.initPacket.softdeviceReq;
     if (a.maint) {
       const bytes = new Uint8Array(readFileSync(a.maint));
       files.push({
@@ -153,7 +176,46 @@ try {
         maintProtocol: 1,
       });
     }
-    const imagePath = op === "flash" && a.image && !a.local ? benchPath(a.image, false) : null;
+    const otafixOp = op === "otafix" || op === "otafix-check";
+    if (otafixOp) {
+      if (!nrf) throw new Error("otafix is for nRF52840 boards");
+      if (!a.updater || !a.wipe || !a.lock) throw new Error(`${op} needs --updater, --wipe and --lock`);
+      if (!a["no-app"] && !a.image) throw new Error(`${op} needs --image <app DFU zip> or --no-app`);
+      // The manifest's bootloader object from the lock entry of this board, as release-manifest.py
+      // writes it.
+      const lock = JSON.parse(readFileSync(a.lock, "utf8"));
+      const pin = lock.entries.find((e) => e.board === board.name);
+      if (pin === undefined) throw new Error(`${a.lock} has no entry for ${board.name}`);
+      const up = new Uint8Array(readFileSync(a.updater));
+      files.push({
+        path: benchPath(a.updater, true),
+        bytes: up,
+        kind: "otafix-dfu",
+        board: board.name,
+        role: null,
+        sdReq: sdReq(up),
+        bootloader: {
+          name: lock.name,
+          version: lock.version,
+          boardId: pin.board_id,
+          softdevice: pin.softdevice,
+          upstreamUrl: pin.url,
+          upstreamSha256: pin.sha256,
+          replacesBoardIds: pin.replaces_board_ids,
+        },
+      });
+      const wb = new Uint8Array(readFileSync(a.wipe));
+      files.push({
+        path: benchPath(a.wipe, true),
+        bytes: wb,
+        kind: "wipe-dfu",
+        board: board.name,
+        role: null,
+        sdReq: sdReq(wb),
+      });
+    }
+    const imageOp = op === "flash" || (otafixOp && !a["no-app"]);
+    const imagePath = imageOp && a.image && !a.local ? benchPath(a.image, false) : null;
     if (imagePath !== null) {
       const bytes = new Uint8Array(readFileSync(a.image));
       const zip = a.image.endsWith(".zip");
@@ -330,6 +392,71 @@ try {
       ctx,
     );
     log("restore ok");
+  } else if (op === "otafix-check" || op === "otafix") {
+    const verified = async (path) =>
+      release.fetchVerified(release.manifest.files.find((f) => f.path === path));
+    const updaterImg = await verified(benchPath(a.updater, true));
+    const wipeImg = await verified(benchPath(a.wipe, true));
+    if (!["restore", "fresh"].includes(a.after)) throw new Error("--after is restore or fresh");
+    if (op === "otafix-check") {
+      // Dry run, no device: the package checks the op and the driver make before a write.
+      const { nrfZip } = await load("/src/ops/flash.ts");
+      const { startPayload, eraseWaitMs } = await load("/src/drivers/nrf52/dfu.ts");
+      const { parseInitPacket } = await load("/src/drivers/nrf52/dfupkg.ts");
+      const { otafixVerdict, otafixNotApplied } = await load("/src/ops/otafix-rules.ts");
+      const pinned = updaterImg.entry.bootloader;
+      log(`bootloader object: ${JSON.stringify(pinned)}`);
+      for (const [img, label] of [
+        [updaterImg, "otafix"],
+        [wipeImg, "wipe"],
+        ...(releaseImage ? [[releaseImage, "app"]] : []),
+      ]) {
+        const z = nrfZip(img, label);
+        const init = parseInitPacket(z.dat);
+        log(
+          `nrfZip ${label}: ${img.entry.path} ok, bin ${z.bin.length} bytes, deviceType 0x${init.deviceType.toString(16)} deviceRev ${init.deviceRev} sdReq [${init.sdReq.map((x) => `0x${x.toString(16)}`).join(",")}]`,
+        );
+        if (label === "app" && z.bin.length > board.app.len) throw new Error("app does not fit the app area");
+        const kind = label === "otafix" ? "bootloader" : "application";
+        const sp = startPayload(kind, z.bin.length);
+        log(`  START (${kind}): ${Buffer.from(sp).toString("hex")} erase wait ${eraseWaitMs(z.bin.length).toFixed(0)} ms`);
+        z.bin.fill(0);
+      }
+      if (a.info) {
+        const text = readFileSync(a.info, "utf8");
+        const v = otafixVerdict(board.name, text, pinned);
+        log(`otafixCheck(${a.info}): ${v.ok ? `ok ${JSON.stringify(v.plan)}` : `refused ${v.code}: ${v.why}`}`);
+        log(`otafixAfterCheck on the same text: ${otafixNotApplied(text, pinned) ?? "applied"}`);
+      }
+    } else {
+      const { otafixUpdate } = await load("/src/ops/otafix.ts");
+      if (a.after === "fresh" && !a.out) throw new Error("--after fresh needs --out (the backup must be saved)");
+      if (a.out) mkdirSync(a.out, { recursive: true, mode: 0o700 });
+      await otafixUpdate(
+        driver,
+        {
+          updater: updaterImg,
+          after: a.after,
+          install: a["no-app"] ? null : releaseImage,
+          wipe: wipeImg,
+          ...(a.out
+            ? {
+                passphrase: passphrase(),
+                save: async (name, bytes) => {
+                  const p = join(a.out, basename(name));
+                  log(`PICKER save "${basename(name)}" (showSaveFilePicker)`);
+                  user.prompts.push({ kind: "save", title: basename(name), answer: true });
+                  writeFileSync(p, bytes, { mode: 0o600 });
+                  log(`saved ${p} (${bytes.length} bytes)`);
+                },
+              }
+            : {}),
+        },
+        session,
+        ctx,
+      );
+      log("otafix ok");
+    }
   } else if (op === "erase") {
     await ops.erase(driver, { files: fileList("bond.bin,lfs.bin") }, session, ctx);
     log("erase ok");
