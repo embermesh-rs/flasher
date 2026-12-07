@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { formatSize, hex, regionShares, sharesToPx } from "./format";
+import {
+  espReadSeconds,
+  formatDuration,
+  formatSize,
+  hex,
+  MB,
+  regionShares,
+  sharesToPx,
+} from "./format";
 
 describe("hex / formatSize", () => {
   it("formats addresses", () => {
@@ -72,5 +80,18 @@ describe("sharesToPx", () => {
   it("copes with shares that do not sum to one", () => {
     expect(sharesToPx([1, 3], 100)).toEqual([25, 75]);
     expect(sharesToPx([0, 0], 10)).toEqual([5, 5]);
+  });
+});
+
+describe("ESP read time", () => {
+  it("is about 55 s for 8 MB at 145 KiB/s", () => {
+    expect(espReadSeconds(8 * MB)).toBe(55);
+    expect(espReadSeconds(16 * MB)).toBe(115);
+    expect(espReadSeconds(1)).toBe(5);
+  });
+  it("formats durations", () => {
+    expect(formatDuration(55)).toBe("55 s");
+    expect(formatDuration(110)).toBe("1 min 50 s");
+    expect(formatDuration(120)).toBe("2 min");
   });
 });

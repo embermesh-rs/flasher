@@ -1,7 +1,9 @@
 // Action panel: tabs and the form for each action. Rebuilt from state on every change; controls
 // carry `data-key` so focus survives the rebuild (see dom.snapshotFocus).
 import { fill, h, svgIcon, type Child } from "./dom";
+import { backupFileName } from "../backup/archive";
 import { MIN_PASSPHRASE_CODE_POINTS } from "../backup/envelope";
+import { espReadSeconds, formatDuration, formatSize } from "./format";
 import { canStart, confirmCode } from "./rules";
 import { verifyLines } from "./restore-text";
 import {
@@ -22,8 +24,20 @@ export interface ActionDeps {
   /** Merge into state without re-rendering (typing in a text field). */
   quiet(patch: Partial<UiState>): void;
   start(): void;
+  /** True while a node is connected (or, in the demo build, simulated). */
+  connected(): boolean;
+  /** The `?demo=1` build: runs are simulated and the sample-file shortcuts show. */
+  readonly demo: boolean;
+  /** Tag of the release whose manifest verified, or null while none is loaded. */
+  releaseTag(): string | null;
   /** Demo: stand-in for choosing a backup file. */
   loadSampleBackup(same: boolean, fileName: string | null): void;
+  /** Open the file picker for a backup (Restore, Recover). Must run inside the click. */
+  chooseBackup(): void;
+  /** Read the chosen backup with its passphrase and show what is in it. */
+  checkBackup(): void;
+  /** Open the file picker for an install file of the user's own. Must run inside the click. */
+  chooseLocal(): void;
   /** Copy text to the clipboard; resolves false when the browser refuses. */
   copy(text: string): Promise<boolean>;
 }
@@ -106,16 +120,28 @@ function roleTiles(
   return grid;
 }
 
-const demoKeyLabel = "em-manifest 7d1e…a40c";
-
-function verifyBox(file: string, extra?: string): HTMLElement {
+function verifyBox(file: string, tag: string | null, extra?: string): HTMLElement {
   const row = (...c: Child[]): HTMLElement =>
     h("div", {}, h("span", { class: "k", "aria-hidden": "true" }, "✓"), h("span", {}, ...c));
+  if (tag === null) {
+    return h(
+      "div",
+      { class: "verify" },
+      h(
+        "div",
+        { class: "warn" },
+        "No release manifest has been verified yet, so no file can be installed.",
+      ),
+    );
+  }
   return h(
     "div",
     { class: "verify" },
-    row("Manifest signature valid (key ", h("span", { class: "mono" }, demoKeyLabel), ")"),
-    row(h("span", { class: "mono" }, file), " SHA-256 matches the manifest"),
+    row(`Manifest of ${tag}: signature valid (pinned manifest key)`),
+    row(
+      h("span", { class: "mono" }, file),
+      " is fetched and its SHA-256 compared with the manifest before anything is written",
+    ),
     extra ? row(extra) : null,
   );
 }
@@ -199,6 +225,63 @@ function passphraseFields(deps: ActionDeps, s: UiState, refreshGo: () => void): 
   );
 }
 
+/** How long the two whole-flash reads of a backup take on an ESP32-S3. */
+function readTime(bytes: number): string {
+  const once = espReadSeconds(bytes);
+  return `Reads at about 145 KiB/s: about ${formatDuration(once)} per ${formatSize(bytes)}, read twice (about ${formatDuration(2 * once)})`;
+}
+
+function localFileBox(s: UiState, deps: ActionDeps): HTMLElement {
+  const choose = h(
+    "button",
+    { type: "button", class: "btn", "data-key": "choose-local" },
+    s.local === null ? "Choose a firmware file" : "Choose another file",
+  );
+  choose.addEventListener("click", () => {
+    deps.chooseLocal();
+  });
+  const ack = h("input", {
+    type: "checkbox",
+    id: "local-ack",
+    checked: s.localAck,
+    "data-key": "local-ack",
+  });
+  ack.addEventListener("change", () => {
+    deps.update({ localAck: ack.checked });
+  });
+  return h(
+    "div",
+    { class: "field" },
+    h("span", { class: "lbl" }, "Your file"),
+    h("div", { class: "row" }, choose),
+    s.local === null
+      ? null
+      : h(
+          "div",
+          { class: "verify spaced" },
+          h(
+            "div",
+            {},
+            h("span", { class: "mute" }, "File"),
+            h("span", { class: "mono" }, s.local.name),
+            ` · ${formatSize(s.local.bytes.length)} · `,
+            h("span", { class: "badge b-bad" }, "Unverified"),
+          ),
+        ),
+    h(
+      "div",
+      { class: "warn danger" },
+      "This file is not from a signed release. Nobody has checked it. It can stop the node from working or expose its keys. The flasher still checks that it fits this board, and asks again before it writes.",
+      h(
+        "label",
+        { class: "inline", for: "local-ack" },
+        ack,
+        " I understand this file is not verified and I accept the risk",
+      ),
+    ),
+  );
+}
+
 export function renderActionPanel(
   host: HTMLElement,
   board: UiBoard | null,
@@ -222,6 +305,8 @@ export function renderActionPanel(
   const role = s.role ?? board.defaultRole;
   const file = board.images[role] ?? "no image in this release";
   const nrf52 = board.chip === "nRF52840";
+  const esp = board.chip === "ESP32-S3";
+  const flashBytes = board.regions[board.regions.length - 1]?.end ?? 0;
   const hasExt = board.ext !== null;
   let goLabel = "";
   let goClass = "btn primary";
@@ -231,7 +316,9 @@ export function renderActionPanel(
   // Disabled state of the primary button is recomputed on typing without a rebuild.
   const go = h("button", { type: "button", class: goClass, "data-key": "go" });
   const refreshGo = (): void => {
-    go.disabled = !canStart(board, deps.getState());
+    const st = deps.getState();
+    go.disabled =
+      !deps.connected() || !canStart(board, st) || (st.tab === "bootloader" && !deps.demo);
   };
 
   if (tab === "install") {
@@ -247,20 +334,53 @@ export function renderActionPanel(
               : "Written over SWD with read-back verify."
         }`,
       ),
-      board.roles.length === 0
-        ? h(
-            "div",
-            { class: "warn" },
-            "No firmware mirrored in this build, so there is nothing to install. Back up, restore and erase still work.",
-          )
+      deps.demo
+        ? null
         : h(
             "div",
             { class: "field" },
-            h("span", { class: "lbl", id: "role-l" }, "Role"),
-            roleTiles("role", "role-l", board.roles, role, false, (r) => {
-              if (r !== "none") deps.update({ role: r });
-            }),
+            h("span", { class: "lbl", id: "src-l" }, "Firmware"),
+            h(
+              "div",
+              { class: "opts", role: "radiogroup", "aria-labelledby": "src-l" },
+              radio(
+                "src",
+                "release",
+                s.src === "release",
+                "A signed EmberMesh release",
+                "Checked against the signed manifest",
+                () => {
+                  deps.update({ src: "release" });
+                },
+              ),
+              radio(
+                "src",
+                "local",
+                s.src === "local",
+                "A file from my computer",
+                "Unverified: nobody has checked it",
+                () => {
+                  deps.update({ src: "local" });
+                },
+              ),
+            ),
           ),
+      s.src === "local" && !deps.demo
+        ? localFileBox(s, deps)
+        : board.roles.length === 0
+          ? h(
+              "div",
+              { class: "warn" },
+              "No firmware mirrored in this build, so there is nothing to install. Back up, restore and erase still work.",
+            )
+          : h(
+              "div",
+              { class: "field" },
+              h("span", { class: "lbl", id: "role-l" }, "Role"),
+              roleTiles("role", "role-l", board.roles, role, false, (r) => {
+                if (r !== "none") deps.update({ role: r });
+              }),
+            ),
       h(
         "div",
         { class: "field" },
@@ -290,13 +410,16 @@ export function renderActionPanel(
           ),
         ),
       ),
-      verifyBox(
-        file,
-        board.chip === "ESP32-S3"
-          ? `Ed25519 OTA header: board ${board.id}, role ${role}`
-          : undefined,
-      ),
-      /^(Zeph|Mesh)/.test(board.firmware)
+      s.src === "local" && !deps.demo
+        ? null
+        : verifyBox(
+            file,
+            deps.releaseTag(),
+            board.chip === "ESP32-S3"
+              ? `The OTA package's signed header is checked for board ${board.id}, role ${role}`
+              : undefined,
+          ),
+      /^(Zeph|Mesh|Other firmware)/.test(board.firmware)
         ? h(
             "div",
             { class: "warn" },
@@ -314,13 +437,15 @@ export function renderActionPanel(
           ),
     );
     goLabel =
-      board.status === "soon" || board.roles.length === 0
-        ? "No release for this board yet"
-        : `Install ${role.replace("_", " ")}`;
+      s.src === "local" && !deps.demo
+        ? "Install this file (unverified)"
+        : board.status === "soon" || board.roles.length === 0
+          ? "No release for this board yet"
+          : `Install ${role.replace("_", " ")}`;
   }
 
   if (tab === "backup") {
-    const name = `${board.id}-${board.deviceId.replace(/[^0-9A-Za-z]/g, "").slice(-6)}-2026-12-01.embackup`;
+    const name = backupFileName(board.id, board.deviceId, new Date(), s.enc);
     body.push(
       h(
         "p",
@@ -352,21 +477,12 @@ export function renderActionPanel(
       backupBox(board, s.lastBk, name, deps),
     );
     goLabel = "Back up and save";
-    goText = `About ${board.chip === "ESP32-S3" ? "1 minute" : "2 minutes"}`;
+    goText = esp ? readTime(flashBytes) : "About 2 minutes";
   }
 
-  if (tab === "restore") {
+  if (tab === "restore" || tab === "recover") {
     const bk = s.bk;
-    const pickFile = h("input", {
-      type: "file",
-      accept: ".embackup",
-      class: "sr-only",
-      tabindex: "-1",
-      "aria-hidden": "true",
-    });
-    pickFile.addEventListener("change", () => {
-      deps.loadSampleBackup(true, pickFile.files?.[0]?.name ?? null);
-    });
+    const recovering = tab === "recover";
     const drop = h(
       "button",
       { type: "button", class: bk ? "drop has" : "drop", "data-key": "drop" },
@@ -374,24 +490,20 @@ export function renderActionPanel(
         ? [
             h("b", { class: "mono" }, bk.name),
             h("br"),
-            `Taken 2026-11-28 from ${bk.from} · ${bk.content} · `,
-            h(
-              "span",
-              { class: bk.same ? "badge b-ok" : "badge b-bad" },
-              bk.same ? "Same node" : "Another node",
-            ),
+            bk.parsed === undefined ? "Not read yet" : `From ${bk.from} · ${bk.content} · `,
+            bk.parsed === undefined
+              ? null
+              : h(
+                  "span",
+                  { class: bk.same ? "badge b-ok" : "badge b-bad" },
+                  bk.same ? "Same node" : "Another node",
+                ),
           ]
-        : ["Drop a .embackup file here, or click to pick one"]),
+        : [deps.demo ? "Pick a sample file below" : "Choose a .embackup file"]),
     );
     drop.addEventListener("click", () => {
-      pickFile.click();
-    });
-    drop.addEventListener("dragover", (e) => {
-      e.preventDefault();
-    });
-    drop.addEventListener("drop", (e) => {
-      e.preventDefault();
-      deps.loadSampleBackup(true, e.dataTransfer?.files[0]?.name ?? null);
+      if (deps.demo) deps.loadSampleBackup(true, null);
+      else deps.chooseBackup();
     });
     const sample = (label: string, same: boolean): HTMLElement => {
       const b = h(
@@ -404,22 +516,72 @@ export function renderActionPanel(
       });
       return b;
     };
+    let unlock: HTMLElement | null = null;
+    if (bk?.encrypted === true && !deps.demo) {
+      const pass = h("input", {
+        type: "password",
+        id: "rpass",
+        autocomplete: "current-password",
+        value: s.rpass,
+        "data-key": "rpass",
+      });
+      const check = h(
+        "button",
+        { type: "button", class: "btn", "data-key": "check-backup" },
+        bk.parsed === undefined ? "Open the backup" : "Open again",
+      );
+      pass.addEventListener("input", () => {
+        deps.quiet({ rpass: pass.value });
+      });
+      pass.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          deps.quiet({ rpass: pass.value });
+          deps.checkBackup();
+        }
+      });
+      check.addEventListener("click", () => {
+        deps.quiet({ rpass: pass.value });
+        deps.checkBackup();
+      });
+      unlock = h(
+        "div",
+        { class: "field" },
+        h("label", { for: "rpass" }, "Passphrase of this backup"),
+        h("div", { class: "row" }, pass, check),
+      );
+    } else if (bk !== null && bk.encrypted === false && bk.parsed === undefined && !deps.demo) {
+      const check = h(
+        "button",
+        { type: "button", class: "btn", "data-key": "check-backup" },
+        "Open the backup",
+      );
+      check.addEventListener("click", () => {
+        deps.checkBackup();
+      });
+      unlock = h("div", { class: "row" }, check);
+    }
     body.push(
       h(
         "p",
         { class: "lead" },
-        "Put a backup back on the node it came from. A safety backup of the node as it is now is taken first.",
+        recovering
+          ? "For a node that will not start: the whole chip is erased, then this node's own full backup is written back. What is on the node now is not saved first."
+          : "Put a backup back on the node it came from. A safety backup of the node as it is now is taken first.",
       ),
       drop,
-      pickFile,
-      h(
-        "div",
-        { class: "row sample" },
-        "Sample files: ",
-        sample("this node", true),
-        sample("another node", false),
-      ),
-      bk
+      deps.demo
+        ? h(
+            "div",
+            { class: "row sample" },
+            "Sample files: ",
+            sample("this node", true),
+            sample("another node", false),
+          )
+        : null,
+      unlock,
+      s.bkError === null ? null : h("div", { class: "warn danger", role: "alert" }, s.bkError),
+      bk && !recovering && bk.parsed !== undefined
         ? h(
             "div",
             { class: "field" },
@@ -427,39 +589,50 @@ export function renderActionPanel(
             h(
               "div",
               { class: "opts", role: "radiogroup", "aria-labelledby": "full-l" },
-              radio("full", "1", bk.full, "Everything", "App and data, as backed up", () => {
-                deps.update({ bk: { ...bk, full: true } });
-              }),
+              radio(
+                "full",
+                "1",
+                bk.full,
+                "Everything",
+                esp ? "The whole flash, as backed up" : "App and data, as backed up",
+                () => {
+                  deps.update({ bk: { ...bk, full: true } });
+                },
+              ),
               radio("full", "0", !bk.full, "Data only", "Keep the app running now", () => {
                 deps.update({ bk: { ...bk, full: false } });
               }),
             ),
           )
         : null,
-      bk && !bk.same
+      bk && bk.parsed !== undefined && !bk.same
         ? h(
             "div",
             { class: "warn danger" },
             "This backup is from node ",
             h("span", { class: "mono" }, bk.from),
-            ". Restoring it here gives two nodes the same identity. ",
-            (() => {
-              const c = h("input", {
-                type: "checkbox",
-                id: "clone",
-                checked: s.clone,
-                "data-key": "clone",
-              });
-              c.addEventListener("change", () => {
-                deps.update({ clone: c.checked });
-              });
-              return h(
-                "label",
-                { class: "inline", for: "clone" },
-                c,
-                " I mean to clone this identity",
-              );
-            })(),
+            recovering
+              ? ". Recover only restores a node's own backup, so it cannot be used here."
+              : ". Restoring it here gives two nodes the same identity. ",
+            recovering
+              ? null
+              : (() => {
+                  const c = h("input", {
+                    type: "checkbox",
+                    id: "clone",
+                    checked: s.clone,
+                    "data-key": "clone",
+                  });
+                  c.addEventListener("change", () => {
+                    deps.update({ clone: c.checked });
+                  });
+                  return h(
+                    "label",
+                    { class: "inline", for: "clone" },
+                    c,
+                    " I mean to clone this identity",
+                  );
+                })(),
           )
         : null,
       bk
@@ -474,16 +647,20 @@ export function renderActionPanel(
                 h("span", {}, l.text),
               ),
             ),
-            h(
-              "div",
-              {},
-              h("span", { class: "k", "aria-hidden": "true" }, "✓"),
-              h("span", {}, `Board in backup matches: ${board.name}`),
-            ),
+            bk.parsed === undefined
+              ? null
+              : h(
+                  "div",
+                  {},
+                  h("span", { class: "k", "aria-hidden": "true" }, "✓"),
+                  h("span", {}, `Board in backup matches: ${board.name}`),
+                ),
           )
         : null,
     );
-    goLabel = "Restore";
+    goLabel = recovering ? "Erase the chip and recover" : "Restore";
+    if (recovering) goClass = "btn red";
+    if (esp) goText = readTime(flashBytes);
   }
 
   if (tab === "erase") {
@@ -535,6 +712,22 @@ export function renderActionPanel(
         ),
       ),
       h("div", { class: "warn danger" }, "This cannot be undone without a backup."),
+      deps.demo
+        ? null
+        : h(
+            "div",
+            { class: "field" },
+            checkbox(
+              "save-safety",
+              s.saveSafety,
+              "Also offer to save the safety backup as a file",
+              "A backup is always taken first and held in this tab. This keeps an encrypted copy on your computer.",
+              (c) => {
+                deps.update({ saveSafety: c });
+              },
+            ),
+          ),
+      s.saveSafety && !deps.demo ? passphraseFields(deps, s, refreshGo) : null,
       h(
         "div",
         { class: "field" },
@@ -556,6 +749,15 @@ export function renderActionPanel(
     const none = s.blFw === "none";
     const after = none ? "fresh" : s.blAfter;
     const current = board.otafix === "current";
+    if (!deps.demo) {
+      body.push(
+        h(
+          "div",
+          { class: "warn" },
+          "The bootloader update is not available in this build yet. Nothing here touches the node.",
+        ),
+      );
+    }
     body.push(
       h(
         "p",
@@ -723,6 +925,7 @@ export function renderActionPanel(
           { class: "row" },
           go,
           goText === null ? null : h("span", { class: "hint" }, goText),
+          deps.connected() ? null : h("span", { class: "hint" }, "Connect the node first"),
         ),
       ),
     ),

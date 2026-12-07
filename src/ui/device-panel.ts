@@ -4,9 +4,31 @@ import type { FlashMap } from "./flashmap";
 import { boardTag, type Picker } from "./picker";
 import type { UiBoard } from "./state";
 
+/** One line of the facts list. */
+export interface Fact {
+  label: string;
+  value: string;
+  mono?: boolean;
+  badge?: string;
+}
+
+/** Where the connection to the chosen board stands, and what is known about the node. */
+export interface ConnectionView {
+  status: "disconnected" | "connecting" | "connected";
+  /** Why the last connect failed, if it did. */
+  error: string | null;
+  facts: readonly Fact[];
+  /** A write ran since the facts were read. */
+  stale: boolean;
+  /** Set in the `?demo=1` build: the node is simulated. */
+  simulated: boolean;
+}
+
 export interface DevicePanelDeps {
   picker: Picker;
   map: FlashMap;
+  connection: ConnectionView;
+  onConnect(): void;
   onDisconnect(): void;
 }
 
@@ -40,6 +62,21 @@ export function renderDevicePanel(
     return;
   }
   const tag = boardTag(board);
+  const c = deps.connection;
+  const connected = c.status === "connected";
+  const connect = h(
+    "button",
+    {
+      type: "button",
+      class: "btn primary",
+      "data-key": "connect",
+      disabled: c.status === "connecting",
+    },
+    c.status === "connecting" ? "Connecting" : "Connect",
+  );
+  connect.addEventListener("click", () => {
+    deps.onConnect();
+  });
   const disconnect = h(
     "button",
     { type: "button", class: "btn", "data-key": "disconnect" },
@@ -60,31 +97,45 @@ export function renderDevicePanel(
         h("h2", { id: "device-h", tabindex: "-1" }, board.name),
         h("div", { class: "lead tight" }, board.via),
       ),
+      c.simulated
+        ? h("span", { class: "badge b-warn" }, "Simulated node")
+        : h(
+            "span",
+            { class: connected ? "badge b-ok" : "badge b-warn", role: "status" },
+            connected ? "Connected" : c.status === "connecting" ? "Connecting" : "Not connected",
+          ),
     ),
-    h("div", { class: "row mt-12" }, deps.picker.element, disconnect),
+    h("div", { class: "row mt-12" }, deps.picker.element, connected ? disconnect : connect),
+    c.error === null ? null : h("div", { class: "warn danger mt-14", role: "alert" }, c.error),
+    c.status === "disconnected" && c.error === null
+      ? h(
+          "p",
+          { class: "small-note" },
+          "Connect reads the node and shows what it is running. Nothing is written until you choose an action and confirm it.",
+        )
+      : null,
+    c.stale
+      ? h(
+          "div",
+          { class: "warn mt-14", role: "status" },
+          "The node was written to since these facts were read. Disconnect and connect again to refresh them.",
+        )
+      : null,
     h(
       "dl",
       { class: "facts" },
-      h("dt", {}, board.idKind),
-      h("dd", { class: "mono" }, board.deviceId),
-      h("dt", {}, "Running"),
-      h("dd", {}, board.firmware),
-      h("dt", {}, "Bootloader"),
-      h(
-        "dd",
-        {},
-        board.bootloader,
-        board.otafix === "stock" ? " " : null,
-        board.otafix === "stock" ? h("span", { class: "badge b-warn" }, "Update suggested") : null,
-      ),
-      h("dt", {}, "Flash"),
-      h(
-        "dd",
-        {},
-        board.flash,
-        tag === "" ? null : " ",
-        tag === "" ? null : h("span", { class: "badge b-warn" }, tag),
-      ),
+      ...c.facts.flatMap((f) => [
+        h("dt", {}, f.label),
+        h(
+          "dd",
+          f.mono === true ? { class: "mono" } : {},
+          f.value,
+          f.badge === undefined ? null : " ",
+          f.badge === undefined ? null : h("span", { class: "badge b-warn" }, f.badge),
+          f.label === "Flash" && tag !== "" ? " " : null,
+          f.label === "Flash" && tag !== "" ? h("span", { class: "badge b-warn" }, tag) : null,
+        ),
+      ]),
     ),
     board.status === "dev"
       ? h(

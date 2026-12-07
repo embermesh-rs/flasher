@@ -65,7 +65,9 @@ export function toUiBoard(b: BoardInfo): UiBoard | null {
   const tabs: TabId[] =
     b.chip === "nRF52840"
       ? ["install", "backup", "restore", "erase", "bootloader"]
-      : ["install", "backup", "restore", "erase"];
+      : b.chip === "ESP32-S3"
+        ? ["install", "backup", "restore", "erase", "recover"]
+        : ["install", "backup", "restore", "erase"];
   return {
     id: b.name,
     name: ui.name,

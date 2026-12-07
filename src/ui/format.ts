@@ -76,3 +76,19 @@ export function sharesToPx(shares: readonly number[], widthPx: number): number[]
   }
   return px;
 }
+
+/** Measured speed of an ESP32-S3 whole-flash read over USB-Serial/JTAG. */
+export const ESP_READ_BYTES_PER_SECOND = 145 * KB;
+
+/** Seconds to read `bytes` once at the measured ESP speed, rounded to the nearest 5 s. */
+export function espReadSeconds(bytes: number): number {
+  return Math.max(5, Math.round(bytes / ESP_READ_BYTES_PER_SECOND / 5) * 5);
+}
+
+/** "55 s", "1 min 50 s", "2 min". */
+export function formatDuration(seconds: number): string {
+  if (seconds < 60) return `${String(seconds)} s`;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return s === 0 ? `${String(m)} min` : `${String(m)} min ${String(s)} s`;
+}

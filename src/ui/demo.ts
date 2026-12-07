@@ -1,19 +1,14 @@
 // SIMULATED RUNS. Nothing here touches a device.
 //
 // Boards, regions and releases are the real catalog's (src/catalog). What is simulated is the
-// device itself (its id, running firmware and bootloader) and what a run does; the drivers and
-// src/ops replace both, and this file goes away with them.
+// device itself (its id, running firmware and bootloader) and what a run does. Loaded only by
+// `?demo=1` (screenshots); it imports no driver and no operation, so it cannot reach a device.
 import type { UserPort } from "../drivers/types";
 import { UserCancelledError } from "./userport";
 import { confirmCode } from "./rules";
 import type { RunView } from "./run-log";
 import type { SavedBackup, TabId, UiBoard, UiState } from "./state";
 import { TAB_NAMES } from "./state";
-
-export const DEMO_NOTICE =
-  "Demo runs: boards and releases are real, but no device is touched. The connected node and the progress below are simulated.";
-
-export const DEMO_BUILD = "demo";
 
 /** Boards whose simulated bootloader is the stock one (an OTAFIX update is suggested). */
 const STOCK_BOOTLOADER: readonly string[] = ["lilygo-techo", "rak3401-1w"];
@@ -97,6 +92,14 @@ function plan(b: UiBoard, tab: TabId, s: UiState): PlanStep[] {
       add("Read back: all blank", 4);
       if (nrf) add("Put the app back", 8);
       add("Restart", 3);
+      break;
+    case "recover":
+      add("Check board identity", 3);
+      add("Verify backup file", 3);
+      add("Erase the whole chip", 8);
+      add("Write full.bin, changed sectors only", 14);
+      add("Read back and compare SHA-256", 12);
+      add("Restart", 4);
       break;
     case "bootloader":
       add("Check board identity and Board-ID", 3);

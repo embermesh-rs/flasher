@@ -1,7 +1,7 @@
 // UI state and the shapes the panels share.
 import type { Chip } from "../wasm/types";
 
-export type TabId = "install" | "backup" | "restore" | "erase" | "bootloader";
+export type TabId = "install" | "backup" | "restore" | "erase" | "bootloader" | "recover";
 export type RoleId = "companion" | "repeater" | "room_server" | "sensor" | "kiss" | "observer";
 export type RegionKind = "sys" | "app" | "data" | "boot" | "free";
 export type Op = "read" | "write" | "erase";
@@ -52,8 +52,18 @@ export interface RestoreFile {
   same: boolean;
   full: boolean;
   content: string;
-  /** What parseBackup reported; absent until the file has been parsed (demo samples). */
+  /** What parseBackup reported; absent until the file has been parsed. */
   parsed?: { unencrypted: boolean; warning: string | null };
+  /** The file's bytes, as picked (real runs only). Parsed again by the operation itself. */
+  bytes?: Uint8Array;
+  /** True when the file starts with the encrypted-envelope magic: it needs a passphrase. */
+  encrypted?: boolean;
+}
+
+/** A firmware file the user picked from their computer. Never verified. */
+export interface LocalFile {
+  name: string;
+  bytes: Uint8Array;
 }
 
 export interface SavedBackup {
@@ -88,6 +98,17 @@ export interface UiState {
   blSave: boolean;
   lastBk: SavedBackup | null;
   running: boolean;
+  /** Install from the signed release, or from a file of the user's own (unverified). */
+  src: "release" | "local";
+  local: LocalFile | null;
+  /** The user ticked the box that says the local file is not verified. */
+  localAck: boolean;
+  /** Passphrase of the backup file being opened (Restore, Recover). */
+  rpass: string;
+  /** Why the chosen backup file could not be opened (wrong passphrase, wrong board, ...). */
+  bkError: string | null;
+  /** Erase: also offer to save the safety backup as an encrypted file. */
+  saveSafety: boolean;
 }
 
 export function initialState(boardId: string | null): UiState {
@@ -108,6 +129,12 @@ export function initialState(boardId: string | null): UiState {
     blSave: true,
     lastBk: null,
     running: false,
+    src: "release",
+    local: null,
+    localAck: false,
+    rpass: "",
+    bkError: null,
+    saveSafety: false,
   };
 }
 
@@ -117,6 +144,7 @@ export const TAB_NAMES: Record<TabId, string> = {
   restore: "Restore",
   erase: "Erase",
   bootloader: "Bootloader",
+  recover: "Recover",
 };
 
 export const ROLE_NAMES: Record<RoleId | "none", string> = {
