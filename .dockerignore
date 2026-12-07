@@ -1,0 +1,12 @@
+.git
+.github
+.env
+.env.*
+node_modules
+dist
+coverage
+*.log
+.DS_Store
+test
+deploy
+!deploy/Caddyfile
