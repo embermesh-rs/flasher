@@ -7,6 +7,10 @@ import { newSession } from "../ops/session";
 import type { SessionBackup } from "../ops/types";
 import { runAction, runTitle, type ActionInput, type Ops } from "./actions";
 import { initialState, type UiBoard, type UiState } from "./state";
+import { setOtafixEnabled } from "../catalog/policy";
+
+// OTAFIX is switched off in the shipped site; these tests cover the flow itself.
+setOtafixEnabled(true);
 
 function entry(kind: string, role: string, board = "xiao-esp32s3"): ManifestFile {
   return { path: `${board}-${role}.${kind}`, size: 1, sha256: "0".repeat(64), kind, board, role };
