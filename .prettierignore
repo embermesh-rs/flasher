@@ -4,3 +4,4 @@ public/firmware
 vendor
 src/generated
 package-lock.json
+tools/hil
