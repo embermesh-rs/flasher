@@ -27,7 +27,7 @@ function buildBar(
 ): Bar {
   const shares = regionShares(regions.map((r) => r.end - r.start));
   const segs = regions.map((r, i) => {
-    const op = ops[ext ? EXT_KEY : r.name];
+    const op = ops[ext ? EXT_KEY : r.id];
     const size = formatSize(r.end - r.start);
     const seg = h(
       "div",

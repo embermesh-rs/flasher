@@ -7,7 +7,9 @@ if (root === null) {
   throw new Error("missing #app element");
 }
 if ("serial" in navigator) {
-  mountApp(root);
+  mountApp(root).catch((e: unknown) => {
+    console.error(e);
+  });
 } else {
   mountUnsupported(root);
 }
