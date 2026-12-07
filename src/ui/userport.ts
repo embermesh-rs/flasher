@@ -269,29 +269,50 @@ export function createUserPort(): UserPortUi {
         stepTitle(3, steps),
         (api) => {
           api.body.append(...paragraphs(req.purpose));
-          const choose = button("Choose folder…", "btn primary");
+          // Chrome refuses folders where Linux mounts removable drives ("This folder contains
+          // system files"), so on Linux picking the two files is the way that works.
+          const linux = isLinux();
+          if (linux) {
+            api.body.append(
+              h(
+                "p",
+                {},
+                "On Linux, Chrome won't open the drive as a folder. Open the drive and choose its two files, INFO_UF2.TXT and CURRENT.UF2, together.",
+              ),
+            );
+          }
+          const folder = button("Choose folder…", linux ? "btn" : "btn primary");
+          const files = button("Choose the two files…", linux ? "btn primary" : "btn");
           const cancel = button("Cancel");
           cancel.addEventListener("click", () => {
             cancelByRejecting(api);
           });
-          choose.addEventListener("click", () => {
-            choose.disabled = true;
+          const pick = (mode: "folder" | "files", self: HTMLButtonElement): void => {
+            folder.disabled = true;
+            files.disabled = true;
             api.setError("");
             // fsa.pickDrive() opens the picker synchronously (before its first await), so it
             // runs inside this click's user gesture. It also owns the size caps.
-            void pickDrive().then(
-              (files) => {
-                api.resolve(files);
+            void pickDrive(mode).then(
+              (got) => {
+                api.resolve(got);
               },
               (e: unknown) => {
-                choose.disabled = false;
+                folder.disabled = false;
+                files.disabled = false;
                 api.setError(driveMessage(e));
-                choose.focus();
+                self.focus();
               },
             );
+          };
+          folder.addEventListener("click", () => {
+            pick("folder", folder);
           });
-          api.footer.append(cancel, choose);
-          return choose;
+          files.addEventListener("click", () => {
+            pick("files", files);
+          });
+          api.footer.append(cancel, linux ? folder : files, linux ? files : folder);
+          return linux ? files : folder;
         },
         cancelByRejecting,
       );
@@ -382,14 +403,19 @@ export function createUserPort(): UserPortUi {
 
 function driveMessage(e: unknown): string {
   if (e instanceof FsaError) {
-    if (e.code === "E_CANCELLED") return "No folder was chosen. Choose again, or cancel.";
+    if (e.code === "E_CANCELLED") return "Nothing was chosen. Choose again, or cancel.";
+    if (e.code === "E_DRIVE_FILES" && e.message.startsWith("Select both")) {
+      return "Choose both files from the drive together: INFO_UF2.TXT and CURRENT.UF2.";
+    }
     if (e.code === "E_FILE_TOO_BIG") {
       return `${e.message} This is not the bootloader drive.`;
     }
     return "That folder is not the bootloader drive: INFO_UF2.TXT or CURRENT.UF2 is missing.";
   }
   if (e instanceof DOMException) {
-    if (e.name === "AbortError") return "No folder was chosen. Choose again, or cancel.";
+    if (e.name === "AbortError") {
+      return "Nothing was chosen. If Chrome said the folder contains system files, use Choose the two files instead.";
+    }
     if (e.name === "NotFoundError") {
       return "That folder is not the bootloader drive: INFO_UF2.TXT or CURRENT.UF2 is missing.";
     }
@@ -398,4 +424,11 @@ function driveMessage(e: unknown): string {
     }
   }
   return e instanceof Error ? e.message : "The drive could not be read.";
+}
+
+/** Whether the browser runs on Linux, where Chrome blocks folder access under the removable-media mounts. */
+function isLinux(): boolean {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const platform = nav.userAgentData?.platform ?? nav.platform;
+  return /linux/i.test(platform) && !/android/i.test(nav.userAgent);
 }
