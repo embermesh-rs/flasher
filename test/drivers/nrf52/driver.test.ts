@@ -1,0 +1,533 @@
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import type { VerifiedImage } from "../../../src/catalog/manifest";
+import { Nrf52, type Nrf52Options, type Nrf52Tools } from "../../../src/drivers/nrf52/driver";
+import { parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
+import { DeviceError, type DeviceState, type RunCtx } from "../../../src/drivers/types";
+import type { BoardInfo } from "../../../src/wasm/types";
+import * as em from "../../../vendor/em-web/em_web.js";
+import { loadEm } from "../../load-em";
+import { verified } from "../../ops/verified";
+import { asSerial } from "../../transport/fake-serial";
+import { DEVICE_HEX, FakeBoard, dfuZip, type BoardOptions } from "./fake-nrf";
+
+vi.mock("../../../src/config/keys", async () => (await import("../../ops/keys-mock")).mock);
+
+beforeAll(() => {
+  loadEm();
+});
+
+function boardInfo(name: string): BoardInfo {
+  const b = em.boards().find((x) => x.name === name);
+  if (b === undefined) throw new Error(`no ${name}`);
+  return b;
+}
+
+const RAK = "rak3401-1w";
+const XIAO = "xiao-nrf52840";
+const RAK_BOOT = { bootVid: 0x239a, bootPid: 0x00b3 };
+const XIAO_BOOT = { bootVid: 0x2886, bootPid: 0x0044 };
+const XIAO_INFO =
+  "UF2 Bootloader 0.6.1 lib/nrfx (v2.0.0)\nModel: Seeed XIAO nRF52840\nBoard-ID: Seeed_XIAO_nRF52840\n";
+
+const OPTS = (b: FakeBoard): Nrf52Options => ({
+  serial: asSerial(b.serial),
+  dfuTiming: {
+    ackTimeoutMs: 40,
+    startAckTimeoutMs: 40,
+    pageWriteMs: 0,
+    pageEraseMs: 0,
+    minEraseWaitMs: 0,
+  },
+  maintTimeouts: { replyMs: 150, writeMs: 150, extShaMs: 400, tries: 3, gapMs: 5 },
+  touch: { holdMs: 0, settleMs: 0 },
+  portGraceMs: 60,
+  goneMs: 60,
+});
+
+async function maintTool(fb: FakeBoard, board = fb.board.name): Promise<Nrf52Tools> {
+  const [img] = await verified([
+    {
+      path: `tools/${board}_maint-ota.zip`,
+      bytes: dfuZip(fb.maintBin),
+      kind: "maint-dfu",
+      board,
+      role: null,
+    },
+  ]);
+  if (!img) throw new Error("no image");
+  return { maint: () => Promise.resolve(img) };
+}
+
+async function setup(
+  name = RAK,
+  o: Partial<BoardOptions> = {},
+): Promise<{ fb: FakeBoard; d: Nrf52; ctx: RunCtx; t: ReturnType<FakeBoard["ctx"]> }> {
+  const fb = new FakeBoard(boardInfo(name), { ...(name === XIAO ? XIAO_BOOT : RAK_BOOT), ...o });
+  if (name === XIAO) {
+    fb.infoText = XIAO_INFO;
+    fb.maintBoard = "xiao";
+  }
+  const d = new Nrf52(fb.board, em, await maintTool(fb), OPTS(fb));
+  const t = fb.ctx();
+  return { fb, d, ctx: t.ctx, t };
+}
+
+async function failure(p: Promise<unknown>): Promise<DeviceError> {
+  try {
+    await p;
+  } catch (e) {
+    if (e instanceof DeviceError) return e;
+    throw e;
+  }
+  throw new Error("expected a DeviceError");
+}
+
+function expectState(e: DeviceError, state: DeviceState): void {
+  expect(e.state, `${e.code}: ${e.message}`).toBe(state);
+}
+
+function flip(b: Uint8Array, i: number): void {
+  b[i] = (b[i] ?? 0) ^ 0xff;
+}
+
+const writes = (fb: FakeBoard): number => fb.requests.filter((r) => r.cmd === 3).length;
+
+describe("identify", () => {
+  it("touches an EmberMesh app, reads the drive, and writes nothing", async () => {
+    const { fb, d, ctx } = await setup();
+    const seen: { current: Uint8Array | null } = { current: null };
+    const pick = fb.ui.pickDrive.bind(fb.ui);
+    fb.ui.pickDrive = async (r) => {
+      const got = await pick(r);
+      seen.current = got.currentUf2;
+      return got;
+    };
+    const id = await d.identify(ctx);
+    expect(id.firmware).toBe("embermesh");
+    expect(id.deviceId).toBeNull();
+    expect(id.facts).toContainEqual({ label: "Board-ID", value: "RAK4631-R" });
+    expect(id.facts).toContainEqual({ label: "App", value: "EmberMesh (USB 2fe3:0006)" });
+    expect(id.source).toBe(
+      "web flasher; bootloader=UF2 Bootloader 0.9.2; board-id=RAK4631-R; model=RAK4631",
+    );
+    expect(fb.touches).toBe(1);
+    // The app port was granted already: one picker for the bootloader port, one for the drive.
+    expect(fb.picks.map((p) => p.got)).toEqual(["boot"]);
+    expect(fb.drives).toBe(1);
+    expect(fb.dfus).toHaveLength(0);
+    expect(fb.requests).toHaveLength(0);
+    expect(seen.current).not.toBeNull();
+    expect((seen.current ?? new Uint8Array(1)).every((b) => b === 0)).toBe(true);
+    // A second identify while in the bootloader reuses what it knows.
+    await d.identify(ctx);
+    expect(fb.touches).toBe(1);
+    expect(fb.drives).toBe(1);
+  });
+
+  it("reports a foreign app when the running port was not EmberMesh's", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { appVid: 0x2886, appPid: 0x8044, appGranted: false });
+    const id = await d.identify(ctx);
+    expect(id.firmware).toBe("foreign");
+    expect(id.facts).toContainEqual({ label: "App", value: "Not EmberMesh (USB 2886:8044)" });
+    expect(fb.picks.map((p) => p.got)).toEqual(["app", "boot"]);
+    expect(fb.picks[0]?.purpose).toContain("serial port");
+  });
+
+  it("refuses a drive that names another board, in the bootloader with nothing written", async () => {
+    const { fb, d, ctx } = await setup();
+    fb.infoText = XIAO_INFO;
+    const e = await failure(d.identify(ctx));
+    expect(e.code).toBe("E_BOOT_OTHER_BOARD");
+    expectState(e, "in-bootloader");
+    expect(fb.dfus).toHaveLength(0);
+  });
+
+  it("accepts an unknown Board-ID with a warning and says so in the facts", async () => {
+    const { fb, d, ctx, t } = await setup();
+    fb.infoText = "UF2 Bootloader 0.9.2\nModel: Tracker 9000\nBoard-ID: Tracker-9000\n";
+    const id = await d.identify(ctx);
+    expect(id.facts).toContainEqual({
+      label: "Board-ID",
+      value: "Tracker-9000 (not one known for this board)",
+    });
+    expect(t.logs.some((l) => l.level === "warn" && l.text.includes("Tracker-9000"))).toBe(true);
+  });
+
+  it("does not touch a board already in its bootloader, and cannot name its app", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { start: "boot", bootGranted: true });
+    const id = await d.identify(ctx);
+    expect(id.firmware).toBe("unknown");
+    expect(fb.touches).toBe(0);
+    expect(fb.picks).toHaveLength(0);
+  });
+
+  it("asks whether a vendor-only match is the bootloader before treating it as one", async () => {
+    const { fb, d, ctx } = await setup(RAK, { start: "boot" });
+    const id = await d.identify(ctx);
+    expect(fb.confirms).toEqual(["Is the board in its bootloader?"]);
+    expect(fb.touches).toBe(0);
+    expect(id.firmware).toBe("unknown");
+  });
+
+  it("calls an erased app area blank", async () => {
+    const { fb, d, ctx } = await setup();
+    fb.appArea.fill(0xff);
+    expect((await d.identify(ctx)).firmware).toBe("blank");
+  });
+
+  it("reports the maint tool when the board was left running it", async () => {
+    const { fb, d, ctx } = await setup(RAK, { start: "maint", maintGranted: true });
+    fb.appArea.set(fb.maintBin, 0);
+    const id = await d.identify(ctx);
+    expect(id.firmware).toBe("maint");
+    expect(fb.requests.map((r) => r.cmd)).toEqual([5]);
+    expect(fb.touches).toBe(0);
+  });
+
+  it("is untouched when cancelled before it starts or when the user cancels a picker", async () => {
+    const { fb, d } = await setup();
+    const ac = new AbortController();
+    ac.abort();
+    const e = await failure(d.identify(fb.ctx(ac.signal).ctx));
+    expectState(e, "untouched");
+    expect(fb.touches).toBe(0);
+
+    const s = await setup();
+    s.fb.cancelPick = true;
+    const e2 = await failure(s.d.identify(s.ctx));
+    expectState(e2, "untouched");
+  });
+});
+
+describe("read", () => {
+  it("reads every file once through maint and app.bin from the drive", async () => {
+    const { fb, d, ctx, t } = await setup();
+    const id = await d.identify(ctx);
+    const app = fb.appArea.slice();
+    const lfs = fb.regions.get(2)?.slice();
+    const bond = fb.regions.get(1)?.slice();
+    const got = await d.read(["lfs.bin", "bond.bin", "app.bin"], ctx);
+    expect([...got.keys()]).toEqual(["lfs.bin", "bond.bin", "app.bin"]);
+    expect(got.get("lfs.bin")).toEqual(lfs);
+    expect(got.get("bond.bin")).toEqual(bond);
+    expect(got.get("app.bin")).toEqual(app);
+    expect(d.deviceId).toBe(DEVICE_HEX);
+    expect((await d.identify(ctx)).deviceId).toBe(DEVICE_HEX);
+    expect(id.deviceId).toBeNull();
+    expect(fb.dfus).toHaveLength(1);
+    expect(fb.dfus[0]?.bin).toEqual(fb.maintBin);
+    // One SHA-256 per file, over the whole file.
+    expect(fb.requests.filter((r) => r.cmd === 4).map((r) => [r.region, r.len])).toEqual([
+      [2, 0x20000],
+      [1, 0x4000],
+    ]);
+    expect(t.progress.some((p) => p.step === "Reading lfs.bin")).toBe(true);
+
+    // The second read reuses maint: no DFU, no picker.
+    const picks = fb.picks.length;
+    const again = await d.read(["lfs.bin", "bond.bin"], ctx);
+    expect(again.get("lfs.bin")).toEqual(lfs);
+    expect(fb.dfus).toHaveLength(1);
+    expect(fb.picks.length).toBe(picks);
+    expect(fb.picks.map((p) => p.got)).toEqual(["boot", "maint"]);
+    expect(writes(fb)).toBe(0);
+  });
+
+  it("reads the external flash of a board that has one", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { appGranted: true });
+    await d.identify(ctx);
+    const got = await d.read(["ext.bin"], ctx);
+    expect(got.get("ext.bin")).toEqual(fb.regions.get(3));
+    expect(fb.requests.filter((r) => r.cmd === 4).map((r) => r.region)).toEqual([3]);
+  });
+
+  it("reads app.bin alone without starting maint, and wants identify first", async () => {
+    const { fb, d, ctx } = await setup();
+    expect((await failure(d.read(["app.bin"], ctx))).code).toBe("NOT_IDENTIFIED");
+    await d.identify(ctx);
+    await d.read(["app.bin"], ctx);
+    expect(fb.dfus).toHaveLength(0);
+    await d.close();
+    expect((await failure(d.read(["app.bin"], ctx))).code).toBe("NOT_IDENTIFIED");
+  });
+
+  it("stops between frames when cancelled, in maint", async () => {
+    const { fb, d } = await setup();
+    const ac = new AbortController();
+    const t = fb.ctx(ac.signal);
+    const ctx: RunCtx = {
+      ...t.ctx,
+      progress: (p) => {
+        if (p.step === "Reading lfs.bin" && p.done >= 0x4000) ac.abort();
+      },
+    };
+    await d.identify(ctx);
+    const e = await failure(d.read(["lfs.bin"], ctx));
+    expect(e.code).toBe("ABORTED");
+    expectState(e, "in-maint");
+    expect(fb.requests.filter((r) => r.cmd === 2).length).toBeLessThan(10);
+  });
+
+  it("refuses a maint that reports another device than the one it read before", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    await d.read(["bond.bin"], ctx);
+    fb.deviceId = Uint8Array.of(1, 1, 1, 1, 1, 1, 1, 1);
+    const e = await failure(d.read(["bond.bin"], ctx));
+    expect(e.message).toContain("device id");
+    expectState(e, "in-maint");
+  });
+
+  it("refuses a maint image that is not this board's", async () => {
+    const fb = new FakeBoard(boardInfo(RAK), RAK_BOOT);
+    const d = new Nrf52(fb.board, em, await maintTool(fb, XIAO), OPTS(fb));
+    const { ctx } = fb.ctx();
+    await d.identify(ctx);
+    const e = await failure(d.read(["bond.bin"], ctx));
+    expect(e.code).toBe("MAINT_IMAGE");
+    expectState(e, "in-bootloader");
+    expect(fb.dfus).toHaveLength(0);
+
+    const lookalike: unknown = { verified: true, entry: {}, bytes: new Uint8Array(0) };
+    const fake: Nrf52Tools = { maint: () => Promise.resolve(lookalike as VerifiedImage) };
+    const d2 = new Nrf52(fb.board, em, fake, OPTS(fb));
+    const e2 = await failure(d2.read(["bond.bin"], fb.ctx().ctx));
+    expect(e2.code).toBe("MAINT_IMAGE");
+  });
+});
+
+describe("writeData and eraseData", () => {
+  it("writes changed sectors only, rewrites after a lost WRITE_SECTOR reply, and verifies", async () => {
+    const { fb, d, ctx, t } = await setup();
+    await d.identify(ctx);
+    const lfs = (fb.regions.get(2) ?? new Uint8Array(0)).slice();
+    const bond = (fb.regions.get(1) ?? new Uint8Array(0)).slice();
+    flip(lfs, 0x2000 + 3);
+    flip(bond, 0);
+    flip(bond, 0x3fff);
+    fb.dropWriteReplies = 1;
+    await d.writeData(
+      [
+        { file: "bond.bin", data: bond },
+        { file: "lfs.bin", data: lfs },
+      ],
+      ctx,
+    );
+    expect(fb.regions.get(1)).toEqual(bond);
+    expect(fb.regions.get(2)).toEqual(lfs);
+    const w = fb.requests.filter((r) => r.cmd === 3).map((r) => [r.region, r.offset]);
+    // bond sector 0 twice (its reply was lost), bond sector 3, lfs sector 2.
+    expect(w).toEqual([
+      [1, 0],
+      [1, 0],
+      [1, 0x3000],
+      [2, 0x2000],
+    ]);
+    // The rewritten sector was confirmed on its own.
+    expect(fb.requests).toContainEqual({ cmd: 4, region: 1, offset: 0, len: 4096 });
+    expect(t.logs.some((l) => l.text.includes("writing it again"))).toBe(true);
+  });
+
+  it("erases with 0xFF sectors and checks the region is blank", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    await d.eraseData(["bond.bin", "lfs.bin"], ctx);
+    expect(fb.regions.get(1)?.every((b) => b === 0xff)).toBe(true);
+    expect(fb.regions.get(2)?.every((b) => b === 0xff)).toBe(true);
+    // 9000 bytes of data at the start of each region: 3 sectors each.
+    expect(writes(fb)).toBe(6);
+    expect(fb.requests).toContainEqual({ cmd: 4, region: 2, offset: 0, len: 0x20000 });
+  });
+
+  it("asks for a power cycle when maint refuses writes, then writes", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    fb.wdtMs = 100;
+    fb.writeDisabled = true;
+    await d.eraseData(["bond.bin"], ctx);
+    expect(fb.instructions).toEqual(["Power-cycle the board"]);
+    expect(fb.regions.get(1)?.every((b) => b === 0xff)).toBe(true);
+  });
+
+  it("stops with the power-cycle hint when the refusal stays, before any write", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    fb.wdtMs = 100;
+    fb.writeDisabled = true;
+    fb.powerCycleClears = false;
+    const e = await failure(d.eraseData(["bond.bin"], ctx));
+    expect(e.code).toBe("MAINT_WRITE_DISABLED");
+    expect(e.message).toContain("100 ms");
+    expect(e.message).toContain("Power-cycle");
+    expectState(e, "in-maint");
+    expect(writes(fb)).toBe(0);
+  });
+
+  it("refuses app.bin, unknown files and wrong sizes before touching the board", async () => {
+    const { fb, d, ctx } = await setup();
+    const app = await failure(d.writeData([{ file: "app.bin", data: new Uint8Array(4096) }], ctx));
+    expect(app.code).toBe("APP_NOT_WRITABLE");
+    expectState(app, "untouched");
+    expect((await failure(d.eraseData(["app.bin"], ctx))).code).toBe("APP_NOT_WRITABLE");
+    expect((await failure(d.eraseData(["ext.bin"], ctx))).code).toBe("BAD_FILE");
+    expect(
+      (await failure(d.writeData([{ file: "bond.bin", data: new Uint8Array(10) }], ctx))).code,
+    ).toBe("BAD_SIZE");
+    expect(fb.touches).toBe(0);
+  });
+
+  it("cancels between sectors, in maint", async () => {
+    const { fb, d } = await setup();
+    const ac = new AbortController();
+    const t = fb.ctx(ac.signal);
+    const ctx: RunCtx = {
+      ...t.ctx,
+      progress: (p) => {
+        if (p.step === "Erasing lfs.bin" && p.done === 1) ac.abort();
+      },
+    };
+    await d.identify(ctx);
+    const e = await failure(d.eraseData(["lfs.bin"], ctx));
+    expect(e.code).toBe("ABORTED");
+    expectState(e, "in-maint");
+    expect(writes(fb)).toBe(1);
+  });
+});
+
+describe("install and reset", () => {
+  const app = (): { bin: Uint8Array; dat: Uint8Array } => {
+    const bin = Uint8Array.from({ length: 20_000 }, (_, i) => (i * 11) & 0xff);
+    return {
+      bin,
+      dat: Uint8Array.of(0x52, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0, 0xb6, 0, 0, 0),
+    };
+  };
+
+  it("installs from the running app: touch, DFU, back in the app", async () => {
+    const { fb, d, ctx } = await setup();
+    const a = app();
+    await d.install({ kind: "nrf-dfu", ...a, label: "app" }, ctx);
+    expect(fb.touches).toBe(1);
+    expect(fb.dfus[0]?.bin).toEqual(a.bin);
+    expect(fb.now).toBe("app");
+    await d.reset(ctx); // already in the app: nothing to do
+    expect(fb.dfus).toHaveLength(1);
+    expect(
+      (await failure(d.install({ kind: "esp", writes: [], blankOtadata: null }, ctx))).code,
+    ).toBe("BAD_IMAGE");
+  });
+
+  it("installs from maint through TO_BOOTLOADER", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    await d.read(["bond.bin"], ctx);
+    expect(fb.now).toBe("maint");
+    const a = app();
+    await d.install({ kind: "nrf-dfu", ...a, label: "app" }, ctx);
+    expect(fb.requests.at(-1)).toEqual({ cmd: 5 });
+    expect(fb.touches).toBe(1);
+    expect(fb.dfus.at(-1)?.bin).toEqual(a.bin);
+    expect(fb.now).toBe("app");
+  });
+
+  it("asks for a double-tap when maint does not go to the bootloader", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    await d.read(["bond.bin"], ctx);
+    fb.ignoreToBootloader = true;
+    await d.install({ kind: "nrf-dfu", ...app(), label: "app" }, ctx);
+    expect(fb.instructions).toEqual(["Put the board in its bootloader"]);
+    expect(fb.now).toBe("app");
+  });
+
+  it("puts the app read from the drive back after maint", async () => {
+    const { fb, d, ctx } = await setup();
+    const original = fb.appArea.slice();
+    await d.identify(ctx);
+    await d.read(["bond.bin"], ctx);
+    expect(fb.runsMaint()).toBe(true);
+    await d.reset(ctx);
+    expect(fb.now).toBe("app");
+    expect(fb.appArea).toEqual(original);
+    const back = fb.dfus[1];
+    expect(back?.bin.length).toBe(53_248); // 50000 bytes of app, rounded up to whole pages
+    expect(parseInitPacket(back?.dat ?? new Uint8Array(0)).sdReq).toEqual([0xb6]);
+    await d.reset(ctx);
+    expect(fb.dfus).toHaveLength(2);
+  });
+
+  it("puts back the app installed this session, after erasing data in maint", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    const a = app();
+    await d.install({ kind: "nrf-dfu", ...a, label: "app" }, ctx);
+    await d.eraseData(["bond.bin"], ctx);
+    expect(fb.touches).toBe(2); // the new app was touched to reach maint again
+    await d.reset(ctx);
+    expect(fb.dfus.map((x) => x.bin.length)).toEqual([20_000, 30_000, 20_000]);
+    expect(fb.now).toBe("app");
+  });
+
+  it("only asks for a reset button press when nothing was written", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    await d.reset(ctx);
+    expect(fb.instructions).toEqual(["Restart the board"]);
+    expect(fb.dfus).toHaveLength(0);
+  });
+
+  it("leaves a blank board where it is: there is no app to put back", async () => {
+    const { fb, d, ctx, t } = await setup();
+    fb.appArea.fill(0xff);
+    await d.identify(ctx);
+    await d.read(["bond.bin"], ctx);
+    await d.reset(ctx);
+    expect(fb.dfus).toHaveLength(1);
+    expect(t.logs.some((l) => l.level === "warn" && l.text.includes("no app to put back"))).toBe(
+      true,
+    );
+  });
+
+  it("reports an interrupted DFU as interrupted until a later DFU completes", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    fb.dfuSilentAfterData = 2;
+    const e = await failure(d.install({ kind: "nrf-dfu", ...app(), label: "app" }, ctx));
+    expect(e.code).toBe("DFU_TIMEOUT");
+    expectState(e, "interrupted");
+    // Later failures carry the same state.
+    expectState(await failure(d.eraseData(["app.bin"], ctx)), "interrupted");
+    // The user double-taps; the next install starts afresh and completes.
+    fb.dfuSilentAfterData = null;
+    fb.doubleTap();
+    await d.install({ kind: "nrf-dfu", ...app(), label: "app" }, ctx);
+    expect(fb.now).toBe("app");
+    expectState(await failure(d.eraseData(["app.bin"], ctx)), "untouched");
+  });
+
+  it("is in the bootloader when a DFU fails before START", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    const e = await failure(
+      d.install(
+        { kind: "nrf-dfu", bin: new Uint8Array(0), dat: new Uint8Array(14), label: "app" },
+        ctx,
+      ),
+    );
+    expect(e.code).toBe("DFU_PACKAGE");
+    expectState(e, "in-bootloader");
+    expect(fb.dfus).toHaveLength(0);
+  });
+
+  it("starts maint from an install labelled maint without sending it again", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    await d.install(
+      { kind: "nrf-dfu", bin: fb.maintBin, dat: new Uint8Array(14), label: "maint" },
+      ctx,
+    );
+    expect(fb.now).toBe("maint");
+    await d.read(["bond.bin"], ctx);
+    expect(fb.dfus).toHaveLength(1);
+  });
+});
