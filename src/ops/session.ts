@@ -7,6 +7,8 @@ export interface JournalEntry {
   op: JournalOp;
   board: string;
   step: string;
+  /** The device id of the node the run works on, once known (an identifier, not data). */
+  device?: string;
 }
 export const JOURNAL_KEY = "embermesh.journal";
 
@@ -74,12 +76,14 @@ function store(s?: Storage): Storage | null {
   }
 }
 
-/** Record progress. Only op, board and step are written; anything else is dropped. */
+/** Record progress. Only op, board, step and the device id are written; anything else is dropped. */
 export function journalWrite(e: JournalEntry, s?: Storage): void {
   const st = store(s);
   if (!st) return;
+  const out: JournalEntry = { op: e.op, board: e.board, step: e.step };
+  if (e.device !== undefined) out.device = e.device;
   try {
-    st.setItem(JOURNAL_KEY, JSON.stringify({ op: e.op, board: e.board, step: e.step }));
+    st.setItem(JOURNAL_KEY, JSON.stringify(out));
   } catch {
     // Storage full or blocked: the journal is best-effort.
   }
@@ -105,8 +109,12 @@ export function journalRead(s?: Storage): JournalEntry | null {
   const op: unknown = "op" in v ? v.op : undefined;
   const board: unknown = "board" in v ? v.board : undefined;
   const step: unknown = "step" in v ? v.step : undefined;
+  const device: unknown = "device" in v ? v.device : undefined;
   if (!isOp(op) || typeof board !== "string" || typeof step !== "string") return null;
-  return { op, board, step };
+  if (device !== undefined && (typeof device !== "string" || !/^[0-9A-F]{1,32}$/.test(device))) {
+    return null;
+  }
+  return device === undefined ? { op, board, step } : { op, board, step, device };
 }
 
 export function journalClear(s?: Storage): void {

@@ -59,6 +59,8 @@ export const OPTS = (b: FakeBoard): Nrf52Options => ({
   touch: { holdMs: 0, settleMs: 0 },
   portGraceMs: 60,
   goneMs: 60,
+  bootloaderCopyMs: 0,
+  doubleTapMs: 60,
 });
 
 export interface Images {
@@ -99,6 +101,21 @@ export class NrfRig {
   fullDrive = true;
   /** Flip a byte of the bond store as CURRENT.UF2 shows it. */
   tamperBond = false;
+  /**
+   * OTAFIX with no valid app starts in Bluetooth DFU mode: off USB until a double-press. The
+   * updater leaves the app area erased, so it lands there (false: back in UF2 mode by itself).
+   */
+  bleAfterUpdate = true;
+  /** The wipe tool lands in Bluetooth DFU mode too (as if GPREGRET 0x57 were not honoured). */
+  wipeLandsInBle = false;
+  /** The board is in Bluetooth DFU mode (no port, no drive). */
+  inBle = false;
+  /** "Double-press reset" acknowledgements that do not bring the board back (presses too slow). */
+  missedTaps = 0;
+  /** The user closes the "Double-press reset" instruction. */
+  closeTap = false;
+  /** Every "Double-press reset" instruction, in order: [title, body]. */
+  readonly taps: { title: string; body: string }[] = [];
   updates = 0;
   wipes = 0;
   images!: Images;
@@ -117,16 +134,36 @@ export class NrfRig {
         if (this.updaterWrites !== null) {
           fb.infoText = infoText(this.updaterWrites, this.updaterBoardId);
         }
-        become("boot");
+        // The bootloader self-update leaves the app area erased.
+        fb.appArea.fill(0xff);
+        this.inBle = this.bleAfterUpdate;
+        become(this.inBle ? "off" : "boot");
         return;
       }
       if (p === "app" && startsWith(fb.appArea, this.wipeBin)) {
         this.wipes++;
         if (this.wipeErases) for (const r of fb.regions.values()) r.fill(0xff);
-        become("boot");
+        this.inBle = this.wipeLandsInBle;
+        become(this.inBle ? "off" : "boot");
         return;
       }
       become(p);
+    };
+    const instruct = fb.ui.instruct.bind(fb.ui);
+    fb.ui.instruct = (r) => {
+      if (!r.title.includes("Double-press")) return instruct(r);
+      this.taps.push({ title: r.title, body: r.body });
+      if (this.closeTap) return Promise.reject(new Error("The user closed the dialog."));
+      if (this.missedTaps > 0) {
+        this.missedTaps--;
+        return Promise.resolve();
+      }
+      if (this.inBle) {
+        // A double reset: OTAFIX asks for UF2 mode, so the drive and the port come back.
+        this.inBle = false;
+        fb.doubleTap();
+      }
+      return Promise.resolve();
     };
     fb.ui.pickDrive = () => {
       fb.drives++;

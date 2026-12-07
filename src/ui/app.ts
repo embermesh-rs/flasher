@@ -13,6 +13,7 @@ import type { DeviceDriver, Identity } from "../drivers/types";
 import { RELEASE_TAGS } from "../generated/releases";
 import { isNrf } from "../ops/common";
 import { opsDeps } from "../ops/deps";
+import { otafixResumable } from "../ops/otafix";
 import { otafixVerdict } from "../ops/otafix-rules";
 import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
@@ -27,7 +28,7 @@ import { formatSize } from "./format";
 import { createPicker } from "./picker";
 import { lightingFor } from "./rules";
 import { createRunPanel, makeRunCtx, type RunView } from "./run-log";
-import { initialState, type UiBoard, type UiState } from "./state";
+import { initialState, type TabId, type UiBoard, type UiState } from "./state";
 import { createUserPort } from "./userport";
 
 /** `?demo=1`: simulated node and runs, for screenshots. Decided once, at load. */
@@ -192,13 +193,25 @@ function mountBroken(root: HTMLElement, why: string): void {
   );
 }
 
-function journalBanner(entry: NonNullable<ReturnType<typeof journalRead>>): HTMLElement {
+function journalBanner(
+  entry: NonNullable<ReturnType<typeof journalRead>>,
+  onFinish: (() => void) | null,
+): HTMLElement {
   const text = journalNotice(entry);
   const dismiss = h(
     "button",
     { type: "button", class: "btn small", "data-key": "journal-dismiss" },
     "Dismiss",
   );
+  // A bootloader update that got past the updater: go straight to finishing it.
+  const finish =
+    onFinish === null
+      ? null
+      : h(
+          "button",
+          { type: "button", class: "btn small primary", "data-key": "journal-finish" },
+          "Finish bootloader update",
+        );
   const banner = h(
     "section",
     { class: "band", "aria-labelledby": "journal-h", role: "alert" },
@@ -210,13 +223,18 @@ function journalBanner(entry: NonNullable<ReturnType<typeof journalRead>>): HTML
         { class: "warn danger" },
         h("h2", { id: "journal-h" }, text.title),
         h("p", {}, text.body),
-        h("div", { class: "row" }, dismiss),
+        h("div", { class: "row" }, finish, dismiss),
       ),
     ),
   );
   dismiss.addEventListener("click", () => {
     journalClear();
     banner.remove();
+  });
+  finish?.addEventListener("click", () => {
+    // The journal stays: it is what offers the finish once the node is connected.
+    banner.remove();
+    onFinish?.();
   });
   return banner;
 }
@@ -282,6 +300,19 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         out.otafixPin = pin;
         out.otafix = current ? "current" : "stock";
         out.otafixBlock = v.ok || current ? null : v.why;
+        // The new bootloader is in, but the update stopped before the app went back on.
+        // Evidence it stopped: no app on the node (blank, or a tool image), and no journal that
+        // names another device. A node that runs an app is never offered it.
+        const fw = conn.identity.firmware;
+        const j = journalRead();
+        const devId = isNrf(conn.driver) ? conn.driver.deviceId : null;
+        const otherDevice =
+          j !== null &&
+          j.op === "otafix" &&
+          j.board === base.id &&
+          !otafixResumable(j, base.id, devId);
+        out.otafixFinish =
+          current && (fw === "blank" || fw === "wipe" || fw === "maint") && !otherDevice;
       } else if (withRel.otafixPin) {
         out.otafix = "na";
         out.otafixBlock = `This release has no OTAFIX package for a bootloader with Board-ID ${info.boardId}.`;
@@ -325,12 +356,14 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     });
   }
 
-  const picker = createPicker(boards, (b) => {
+  /** Choose a board (the picker, or the journal banner with the tab to open). */
+  function chooseBoard(b: UiBoard, tab?: TabId): void {
     if (state.running || connecting) return;
     closeConnection();
+    const want = tab ?? state.tab;
     Object.assign(state, initialState(b.id), {
       lastBk: state.lastBk,
-      tab: b.tabs.includes(state.tab) ? state.tab : "install",
+      tab: b.tabs.includes(want) ? want : "install",
       pw1: state.pw1,
       pw2: state.pw2,
       enc: state.enc,
@@ -338,6 +371,10 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     renderDevice();
     renderAction();
     document.getElementById("device-h")?.focus();
+  }
+
+  const picker = createPicker(boards, (b) => {
+    chooseBoard(b);
   });
 
   function connectionView(board: UiBoard): ConnectionView {
@@ -683,6 +720,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         runPanel.finish("done");
       } catch (e) {
         const d = describeError(e);
+        // Stopped mid bootloader update: what the panel showed of the node is out of date.
+        if (d.code === "E_OTAFIX_PAUSED") c.stale = true;
         if (d.kind === "failed") {
           runPanel.log("error", d.text);
           if (d.code !== null) runPanel.log("info", `Details: ${d.code}`);
@@ -749,7 +788,20 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       ),
     ),
   );
-  fill(root, header(rel), pending === null ? null : journalBanner(pending), note, mainEl);
+  const finishBoard =
+    pending !== null && otafixResumable(pending, pending.board) ? boardById(pending.board) : null;
+  const banner =
+    pending === null
+      ? null
+      : journalBanner(
+          pending,
+          finishBoard === null
+            ? null
+            : () => {
+                chooseBoard(finishBoard, "bootloader");
+              },
+        );
+  fill(root, header(rel), banner, note, mainEl);
   renderAll();
   const first = RELEASE_TAGS[0];
   if (first === undefined) rel.show("none");

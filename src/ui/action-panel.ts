@@ -2,6 +2,7 @@
 // carry `data-key` so focus survives the rebuild (see dom.snapshotFocus).
 import { fill, h, svgIcon, type Child } from "./dom";
 import { backupFileName, PLAIN_BACKUP_WARNING } from "../backup/archive";
+import { doublePressText, lowerFirst, nrfBoardHints } from "../drivers/nrf52/hints";
 import { espReadSeconds, formatDuration, formatSize } from "./format";
 import { canStart, confirmCode, PASSPHRASE_RULE, passphraseProblem } from "./rules";
 import { verifyLines } from "./restore-text";
@@ -844,6 +845,8 @@ export function renderActionPanel(
     const none = s.blFw === "none";
     const after = none ? "fresh" : s.blAfter;
     const current = board.otafix === "current";
+    const finishing = current && board.otafixFinish === true;
+    const bleName = nrfBoardHints(board.id).bleName;
     const pin = board.otafixPin ?? null;
     const pinText = pin === null ? "OTAFIX" : `${pin.name} ${pin.version}`;
     const tag = deps.releaseTag();
@@ -851,7 +854,9 @@ export function renderActionPanel(
       h(
         "p",
         { class: "lead" },
-        `Update the bootloader to ${pinText}. With it, a failed Bluetooth update falls back to the bootloader instead of leaving the node unreachable.`,
+        finishing
+          ? `Finish updating the bootloader to ${pinText}.`
+          : `Update the bootloader to ${pinText}. With it, a failed Bluetooth update falls back to the bootloader instead of leaving the node unreachable.`,
       ),
       h(
         "dl",
@@ -876,11 +881,11 @@ export function renderActionPanel(
           "This release has no OTAFIX package for this board, so the bootloader cannot be updated here.",
         ),
       );
-    } else if (current) {
+    } else if (current && !finishing) {
       body.push(
         h("div", { class: "warn" }, `This node already runs ${pinText} or newer. Nothing to do.`),
       );
-    } else if (board.otafixBlock) {
+    } else if (board.otafixBlock && !finishing) {
       body.push(h("div", { class: "warn danger" }, board.otafixBlock));
     } else {
       body.push(
@@ -890,18 +895,45 @@ export function renderActionPanel(
           h("b", {}, "This wipes the node."),
           ` OTAFIX needs a full erase after the bootloader goes in: bonds, /lfs${hasExt ? " and the external flash" : ""} are all cleared. The flasher takes a backup first and will not start without it.`,
         ),
+        finishing
+          ? h(
+              "div",
+              { class: "warn" },
+              `${pinText} is already on this node, but the update stopped before the node was wiped and its app put back. Finish it here.`,
+            )
+          : null,
         h(
           "ol",
           { class: "bl-steps" },
-          h(
-            "li",
-            {},
-            "Check the Board-ID, the installed version and the SoftDevice against the package.",
-          ),
-          h("li", {}, "Back up the whole node (kept in this tab; a file if you ask for one)."),
-          h("li", {}, "You confirm the node is on USB power."),
-          h("li", {}, `Send the updater; it writes ${pinText}.`),
-          h("li", {}, "Select the bootloader drive again: it must report the new version."),
+          ...(finishing
+            ? [
+                h("li", {}, `Check that the bootloader drive reports ${pinText}.`),
+                h(
+                  "li",
+                  {},
+                  "Back up the whole node again. If the backup taken before the update is still in this tab, your data comes from it.",
+                ),
+              ]
+            : [
+                h(
+                  "li",
+                  {},
+                  "Check the Board-ID, the installed version and the SoftDevice against the package.",
+                ),
+                h(
+                  "li",
+                  {},
+                  "Back up the whole node (kept in this tab; a file if you ask for one).",
+                ),
+                h("li", {}, "You confirm the node is on USB power."),
+                h("li", {}, `Send the updater; it writes ${pinText}.`),
+                h(
+                  "li",
+                  {},
+                  `When asked, ${lowerFirst(doublePressText(board.id))}. Until then the node shows nothing on USB: with no app, the new bootloader waits in Bluetooth update mode${bleName === null ? "" : ` (as ${bleName})`}. That is expected.`,
+                ),
+                h("li", {}, "Select the bootloader drive again: it must report the new version."),
+              ]),
           h("li", {}, "Send the wipe tool, then check that every data region is blank."),
           h(
             "li",
@@ -925,11 +957,9 @@ export function renderActionPanel(
             "blsave",
             s.blSave,
             "Also download the backup as a file",
-            after === "fresh"
-              ? "Required when starting fresh: the node keeps nothing, so the file is the only way back."
-              : s.blSave
-                ? "Saved encrypted with your passphrase, and its SHA-256 shown when done. Recommended: the copy in this tab is lost if the tab closes."
-                : "The backup stays only in this browser tab, long enough to restore it. Close the tab and it is gone.",
+            finishing
+              ? "Required, unless you opened this node's backup file on the Restore tab: it is the way back if the run stops part way."
+              : "Required: the update can stop part way (at the double-press, or after the wipe), and the file is the way back. Saved encrypted with your passphrase, and its SHA-256 shown when done.",
             (c) => {
               deps.update({ blSave: c });
             },
@@ -1025,7 +1055,11 @@ export function renderActionPanel(
         ),
       );
     }
-    goLabel = none ? "Back up, update and wipe only" : "Back up, update and wipe";
+    goLabel = finishing
+      ? "Finish bootloader update"
+      : none
+        ? "Back up, update and wipe only"
+        : "Back up, update and wipe";
   }
 
   go.className = goClass;

@@ -77,6 +77,26 @@ describe("journalNotice", () => {
     expect(n.body).toMatch(/"install"/);
     expect(n.body).toMatch(/Recover/);
   });
+  it("a bootloader update past the updater: Bluetooth DFU mode is safe, double-press, finish", () => {
+    const n = journalNotice({ op: "otafix", board: "heltec-t1", step: "double-press reset" });
+    expect(n.title).toBe("Your bootloader update didn't finish");
+    expect(n.body).toContain("T1_DFU");
+    expect(n.body).toContain("not broken");
+    expect(n.body).toContain("Double-press the T1's power button quickly");
+    expect(n.body).toContain("Finish bootloader update");
+  });
+  it("a bootloader update stopped before the updater is a plain notice", () => {
+    const n = journalNotice({ op: "otafix", board: "heltec-t1", step: "backup" });
+    expect(n.title).toBe("Your last run (bootloader update) didn't finish");
+  });
+  it("a paused bootloader update is a stop with its own text, not a cancel", () => {
+    const d = describeError(new OpError("E_OTAFIX_PAUSED", "Stopped with the new bootloader."));
+    expect(d).toEqual({
+      kind: "stopped",
+      text: "Stopped with the new bootloader.",
+      code: "E_OTAFIX_PAUSED",
+    });
+  });
   it("says a backup changed nothing", () => {
     const n = journalNotice({ op: "backup", board: "x", step: "read" });
     expect(n.body).toMatch(/nothing on it was changed/);

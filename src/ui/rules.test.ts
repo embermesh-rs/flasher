@@ -226,7 +226,25 @@ describe("canStart", () => {
     const t = board("lilygo-techo");
     expect(canStart(t, state({ tab: "bootloader" }))).toBe(false);
     expect(canStart(t, state({ tab: "bootloader", pw1: good, pw2: good }))).toBe(true);
-    expect(canStart(t, state({ tab: "bootloader", blSave: false }))).toBe(true);
+    // The backup file is always required: the run can stop part way.
+    expect(canStart(t, state({ tab: "bootloader", blSave: false }))).toBe(false);
+    expect(canStart(t, state({ tab: "bootloader", blSave: true, enc: false }))).toBe(true);
+  });
+  it("finishing a stopped update may use an opened backup file instead of saving one", () => {
+    const f = { ...board("lilygo-techo"), otafix: "current" as const, otafixFinish: true };
+    const file = { name: "b", from: "", same: true, full: false, content: "" };
+    expect(canStart(f, state({ tab: "bootloader", blSave: false }))).toBe(false);
+    expect(
+      canStart(
+        f,
+        state({
+          tab: "bootloader",
+          blSave: false,
+          bk: { ...file, parsed: { unencrypted: false, warning: null }, bytes: new Uint8Array(1) },
+        }),
+      ),
+    ).toBe(true);
+    expect(canStart(f, state({ tab: "bootloader", blSave: false, bk: file }))).toBe(false);
   });
 });
 

@@ -138,7 +138,7 @@ describe("identify", () => {
     expect(id.firmware).toBe("embermesh");
     const usb = boardUsb(XIAO);
     expect(seen[0]).toEqual([...(usb?.app ?? []), ...(usb?.bootloader ?? [])]);
-    expect(fb.picks[0]?.purpose).toContain("double-tap");
+    expect(fb.picks[0]?.purpose).toContain("double-press");
   });
 
   it("does not offer a foreign app's port: its bootloader (double-tap) is the way in", async () => {

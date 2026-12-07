@@ -25,6 +25,8 @@ import { VerifiedImage } from "../../catalog/manifest";
 import {
   PortBroker,
   matchesFilters,
+  serialNumberOf,
+  sleep,
   touch1200,
   waitBack,
   waitGone,
@@ -53,6 +55,7 @@ import {
 import { emCode, isAborted, messageOf, restate, sha256Hex } from "../util";
 import { DFU_BAUD, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
 import { NRF52840_UNLOCK_REV, makeInitPacket, parseInitPacket, readDfuZip } from "./dfupkg";
+import { bluetoothDfuText, doublePressText, lowerFirst as lower } from "./hints";
 import {
   MAINT_BAUD,
   MaintClient,
@@ -89,6 +92,13 @@ export interface Nrf52Options {
   portGraceMs?: number;
   /** How long to wait for a port to go away after a reset. Default 3000 ms. */
   goneMs?: number;
+  /**
+   * After a bootloader update: how long to leave the board alone once its port has gone, while
+   * the MBR copies the new bootloader into place. Default 5000 ms.
+   */
+  bootloaderCopyMs?: number;
+  /** After the user double-pressed reset: how long to wait for the bootloader port before the chooser. Default 8000 ms. */
+  doubleTapMs?: number;
 }
 
 type Mode = "unknown" | "app" | "bootloader" | "maint";
@@ -126,6 +136,8 @@ export class Nrf52 implements DeviceDriver {
   readonly #touch: Omit<TouchOptions, "signal" | "state">;
   readonly #grace: number;
   readonly #goneMs: number;
+  readonly #copyMs: number;
+  readonly #tapMs: number;
 
   #mode: Mode = "unknown";
   /** A DFU failed after START; cleared by the next DFU that completes. */
@@ -133,6 +145,14 @@ export class Nrf52 implements DeviceDriver {
   /** Something was DFU'd this session, so the app area no longer holds what the drive showed. */
   #appAreaChanged = false;
   #bootPort: SerialPort | null = null;
+  /**
+   * The bootloader port in hand is known to be the device maint reported: it came back by itself
+   * (one granted match), or its USB serial number is that id, or no id was known yet. A port the
+   * user chose by hand once the id was known is not, and the wipe and the updater refuse it.
+   */
+  #bootTrusted = false;
+  /** The last #getPort / waitBootloader went through the port chooser. */
+  #picked = false;
   #maintPort: SerialPort | null = null;
   #bootInfo: BootInfo | null = null;
   /** INFO_UF2.TXT as read at the last identify. */
@@ -171,6 +191,8 @@ export class Nrf52 implements DeviceDriver {
     this.#touch = o.touch ?? {};
     this.#grace = o.portGraceMs ?? 4000;
     this.#goneMs = o.goneMs ?? 3000;
+    this.#copyMs = o.bootloaderCopyMs ?? 5000;
+    this.#tapMs = o.doubleTapMs ?? 8000;
   }
 
   /** The FICR device id (16 upper hex), known once maint has answered INFO. */
@@ -217,6 +239,43 @@ export class Nrf52 implements DeviceDriver {
     } catch (e) {
       throw this.#restate(e, "READ_FAILED", "Reading the device id");
     }
+  }
+
+  /**
+   * Wait for the bootloader port to come back (after a bootloader update, or a tool that resets
+   * into the bootloader) and take it. Without `pick` only the usual grace period; with `pick`
+   * (the user has just double-pressed reset) a longer wait, then the port chooser with `purpose`.
+   * False when no port came or the chooser was closed; a Stop still throws.
+   */
+  async waitBootloader(ctx: RunCtx, o: { pick: boolean; purpose?: string }): Promise<boolean> {
+    this.#checkAbort(ctx);
+    let port: SerialPort;
+    this.#picked = false;
+    try {
+      port = o.pick
+        ? await this.#getPort(
+            this.#usb.bootloader,
+            ctx,
+            o.purpose ??
+              `Choose the ${this.board.name}'s bootloader port in the list, then press Connect.`,
+            this.#tapMs,
+          )
+        : await waitBack(this.#usb.bootloader, this.#grace, {
+            serial: this.#serial(),
+            signal: ctx.signal,
+            state: this.#state,
+          });
+    } catch (e) {
+      this.#checkAbort(ctx);
+      if (e instanceof DeviceError && e.code !== "SERIAL_TIMEOUT") {
+        throw this.#restate(e, "NO_PORT", "Waiting for the bootloader");
+      }
+      // A timeout, or the chooser closed without a port: the board did not come back (yet).
+      return false;
+    }
+    this.#checkAbort(ctx);
+    this.#atBootloader(port, this.#picked);
+    return true;
   }
 
   get #state(): DeviceState {
@@ -270,11 +329,31 @@ export class Nrf52 implements DeviceDriver {
     return ports.length === 1 ? (ports[0] ?? null) : null;
   }
 
-  #getPort(filters: SerialPortFilter[], ctx: RunCtx, purpose: string): Promise<SerialPort> {
-    return this.#broker.get(filters, ctx, {
+  #getPort(
+    filters: SerialPortFilter[],
+    ctx: RunCtx,
+    purpose: string,
+    graceMs = this.#grace,
+  ): Promise<SerialPort> {
+    // Note whether the chooser was used: such a port is the user's word, not a proven device.
+    this.#picked = false;
+    const ui = ctx.ui;
+    const tracked: RunCtx = {
+      ...ctx,
+      ui: {
+        ...ui,
+        pickPort: (r) => {
+          this.#picked = true;
+          return ui.pickPort(r);
+        },
+      },
+    };
+    const known = this.#deviceId ?? this.#expectId;
+    return this.#broker.get(filters, tracked, {
       purpose,
-      graceMs: this.#grace,
+      graceMs,
       state: this.#state,
+      ...(known === null ? {} : { serialNumber: known }),
       ...(this.#serialOpt ? { serial: this.#serialOpt } : {}),
     });
   }
@@ -322,10 +401,31 @@ export class Nrf52 implements DeviceDriver {
    * has to be identified again, so the cached identity goes; the device id stays only as what
    * the next maint INFO must match.
    */
-  #atBootloader(port: SerialPort | null): void {
+  #atBootloader(port: SerialPort | null, picked = false): void {
     this.#mode = "bootloader";
     this.#bootPort = port;
     this.#identity = null;
+    this.#bootTrusted = port !== null && this.#isTheDevice(port, picked);
+  }
+
+  /**
+   * Whether a bootloader port is the device maint reported (see #bootTrusted). A USB serial number
+   * (the Adafruit bootloader's is the FICR id) that names another device is refused outright.
+   */
+  #isTheDevice(port: SerialPort, picked: boolean): boolean {
+    const known = this.#deviceId ?? this.#expectId;
+    const sn = serialNumberOf(port);
+    if (known !== null && sn !== null) {
+      if (sn.toUpperCase() !== known.toUpperCase()) {
+        this.#bootPort = null;
+        throw this.#err(
+          "DEVICE_CHANGED",
+          `The bootloader port belongs to device ${sn}, but ${known} was expected: a different board answered. Nothing was written to it.`,
+        );
+      }
+      return true;
+    }
+    return !picked || known === null;
   }
 
   /** From the running app (or a port the user picks): touch it and take the bootloader port. */
@@ -338,17 +438,19 @@ export class Nrf52 implements DeviceDriver {
       await this.#maintToBootloader(ctx);
       return { vid: info.usbVendorId, pid: info.usbProductId };
     }
+    const granted = await this.#grantedUnique(this.#usb.app);
+    const picked = granted === null;
     const port =
-      (await this.#grantedUnique(this.#usb.app)) ??
+      granted ??
       (await ctx.ui.pickPort({
-        purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. If it runs other firmware it is not listed: double-tap its reset button so its bootloader appears, then choose that port.`,
+        purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. If it runs other firmware, or shows no port at all, it is not listed: ${lower(doublePressText(this.board.name))} so its bootloader appears, then choose that port.\n\n${bluetoothDfuText(this.board.name)}`,
         filters: [...this.#usb.app, ...this.#usb.bootloader],
       }));
     this.#checkAbort(ctx);
     const info = port.getInfo();
     const seen: UsbSeen = { vid: info.usbVendorId, pid: info.usbProductId };
     if (await this.#isBootloader(port, ctx)) {
-      this.#atBootloader(port);
+      this.#atBootloader(port, picked);
       return null; // already in the bootloader: no app was seen
     }
     if (matchesFilters(port, this.#usb.maint)) {
@@ -365,11 +467,12 @@ export class Nrf52 implements DeviceDriver {
     // The touch worked: the board is in its bootloader now, whether or not its port is found.
     this.#atBootloader(null);
     await this.#waitGone(port, ctx);
-    this.#bootPort = await this.#getPort(
+    const boot = await this.#getPort(
       this.#usb.bootloader,
       ctx,
-      `The ${this.board.name} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, double-tap its reset button.`,
+      `The ${this.board.name} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, ${lower(doublePressText(this.board.name))}.`,
     );
+    this.#atBootloader(boot, this.#picked);
     return seen;
   }
 
@@ -425,11 +528,13 @@ export class Nrf52 implements DeviceDriver {
     }
     this.#maintPort = null;
     await this.#waitGone(port, ctx);
-    this.#atBootloader(await this.#bootPortOrDoubleTap(ctx));
+    const boot = await this.#bootPortOrDoubleTap(ctx);
+    this.#atBootloader(boot, this.#picked);
   }
 
   /** The bootloader port if it shows up on its own, else after the user double-taps reset. */
   async #bootPortOrDoubleTap(ctx: RunCtx): Promise<SerialPort> {
+    this.#picked = false;
     try {
       return await waitBack(this.#usb.bootloader, this.#grace, {
         serial: this.#serial(),
@@ -441,7 +546,7 @@ export class Nrf52 implements DeviceDriver {
     }
     await ctx.ui.instruct({
       title: "Put the board in its bootloader",
-      body: `Double-tap the reset button of the ${this.board.name} so its bootloader drive appears, then continue.`,
+      body: `${doublePressText(this.board.name)} so its bootloader drive appears, then continue.\n\nIf it shows nothing on USB: ${bluetoothDfuText(this.board.name)}`,
       action: "Continue",
     });
     this.#checkAbort(ctx);
@@ -456,7 +561,10 @@ export class Nrf52 implements DeviceDriver {
     this.#checkAbort(ctx);
     if (this.#mode === "maint") await this.#maintToBootloader(ctx);
     else if (this.#mode !== "bootloader") await this.#appToBootloader(ctx);
-    if (this.#bootPort === null) this.#atBootloader(await this.#bootPortOrDoubleTap(ctx));
+    if (this.#bootPort === null) {
+      const boot = await this.#bootPortOrDoubleTap(ctx);
+      this.#atBootloader(boot, this.#picked);
+    }
     if (this.#bootPort === null) throw this.#err("NO_PORT", "The bootloader port was not found.");
     return this.#bootPort;
   }
@@ -465,6 +573,14 @@ export class Nrf52 implements DeviceDriver {
 
   async #dfu(pkg: DfuPackage, label: DfuLabel, ctx: RunCtx): Promise<void> {
     const port = await this.#toBootloader(ctx);
+    if ((label === "wipe" || label === "otafix") && !this.#bootTrusted) {
+      // Between maint (which proved the device) and this write the port was chosen by hand: it
+      // may be another board's, and these two cannot be taken back.
+      throw this.#err(
+        "DEVICE_UNVERIFIED",
+        `The bootloader port had to be chosen by hand, so it cannot be shown to be the board that was backed up (${this.#deviceId ?? this.#expectId ?? "unknown"}). Nothing was sent. Unplug other boards of this kind and run it again.`,
+      );
+    }
     ctx.log("info", `Sending ${label} (${String(pkg.bin.length)} bytes) over serial DFU.`);
     const done = { sent: false };
     try {
@@ -506,8 +622,12 @@ export class Nrf52 implements DeviceDriver {
         this.#forgetDriveBond();
         break;
       case "otafix":
-        // The new bootloader runs; the drive must be read again.
+        // The board resets and the MBR copies the new bootloader into place: leave it alone for
+        // that. OTAFIX then starts in Bluetooth DFU mode (the app was erased), so the port comes
+        // back only once the user double-presses reset (waitBootloader). The drive must be read
+        // again.
         this.#atBootloader(null);
+        await sleep(this.#copyMs, ctx.signal, this.#state);
         break;
     }
   }

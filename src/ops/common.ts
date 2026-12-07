@@ -27,7 +27,9 @@ export type OpErrorCode =
   | "E_NOT_BLANK"
   | "E_PLAN_OVERWRITES_DATA"
   | "E_UNSUPPORTED"
-  | "E_INTERRUPTED";
+  | "E_INTERRUPTED"
+  /** The bootloader update stopped at the user's request with the new bootloader in place. */
+  | "E_OTAFIX_PAUSED";
 
 /** A refusal made by an operation itself, before or between device writes. */
 export class OpError extends Error {
@@ -85,6 +87,11 @@ export interface NrfDriver extends DeviceDriver {
   packageApp(app: Uint8Array): Promise<{ bin: Uint8Array; dat: Uint8Array }>;
   /** The device's SHA-256 of whole data regions, through maint. */
   regionSha256(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, string>>;
+  /**
+   * Wait for the bootloader port to come back and take it; with `pick`, a longer wait and then
+   * the port chooser. False when none came (or the chooser was closed).
+   */
+  waitBootloader(ctx: RunCtx, o: { pick: boolean; purpose?: string }): Promise<boolean>;
 }
 
 /** The nRF54L15 driver (src/drivers/nrf54/driver.ts): identify gives the FICR id, null when locked. */
@@ -107,7 +114,9 @@ export function isNrf(d: DeviceDriver): d is NrfDriver {
     "packageApp" in d &&
     typeof d.packageApp === "function" &&
     "regionSha256" in d &&
-    typeof d.regionSha256 === "function"
+    typeof d.regionSha256 === "function" &&
+    "waitBootloader" in d &&
+    typeof d.waitBootloader === "function"
   );
 }
 
@@ -474,11 +483,17 @@ export class Run {
   readonly #op: JournalOp;
   readonly #board: string;
   readonly #ctx: RunCtx;
+  #device: string | null = null;
 
   constructor(op: JournalOp, board: string, ctx: RunCtx) {
     this.#op = op;
     this.#board = board;
     this.#ctx = ctx;
+  }
+
+  /** Key the journal by this device from the next step on (upper-case hex). */
+  setDevice(id: string): void {
+    this.#device = id.toUpperCase();
   }
 
   /** Record a step. `writes` says the device may change from here on. */
@@ -487,7 +502,11 @@ export class Run {
       checkAbort(this.#ctx);
       this.wrote = true;
     }
-    journalWrite({ op: this.#op, board: this.#board, step });
+    journalWrite(
+      this.#device === null
+        ? { op: this.#op, board: this.#board, step }
+        : { op: this.#op, board: this.#board, step, device: this.#device },
+    );
   }
 
   /** Run `fn`; clear the journal on success; on a device error after a write, say what to do. */

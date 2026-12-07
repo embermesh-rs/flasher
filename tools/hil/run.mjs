@@ -7,6 +7,7 @@
 //
 // ops:  identify | read | backup | flash | restore | erase | reset | backup-open | ctrl-ap
 //       otafix | otafix-check (nRF52840: the OTAFIX bootloader update, and its package dry run)
+//       otafix-finish (nRF52840: the update from the wipe on, after the updater went on earlier)
 // See tools/hil/README.md.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -33,6 +34,7 @@ const OPS = [
   "ctrl-ap",
   "otafix",
   "otafix-check",
+  "otafix-finish",
 ];
 const ROLE_IN_NAME = /_(companion|repeater|room_server|sensor|kiss|observer)(-ota)?\.(zip|uf2|hex)$/;
 
@@ -73,6 +75,13 @@ const { values: a, positionals } = parseArgs({
     after: { type: "string", default: "restore" },
     info: { type: "string" },
     "no-app": { type: "boolean", default: false },
+    // Instructions (title substrings) the bench stops at: it cannot press a button. The op sees
+    // the dialog closed. otafix: --stop-at-instruct "Double-press".
+    "stop-at-instruct": { type: "string", multiple: true, default: [] },
+    // BENCH ONLY (otafix): accept an installed bootloader EQUAL to the pinned one, so the update
+    // can be re-run on a board that already has it. The shipped rule (em-web otafixCheck: the
+    // installed version must be lower) is untouched; only this process's injected em is wrapped.
+    "bench-allow-same-version": { type: "boolean", default: false },
   },
 });
 const op = positionals[0];
@@ -119,6 +128,33 @@ const server = await createServer({
 });
 let code = 0;
 let driver = null;
+let userPort = null;
+
+/**
+ * BENCH ONLY (--bench-allow-same-version): em with otafixCheck relaxed for an installed version
+ * EQUAL to the pin (a newer one is still refused, and every other check is em-web's own: the
+ * equal version is checked as 0.0.1, so the real rules run on the rest).
+ */
+function benchSameVersionEm(em, log) {
+  const real = em.otafixCheck;
+  return {
+    ...em,
+    otafixCheck(board, infoText, pinnedJson) {
+      try {
+        return real(board, infoText, pinnedJson);
+      } catch (e) {
+        if (e?.code !== "E_OTAFIX_NOT_NEWER") throw e;
+        const pinned = JSON.parse(pinnedJson);
+        // INFO_UF2.TXT's version reads "UF2 Bootloader <version>": compare its last word.
+        const info = em.parseBootInfo(infoText);
+        if (info.version.split(/\s+/).at(-1) !== pinned.version) throw e;
+        log(`BENCH --bench-allow-same-version: installed ${info.version} equals the pin; allowing the update`);
+        const plan = real(board, infoText.replace(pinned.version, "0.0.1"), pinnedJson);
+        return { ...plan, from: info.version };
+      }
+    },
+  };
+}
 try {
   const load = (p) => server.ssrLoadModule(p);
   const rawEm = await load("/vendor/em-web/em_web.js");
@@ -141,7 +177,10 @@ try {
   // Node has no Worker: run the same hash-wasm Argon2id (same parameters) on the main thread.
   const { setOpsDeps } = await load("/src/ops/deps.ts");
   const { argon2idRaw } = await load("/src/backup/kdf-core.ts");
-  setOpsDeps({ envelope: { kdf: argon2idRaw } });
+  setOpsDeps({
+    envelope: { kdf: argon2idRaw },
+    ...(a["bench-allow-same-version"] ? { em: benchSameVersionEm(em, log) } : {}),
+  });
 
   const board = em.boards().find((b) => b.name === a.board || b.alias === a.board);
   if (!board) {
@@ -176,7 +215,7 @@ try {
         maintProtocol: 1,
       });
     }
-    const otafixOp = op === "otafix" || op === "otafix-check";
+    const otafixOp = op === "otafix" || op === "otafix-check" || op === "otafix-finish";
     if (otafixOp) {
       if (!nrf) throw new Error("otafix is for nRF52840 boards");
       if (!a.updater || !a.wipe || !a.lock) throw new Error(`${op} needs --updater, --wipe and --lock`);
@@ -240,13 +279,14 @@ try {
     }
   }
 
-  const user = makeUserPort({
+  const user = (userPort = makeUserPort({
     yes: a.yes,
     log,
     serial,
     usb: nrf54 ? serial : null,
     drive: nrf ? () => readBootDrive(a.serial, log) : null,
-  });
+    stopAt: a["stop-at-instruct"],
+  }));
   const ctrl = new AbortController();
   process.on("SIGINT", () => ctrl.abort());
   const lastPct = new Map();
@@ -392,13 +432,53 @@ try {
       ctx,
     );
     log("restore ok");
-  } else if (op === "otafix-check" || op === "otafix") {
+  } else if (op === "otafix-check" || op === "otafix" || op === "otafix-finish") {
     const verified = async (path) =>
       release.fetchVerified(release.manifest.files.find((f) => f.path === path));
     const updaterImg = await verified(benchPath(a.updater, true));
     const wipeImg = await verified(benchPath(a.wipe, true));
     if (!["restore", "fresh"].includes(a.after)) throw new Error("--after is restore or fresh");
-    if (op === "otafix-check") {
+    if (op === "otafix-finish") {
+      // Steps from the wipe on (ops/otafix.ts otafixFinish): the drive must show the pinned
+      // bootloader already. The data goes back from --archive (a backup of this node), else from
+      // the backup the op takes first.
+      const { otafixFinish } = await load("/src/ops/otafix.ts");
+      if (a.archive) {
+        log(`PICKER open "${basename(a.archive)}" (showOpenFilePicker)`);
+        user.prompts.push({ kind: "open", title: basename(a.archive), answer: true });
+      }
+      if (a.after === "fresh" && !a.out && !a.archive) {
+        throw new Error("--after fresh needs --out or --archive (the backup must be saved)");
+      }
+      if (a.out) mkdirSync(a.out, { recursive: true, mode: 0o700 });
+      await otafixFinish(
+        driver,
+        {
+          updater: updaterImg,
+          after: a.after,
+          install: a["no-app"] ? null : releaseImage,
+          wipe: wipeImg,
+          ...(a.archive
+            ? { archive: { bytes: new Uint8Array(readFileSync(a.archive)), passphrase: passphrase() } }
+            : {}),
+          ...(a.out
+            ? {
+                passphrase: passphrase(),
+                save: async (name, bytes) => {
+                  const p = join(a.out, basename(name));
+                  log(`PICKER save "${basename(name)}" (showSaveFilePicker)`);
+                  user.prompts.push({ kind: "save", title: basename(name), answer: true });
+                  writeFileSync(p, bytes, { mode: 0o600 });
+                  log(`saved ${p} (${bytes.length} bytes)`);
+                },
+              }
+            : {}),
+        },
+        session,
+        ctx,
+      );
+      log("otafix-finish ok");
+    } else if (op === "otafix-check") {
       // Dry run, no device: the package checks the op and the driver make before a write.
       const { nrfZip } = await load("/src/ops/flash.ts");
       const { startPayload, eraseWaitMs } = await load("/src/drivers/nrf52/dfu.ts");
@@ -481,6 +561,11 @@ try {
   code = 1;
   const err = e instanceof Error ? e : new Error(String(e));
   log(`FAILED ${err.name}${err.code ? ` [${err.code}]` : ""}: ${err.message}`);
+  if (userPort?.stoppedAt && err.code === "E_OTAFIX_PAUSED") {
+    // The run stopped where it was told to (the bench cannot press reset): that is the result.
+    log(`BENCH STOP: the run reached the instruction "${userPort.stoppedAt}" and stopped as asked.`);
+    code = 0;
+  }
   if (err.state) log(`device state: ${err.state}`);
   if (err.cause) log(`cause: ${err.cause instanceof Error ? err.cause.message : String(err.cause)}`);
   if (process.env.EM_HIL_STACK) {
