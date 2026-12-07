@@ -42,9 +42,24 @@ layers when the repo files are identical and the `firmware` context is omitted.
       -p 127.0.0.1:8080:8080 embermesh-flasher:dev
     curl -sI http://127.0.0.1:8080/
 
+## Published image
+
+`ghcr.io/embermesh-rs/flasher`, linux/amd64, built by `.github/workflows/docker.yml` after `ci.yml` passes.
+The workflow runs `node scripts/fetch-firmware.mjs` (pinned keys only, no override flags) and passes
+`--build-context firmware=public/firmware`, with no layer cache. It does not run for pull requests.
+
+| Trigger          | Tags pushed                                |
+| ---------------- | ------------------------------------------ |
+| push to `main`   | `latest`, `sha-<short>`                    |
+| push to `dev`    | `dev`, `sha-<short>`                       |
+| push of tag `v*` | the tag name, e.g. `v1.2.3`, `sha-<short>` |
+
+Tags other than `sha-<short>` move or are chosen by hand; deploy by digest, not by tag.
+
 ## Deploy (owner)
 
-1. Push the image from CI and note its digest.
+1. The `docker` workflow (`.github/workflows/docker.yml`) publishes the image; take the digest from its job summary
+   (or `docker buildx imagetools inspect ghcr.io/embermesh-rs/flasher:<tag>`).
 2. In `deploy/stack.yml` replace `sha256:REPLACE` with that digest, and `REPLACE_WITH_PROXY_NETWORK` with your proxy's overlay network.
 3. Add your ingress labels (commented Traefik example included) for flasher.embermesh.dev.
 4. `docker stack deploy -c deploy/stack.yml flasher`
