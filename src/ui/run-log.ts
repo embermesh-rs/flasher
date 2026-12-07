@@ -1,0 +1,145 @@
+// The run panel: title, progress bar, step list and log. Also the RunCtx adapter the ops use.
+import type { RunCtx, UserPort } from "../drivers/types";
+import { fill, h } from "./dom";
+
+export type RunStatus = "running" | "done" | "stopped" | "failed";
+
+/** What a run reports to the panel. */
+export interface RunView {
+  begin(title: string, steps: readonly string[]): void;
+  startStep(i: number): void;
+  endStep(i: number, seconds: number): void;
+  setProgress(fraction: number): void;
+  log(level: "info" | "warn" | "error", text: string): void;
+  finish(status: Exclude<RunStatus, "running">): void;
+}
+
+export interface RunPanel extends RunView {
+  readonly element: HTMLElement;
+  /** Called when the user asks to stop; the run honours it between steps. */
+  onStop(handler: () => void): void;
+}
+
+const BADGE: Record<RunStatus, { cls: string; text: string }> = {
+  running: { cls: "b-vio", text: "In progress" },
+  done: { cls: "b-ok", text: "Done" },
+  stopped: { cls: "b-warn", text: "Stopped" },
+  failed: { cls: "b-bad", text: "Failed" },
+};
+
+export function createRunPanel(): RunPanel {
+  const title = h("h2", { id: "run-title", tabindex: "-1" }, "Running");
+  const badge = h("span", { class: "badge b-vio", role: "status" }, "In progress");
+  const stop = h(
+    "button",
+    { type: "button", class: "btn small", "data-key": "stop" },
+    "Stop after this step",
+  );
+  const bar = h("i");
+  const prog = h(
+    "div",
+    {
+      class: "prog",
+      role: "progressbar",
+      "aria-labelledby": "run-title",
+      "aria-valuemin": 0,
+      "aria-valuemax": 100,
+      "aria-valuenow": 0,
+    },
+    bar,
+  );
+  const steps = h("ol", { class: "steps" });
+  const log = h("div", { class: "log mono", role: "log", tabindex: "0", "aria-label": "Run log" });
+  const element = h(
+    "section",
+    { class: "card run", "aria-labelledby": "run-title", hidden: true },
+    h("div", { class: "dev-head" }, title, h("div", { class: "row" }, stop, badge)),
+    prog,
+    steps,
+    log,
+  );
+  let items: HTMLElement[] = [];
+  let stopHandler: () => void = () => undefined;
+  stop.addEventListener("click", () => {
+    stop.disabled = true;
+    stopHandler();
+  });
+
+  const setBadge = (s: RunStatus): void => {
+    badge.className = `badge ${BADGE[s].cls}`;
+    badge.textContent = BADGE[s].text;
+  };
+  const setProgress = (f: number): void => {
+    const pct = Math.round(Math.min(1, Math.max(0, f)) * 100);
+    bar.style.width = `${String(pct)}%`;
+    prog.setAttribute("aria-valuenow", String(pct));
+  };
+
+  return {
+    element,
+    onStop(handler) {
+      stopHandler = handler;
+    },
+    begin(t, labels) {
+      element.hidden = false;
+      title.textContent = t;
+      setBadge("running");
+      setProgress(0);
+      stop.hidden = false;
+      stop.disabled = false;
+      log.textContent = "";
+      items = labels.map((label) =>
+        h(
+          "li",
+          { class: "pending" },
+          h("span", { class: "ic" }),
+          h("span", {}, label),
+          h("span", { class: "t" }),
+        ),
+      );
+      fill(steps, ...items);
+      element.scrollIntoView({
+        behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+        block: "nearest",
+      });
+    },
+    startStep(i) {
+      const li = items[i];
+      if (li) li.className = "now";
+    },
+    endStep(i, seconds) {
+      const li = items[i];
+      if (!li) return;
+      li.className = "done";
+      const ic = li.querySelector(".ic");
+      const t = li.querySelector(".t");
+      if (ic) ic.textContent = "✓";
+      if (t) t.textContent = `${seconds.toFixed(1)} s`;
+    },
+    setProgress,
+    log(level, text) {
+      const line = h("div", { class: level === "info" ? "" : `l-${level}` }, text);
+      log.append(line);
+      log.scrollTop = log.scrollHeight;
+    },
+    finish(status) {
+      setBadge(status);
+      stop.hidden = true;
+      if (status === "done") setProgress(1);
+    },
+  };
+}
+
+/** Adapt a run panel to the RunCtx the ops and drivers are written against. */
+export function makeRunCtx(view: RunView, signal: AbortSignal, ui: UserPort): RunCtx {
+  return {
+    signal,
+    ui,
+    log: (level, text) => {
+      view.log(level, text);
+    },
+    progress: (p) => {
+      view.setProgress(p.total > 0 ? p.done / p.total : 0);
+    },
+  };
+}
