@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { MEM_AP, Swd, dapjsFactory } from "../../../src/drivers/nrf54/swd";
+import {
+  ABORT_CLEAR,
+  ABORT_DAPABORT,
+  DapProtocolError,
+  DapTransferError,
+  MEM_AP,
+  Swd,
+  WAIT_RETRY,
+  dapjsFactory,
+  writeAbortRequest,
+  type DapProxy,
+} from "../../../src/drivers/nrf54/swd";
 import { DapUsbTransport, ProbeError, findDapInterface } from "../../../src/drivers/nrf54/usb";
 import { FakeProbe, FakeTarget } from "./fake-dap";
 
@@ -86,9 +97,109 @@ describe("Swd", () => {
     const t = new FakeTarget();
     const { swd } = await open(t);
     t.locked = true;
-    await expect(swd.read32(0)).rejects.toThrow(/Transfer/);
+    await expect(swd.read32(0)).rejects.toThrow(/DAP_Transfer ended with FAULT/);
     t.locked = false;
     t.rram.set([1, 2, 3, 4], 0);
     expect(await swd.read32(0)).toBe(0x0403_0201);
+  });
+
+  it("reports the real ack and done count of a faulting block read", async () => {
+    const t = new FakeTarget();
+    const { swd } = await open(t);
+    t.locked = true;
+    const err: unknown = await swd.readWords(0, 4).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(DapTransferError);
+    if (!(err instanceof DapTransferError)) return;
+    expect(err.ack).toBe("FAULT");
+    expect(err.command).toBe("DAP_TransferBlock");
+    expect([err.done, err.total]).toEqual([0, 4]);
+    expect(err.abortFailure).toBeUndefined();
+  });
+
+  it("clears sticky errors with a well-formed DAP_WriteABORT after a FAULT", async () => {
+    const t = new FakeTarget();
+    const { swd } = await open(t);
+    t.locked = true;
+    await expect(swd.read32(0)).rejects.toBeInstanceOf(DapTransferError);
+    expect(t.log.writeAborts).toHaveLength(1);
+    expect([...(t.log.writeAborts[0] ?? [])]).toEqual([0x08, 0, ABORT_CLEAR, 0, 0, 0]);
+  });
+});
+
+describe("dapjsFactory", () => {
+  it("configures 0xFFFF WAIT retries after DAPjs connect()", async () => {
+    const { t } = await open();
+    expect(t.log.waitRetry).toBe(WAIT_RETRY);
+    expect(WAIT_RETRY).toBe(0xffff);
+  });
+
+  it("reports a reply with the wrong command byte as a protocol error", async () => {
+    const probe = new FakeProbe();
+    const transport = new DapUsbTransport(probe);
+    await transport.open();
+    const dap = await dapjsFactory(transport);
+    await dap.connect();
+    const read = transport.read.bind(transport);
+    transport.read = async () => {
+      transport.read = read;
+      await read();
+      return new DataView(new Uint8Array([0x06, 0, 0, 1]).buffer);
+    };
+    await expect(dap.transfer([{ ap: false, read: true, reg: 0 }])).rejects.toBeInstanceOf(
+      DapProtocolError,
+    );
+  });
+
+  it("reports a short DAP_Transfer reply as a protocol error, not a RangeError", async () => {
+    const probe = new FakeProbe();
+    const transport = new DapUsbTransport(probe);
+    await transport.open();
+    const dap = await dapjsFactory(transport);
+    await dap.connect();
+    const read = transport.read.bind(transport);
+    transport.read = async () => {
+      transport.read = read;
+      await read();
+      return new DataView(new Uint8Array([0x05, 1, 1]).buffer); // OK, but no data word
+    };
+    await expect(dap.transfer([{ ap: false, read: true, reg: 0 }])).rejects.toBeInstanceOf(
+      DapProtocolError,
+    );
+  });
+});
+
+describe("DAP_WriteABORT", () => {
+  it("is 6 bytes: command, DAP index, then the value little-endian", () => {
+    expect([...writeAbortRequest(0x1e)]).toEqual([0x08, 0x00, 0x1e, 0, 0, 0]);
+    expect([...writeAbortRequest(0x8000_001f)]).toEqual([0x08, 0x00, 0x1f, 0, 0, 0x80]);
+  });
+
+  it("aborts the pending AP access after a WAIT and keeps the WAIT when ABORT fails", async () => {
+    const written: number[] = [];
+    const abortError = new DapProtocolError("short reply");
+    const dap: DapProxy = {
+      connect: () => Promise.resolve(),
+      disconnect: () => Promise.resolve(),
+      transfer: () => Promise.reject(new DapTransferError("DAP_Transfer", "WAIT", 2, 4)),
+      readDrw: () => Promise.reject(new Error("unused")),
+      writeDrw: () => Promise.reject(new Error("unused")),
+      writeAbort: (v) => {
+        written.push(v);
+        return Promise.reject(abortError);
+      },
+    };
+    const swd = new Swd(dap, 64);
+    const err: unknown = await swd.read32(0).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(written).toEqual([ABORT_CLEAR | ABORT_DAPABORT]);
+    expect(err).toBeInstanceOf(DapTransferError);
+    if (!(err instanceof DapTransferError)) return;
+    expect(err.ack).toBe("WAIT");
+    expect(err.abortFailure).toBe(abortError);
   });
 });

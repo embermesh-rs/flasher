@@ -11,7 +11,8 @@
 //   clears the boot marker (POWER.GPREGRET[1] and its copy in retained RAM) like the CLI's flash.
 // - eraseChip (recover): CTRL-AP ERASEALL with the status/retry handling of probe-rs's nRF54L
 //   sequence. It refuses when ERASEPROTECT is on (only the firmware's key can lift it).
-// - reset: release debug, SYSRESETREQ, then let go of the probe.
+// - reset: SYSRESETREQ with the core still halted, wait for DHCSR S_RESET_ST, then release debug
+//   and let go of the probe.
 //
 // Nothing outside 0..board.flashSize is written except the RRAMC, DHCSR/AIRCR and the boot marker
 // registers named below; UICR (0x00FFD000) never is. DeviceError state: "untouched" until the first
@@ -28,7 +29,16 @@ import {
   type WriteOptions,
 } from "../types";
 import { isAborted, restate } from "../util";
-import { AP_CSW, AP_IDR, MEM_AP, Swd, dapjsFactory, type DapFactory } from "./swd";
+import {
+  AP_CSW,
+  AP_IDR,
+  DapProtocolError,
+  DapTransferError,
+  MEM_AP,
+  Swd,
+  dapjsFactory,
+  type DapFactory,
+} from "./swd";
 import {
   DapUsbTransport,
   ProbeError,
@@ -64,6 +74,7 @@ const AIRCR = 0xe000_ed0c;
 const DHCSR_HALT = 0xa05f_0003; // DBGKEY | C_HALT | C_DEBUGEN
 const DHCSR_RELEASE = 0xa05f_0000; // DBGKEY, debug off
 const DHCSR_S_HALT = 1 << 17;
+const DHCSR_S_RESET_ST = 1 << 25;
 const AIRCR_SYSRESETREQ = 0x05fa_0004;
 // AP layout (spike): AP0/AP1 AHB-AP (AP0 = Cortex-M33), AP2 CTRL-AP.
 const CSW_DEVICE_EN = 1 << 6;
@@ -159,6 +170,24 @@ function equal(a: Uint8Array, b: Uint8Array): boolean {
   return d === 0;
 }
 
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** What a failed SWD transfer means for the user. */
+function transferText(e: DapTransferError): string {
+  switch (e.ack) {
+    case "WAIT":
+      return "the chip kept the debug bus busy for longer than the probe waits (SWD WAIT). Unplug the board, plug it back in and retry";
+    case "FAULT":
+      return "the chip refused a debug access (SWD FAULT)";
+    case "NO_ACK":
+      return "the chip did not answer over SWD (no ACK). Check that the board is plugged in, then retry";
+    default:
+      return "the SWD link to the chip is unreliable (a transfer failed without an ACK error). Try another USB port or cable";
+  }
+}
+
 const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 interface Sector {
@@ -216,8 +245,15 @@ export class Nrf54 implements DeviceDriver {
     if (name === "SecurityError" || name === "NotAllowedError") {
       return this.#err("WEBUSB_DENIED", `${what}: the browser refused access to the probe.`, e);
     }
-    if (/^Transfer response|Transfer count mismatch/.test(msg)) {
-      return this.#err(code, `${what}: the chip did not answer over SWD (${msg}).`, e);
+    if (e instanceof DapTransferError) {
+      const abort =
+        e.abortFailure === undefined
+          ? ""
+          : ` Clearing the debug port's error state afterwards failed too (${errText(e.abortFailure)}).`;
+      return this.#err(code, `${what}: ${transferText(e)} (${msg})${abort}`, e);
+    }
+    if (e instanceof DapProtocolError) {
+      return this.#err(code, `${what}: the probe gave an answer that does not parse (${msg}).`, e);
     }
     return this.#err(code, `${what}: ${msg}`, e);
   }
@@ -318,6 +354,28 @@ export class Nrf54 implements DeviceDriver {
       if ((await s.swd.read32(addr)) & mask) return;
     }
     throw this.#err("NRF54_TIMEOUT", `Timed out ${what}.`);
+  }
+
+  /**
+   * Wait until DHCSR shows that the core went through reset (S_RESET_ST, cleared by reading it)
+   * and is out of it again (the next read shows it clear). `seen`: the reset is already known to
+   * have happened (an unacknowledged AIRCR write).
+   */
+  async #waitReset(s: Session, seen: boolean): Promise<void> {
+    for (let i = 0; i < this.#t.busPolls; i++) {
+      let v: number;
+      try {
+        v = await s.swd.read32(DHCSR);
+      } catch (e) {
+        // The access can fail while the system is in reset; Swd has cleared the error state.
+        if (!(e instanceof DapTransferError)) throw e;
+        seen = true;
+        continue;
+      }
+      if (v & DHCSR_S_RESET_ST) seen = true;
+      else if (seen) return;
+    }
+    throw this.#err("NRF54_TIMEOUT", "Timed out waiting for the chip to reset.");
   }
 
   async #drop(s: Session): Promise<void> {
@@ -695,15 +753,22 @@ export class Nrf54 implements DeviceDriver {
         await s.swd.writeAp(CTRL_AP, CTRL_RESET, RESET_HARD);
         await s.swd.writeAp(CTRL_AP, CTRL_RESET, RESET_NONE);
       } else {
-        await s.swd.write32(DHCSR, DHCSR_RELEASE);
+        // SYSRESETREQ while the core is still halted, so the old image never runs again on RRAM
+        // that was just rewritten; debug is released only once the reset has happened (probe-rs
+        // reset_system / debug_core_stop order). Releasing first let the old image run briefly.
+        let acked = true;
         try {
           await s.swd.write32(AIRCR, AIRCR_SYSRESETREQ);
-        } catch {
+        } catch (e) {
+          if (!(e instanceof DapTransferError)) throw e;
           // The core may reset before the write is acknowledged. SYSRESETREQ does not reset the
           // debug port, so it must still answer; if it does not, that error is the one reported.
           ctx.log("info", "The reset write was not acknowledged; checking the debug port.");
           await s.swd.powerUp();
+          acked = false;
         }
+        await this.#waitReset(s, !acked);
+        await s.swd.write32(DHCSR, DHCSR_RELEASE);
       }
       s.halted = false;
       await this.#drop(s);

@@ -34,6 +34,12 @@ export interface ProbeLog {
   commits: number;
   dhcsrWrites: number[];
   maxCommand: number;
+  /** DHCSR writes and system resets, in order ("dhcsr:<hex>" / "sysreset"). */
+  debugEvents: string[];
+  /** DAP_WriteABORT requests, as sent. */
+  writeAborts: Uint8Array[];
+  /** WAIT retries from the last DAP_TransferConfigure. */
+  waitRetry: number;
 }
 
 export class FakeTarget {
@@ -67,7 +73,12 @@ export class FakeTarget {
     commits: 0,
     dhcsrWrites: [],
     maxCommand: 0,
+    debugEvents: [],
+    writeAborts: [],
+    waitRetry: 0,
   };
+  /** DHCSR.S_RESET_ST: set by a system reset, cleared by reading DHCSR. */
+  #resetSticky = false;
 
   // DP/AP state
   #select = 0;
@@ -110,7 +121,11 @@ export class FakeTarget {
     }
     if (a === RRAMC + 0x418) return this.#buffer.size === 0 ? 1 : 0;
     if (a === RRAMC + 0x500) return this.#config;
-    if (a === 0xe000_edf0) return this.halted ? (1 << 17) | 1 : 0;
+    if (a === 0xe000_edf0) {
+      const st = this.#resetSticky ? 1 << 25 : 0;
+      this.#resetSticky = false;
+      return (st | (this.halted ? (1 << 17) | 1 : 0)) >>> 0;
+    }
     return this.mem.get(a) ?? 0;
   }
 
@@ -139,13 +154,17 @@ export class FakeTarget {
     }
     if (a === 0xe000_edf0) {
       this.log.dhcsrWrites.push(v >>> 0);
+      this.log.debugEvents.push(`dhcsr:${(v >>> 0).toString(16)}`);
       if (v >>> 16 === 0xa05f) this.halted = (v & 2) !== 0;
       return;
     }
     if (a === 0xe000_ed0c) {
       if (v >>> 0 === 0x05fa_0004) {
         this.log.sysResets++;
+        this.log.debugEvents.push("sysreset");
+        // A warm reset clears C_HALT (no reset vector catch is set); S_RESET_ST records it.
         this.halted = false;
+        this.#resetSticky = true;
         this.mem.delete(0x2003_9fec);
         if (this.aircrNoAck) throw new Fault("no ack");
       }
@@ -389,9 +408,14 @@ export class FakeProbe implements UsbDeviceLike {
       }
       case 0x02:
         return new Uint8Array([0x02, 1]); // DAP_Connect: SWD
-      case 0x03:
-      case 0x04:
       case 0x08:
+        this.target.log.writeAborts.push(req);
+        // A well-formed DAP_WriteABORT is 6 bytes; anything else is an error status.
+        return new Uint8Array([cmd, req.length === 6 ? 0 : 0xff]);
+      case 0x04:
+        this.target.log.waitRetry = dv.getUint16(2, true);
+        return new Uint8Array([cmd, 0]);
+      case 0x03:
       case 0x11:
       case 0x12:
       case 0x13:
