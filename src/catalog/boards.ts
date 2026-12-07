@@ -55,7 +55,7 @@ function viaLabel(b: BoardInfo): string {
     ? "Web Serial, USB-Serial-JTAG (303A:1001)"
     : b.chip === "nRF52840"
       ? "Web Serial, app CDC then bootloader CDC"
-      : "WebUSB, on-board CMSIS-DAP probe";
+      : "WebUSB to the on-board debug probe";
 }
 
 /** One board as the UI sees it, with no release applied (no roles) and no device connected. */
@@ -67,7 +67,7 @@ export function toUiBoard(b: BoardInfo): UiBoard | null {
       ? ["install", "backup", "restore", "erase", "bootloader"]
       : b.chip === "ESP32-S3"
         ? ["install", "backup", "restore", "erase", "recover"]
-        : ["install", "backup", "restore", "erase"];
+        : ["install", "backup", "restore", "erase", "recover"];
   return {
     id: b.name,
     name: ui.name,
@@ -75,7 +75,7 @@ export function toUiBoard(b: BoardInfo): UiBoard | null {
     chip: b.chip,
     status: "ok",
     via: viaLabel(b),
-    idKind: b.chip === "ESP32-S3" ? "MAC" : b.chip === "nRF52840" ? "USB serial" : "Probe serial",
+    idKind: b.chip === "ESP32-S3" ? "MAC" : b.chip === "nRF52840" ? "USB serial" : "Device ID",
     deviceId: "",
     firmware: "Not read yet",
     bootloader: "Not read yet",

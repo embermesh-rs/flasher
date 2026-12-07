@@ -46,7 +46,8 @@ export const BOARD_UI: Readonly<Record<string, BoardUi>> = {
     chipLabel: "nRF52840",
     usb: usb("lilygo-techo"),
   },
-  // nRF54L15 boards talk SWD over WebUSB, not Web Serial; no driver yet, so no serial filters.
+  // nRF54L15 boards talk SWD over WebUSB, not Web Serial, so they have no serial filters; the probe
+  // filter (2886:0066) is the driver's.
   "xiao-nrf54l15": {
     name: "Seeed XIAO nRF54L15",
     maker: "Seeed",

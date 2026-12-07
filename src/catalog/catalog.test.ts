@@ -30,8 +30,9 @@ describe("boards-ui parity with em-web", () => {
   it("agrees with em-web on each board's chip", () => {
     for (const b of emBoards()) expect(BOARD_UI[b.name]?.chip).toBe(b.chip);
   });
-  it("has serial filters for every listed board", () => {
-    for (const b of listedBoards(emBoards())) {
+  it("has serial filters for every listed board that talks over Web Serial", () => {
+    // nRF54L15 boards use WebUSB; their probe filter lives in the driver.
+    for (const b of listedBoards(emBoards()).filter((x) => x.chip !== "nRF54L15")) {
       expect(BOARD_UI[b.name]?.usb.app.length, b.name).toBeGreaterThan(0);
       expect(BOARD_UI[b.name]?.usb.bootloader.length, b.name).toBeGreaterThan(0);
     }
@@ -39,16 +40,30 @@ describe("boards-ui parity with em-web", () => {
 });
 
 describe("policy", () => {
-  it("hides rak3112 and boards whose chip has no driver", () => {
+  it("hides rak3112 and the ABLabs carrier, lists the XIAO nRF54L15", () => {
     const names = listedBoards(emBoards()).map((b) => b.name);
     expect(names).not.toContain("rak3112");
-    expect(names).not.toContain("xiao-nrf54l15");
     expect(names).not.toContain("ablabs-xiao-nrf54l15-lr2021");
     expect(names.sort()).toEqual(
-      ["heltec-t1", "lilygo-techo", "rak3401-1w", "xiao-esp32s3", "xiao-nrf52840"].sort(),
+      [
+        "heltec-t1",
+        "lilygo-techo",
+        "rak3401-1w",
+        "xiao-esp32s3",
+        "xiao-nrf52840",
+        "xiao-nrf54l15",
+      ].sort(),
     );
-    expect(HIDDEN_BOARDS).toEqual(["rak3112"]);
-    expect(CHIPS_WITH_DRIVER).not.toContain("nRF54L15");
+    expect(HIDDEN_BOARDS).toEqual(["rak3112", "ablabs-xiao-nrf54l15-lr2021"]);
+    expect(CHIPS_WITH_DRIVER).toContain("nRF54L15");
+  });
+  it("offers the nRF54L15 the usual tabs plus Recover, and its flash map from em-web", () => {
+    const ui = buildBoards(emBoards()).find((b) => b.id === "xiao-nrf54l15");
+    const info = emBoards().find((b) => b.name === "xiao-nrf54l15");
+    expect(ui?.tabs).toEqual(["install", "backup", "restore", "erase", "recover"]);
+    expect(ui?.via).toBe("WebUSB to the on-board debug probe");
+    expect(ui?.regions.find((r) => r.id === "bonds")?.start).toBe(info?.data[0]?.addr);
+    expect(ui?.regions.at(-1)?.end).toBe(info?.flashSize);
   });
   it("lists only the roles the manifest has for the board", () => {
     const files = [
@@ -75,7 +90,7 @@ describe("policy", () => {
 describe("boards", () => {
   it("builds the listed boards with no roles before a release is loaded", () => {
     const ui = buildBoards(emBoards());
-    expect(ui).toHaveLength(5);
+    expect(ui).toHaveLength(6);
     for (const b of ui) {
       expect(b.roles).toEqual([]);
       expect(b.regions.length).toBeGreaterThan(1);

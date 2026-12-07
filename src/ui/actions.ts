@@ -192,7 +192,8 @@ export async function runAction(
     case "restore": {
       const bk = s.bk;
       if (bk === null) throw new OpError("E_BAD_REQUEST", "Choose a backup file first.");
-      const esp = board.chip === "ESP32-S3";
+      // ESP32-S3 and nRF54L15 back up one flat image (full.bin); nRF52 restores data, then an app.
+      const esp = board.chip !== "nRF52840";
       await ops.restore(
         driver,
         {

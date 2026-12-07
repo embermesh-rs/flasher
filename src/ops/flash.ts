@@ -4,6 +4,7 @@
 // maint first, then the app goes on.
 import { VerifiedImage } from "../catalog/manifest";
 import { NRF52_DEVICE_TYPE, parseInitPacket, readDfuZip, uf2ToBin } from "../drivers/nrf52/dfupkg";
+import { HexError, parseIntelHex, sameSpans, type HexSpan } from "../drivers/nrf54/hex";
 import type { DeviceDriver, Identity, InstallImage, RunCtx } from "../drivers/types";
 import type { BackupFileName, EspReleaseLayout, Region, Verdict } from "../wasm/types";
 import {
@@ -14,6 +15,7 @@ import {
   fromEm,
   isEsp,
   isNrf,
+  isNrf54,
   sessionBackupFor,
   tableOf,
   type NrfDriver,
@@ -374,6 +376,137 @@ export async function prepareNrfImage(
   return localNrf(d, image, keepData, ctx);
 }
 
+type Nrf54Install = Extract<InstallImage, { kind: "nrf54" }>;
+
+function hexSpans(bytes: Uint8Array, name: string): HexSpan[] {
+  try {
+    return parseIntelHex(bytes);
+  } catch (e) {
+    if (e instanceof HexError)
+      throw new OpError("E_BAD_IMAGE", `${name}: ${e.message}`, { cause: e });
+    throw e;
+  }
+}
+
+/**
+ * The spans of a HEX file against the board: all inside the app area; with keepData, none in a
+ * data window (that refusal comes first, so its message says how to go on).
+ */
+function checkNrf54Spans(d: DeviceDriver, spans: HexSpan[], keepData: boolean, name: string): void {
+  if (spans.length === 0) throw new OpError("E_BAD_IMAGE", `${name} holds no data.`);
+  const app = d.board.app;
+  for (const sp of spans) {
+    const r: Region = { addr: sp.addr, len: sp.data.length };
+    const win = d.board.data.find((w) => overlaps(r, w));
+    if (win !== undefined && keepData) {
+      throw new OpError(
+        "E_PLAN_OVERWRITES_DATA",
+        `This file cannot be installed while keeping the node's identity and contacts:\nit writes into the data at 0x${win.addr.toString(16)}..0x${(win.addr + win.len).toString(16)}\nBack up the node, then choose "Start fresh" to install it.`,
+      );
+    }
+    if (r.addr < app.addr || r.addr + r.len > app.addr + app.len) {
+      throw new OpError(
+        "E_BAD_IMAGE",
+        `${name} has data at 0x${r.addr.toString(16)}+${String(r.len)}, outside the app area 0x${app.addr.toString(16)}..0x${(app.addr + app.len).toString(16)}.`,
+      );
+    }
+  }
+}
+
+function verifiedNrf54(
+  d: DeviceDriver,
+  image: VerifiedImage,
+  role: string | null,
+  keepData: boolean,
+): Nrf54Install {
+  const e = image.entry;
+  if (e.kind !== "nrf54-hex") {
+    throw new OpError("E_BAD_IMAGE", `${e.path} is not an nRF54L15 HEX image.`);
+  }
+  if (e.board !== d.board.name) {
+    throw new OpError(
+      "E_BOARD_MISMATCH",
+      `${e.path} is for ${e.board ?? "no board"}, not ${d.board.name}.`,
+    );
+  }
+  if (role !== null && e.role !== role) {
+    throw new OpError("E_BAD_IMAGE", `${e.path} is the ${e.role ?? "tool"} image, not ${role}.`);
+  }
+  const spans = hexSpans(image.bytes, e.path);
+  checkNrf54Spans(d, spans, keepData, e.path);
+  return { kind: "nrf54", spans };
+}
+
+/**
+ * A local HEX file: em-web checks it and plans it, the bytes come from `parseIntelHex`, and the
+ * two must agree on the spans before anything is written.
+ */
+async function localNrf54(
+  d: DeviceDriver,
+  image: Extract<ImageSource, { verified: false }>,
+  keepData: boolean,
+  ctx: RunCtx,
+): Promise<Nrf54Install> {
+  let v: Verdict;
+  try {
+    v = opsDeps().em.checkForeign(d.board.name, image.bytes);
+  } catch (e) {
+    throw fromEm(e, "E_BAD_IMAGE", "The file could not be checked");
+  }
+  if (v.refusals.length > 0) {
+    const why = v.refusals.map((r) => `${r.code}: ${r.detail}`).join("\n");
+    throw new OpError("E_REFUSED", `This file cannot be installed.\n${why}`);
+  }
+  if (v.plan === null) throw new OpError("E_REFUSED", "This file has no install plan.");
+  if (v.plan.format !== "IntelHex") {
+    throw new OpError(
+      "E_UNSUPPORTED",
+      `This is a ${v.plan.format} file. On ${d.board.chip}, only Intel HEX files can be installed here.`,
+    );
+  }
+  refuseDataRisk(d, v, keepData);
+  const planned: Region[] = [];
+  for (const st of v.plan.steps) {
+    if (st.kind !== "program") throw new OpError("E_REFUSED", "This plan is not for an nRF54L15.");
+    planned.push(...st.spans);
+  }
+  const spans = hexSpans(image.bytes, image.name);
+  if (!sameSpans(spans, planned)) {
+    for (const sp of spans) sp.data.fill(0);
+    throw new OpError("E_BAD_IMAGE", "The file's contents differ from what its check planned.");
+  }
+  try {
+    checkNrf54Spans(d, spans, keepData, image.name);
+    await askUnverified(ctx, image.name, v.warnings);
+    for (const c of v.confirm) {
+      await ask(ctx, {
+        title: c === "ReplaceBootloader" ? "Replace the bootloader" : "Board not confirmed",
+        body:
+          c === "ReplaceBootloader"
+            ? "This file replaces the bootloader. Your backup is the way back."
+            : `The file does not say which board it is for. Continue only if it was built for ${d.board.name}.`,
+      });
+    }
+  } catch (e) {
+    for (const sp of spans) sp.data.fill(0);
+    throw e;
+  }
+  return { kind: "nrf54", spans };
+}
+
+/** Build the install for an nRF54L15 HEX image. Refuses before any write. Shared with restore. */
+export async function prepareNrf54Image(
+  d: DeviceDriver,
+  image: ImageSource,
+  role: string | null,
+  keepData: boolean,
+  ctx: RunCtx,
+): Promise<Nrf54Install> {
+  checkAcknowledged(image);
+  if (image instanceof VerifiedImage) return verifiedNrf54(d, image, role, keepData);
+  return localNrf54(d, image, keepData, ctx);
+}
+
 function dataFiles(d: DeviceDriver): BackupFileName[] {
   const have = d.board.backupFiles.map((f) => f.name);
   const names: readonly BackupFileName[] = isEsp(d)
@@ -395,12 +528,21 @@ export async function flash(
     ctx,
   );
   const nrf = isNrf(d);
-  if (!isEsp(d) && !nrf) {
+  const nrf54 = isNrf54(d);
+  if (!isEsp(d) && !nrf && !nrf54) {
     throw new OpError("E_UNSUPPORTED", `Installing on ${d.board.chip} is not available yet.`);
   }
   checkAcknowledged(r.image);
+  if (nrf54 && id.deviceId === null) {
+    throw new OpError(
+      "E_NO_DEVICE_ID",
+      "The nRF54L15's debug access is locked, so it cannot be backed up or flashed. Recover (a full chip erase) is the only way in.",
+    );
+  }
   const backup = await sessionBackupFor(d, s, id, ctx);
-  if (needsBackup(r.image, r.keepData, id) && backup === null) {
+  // Addendum 10: nothing about an nRF54L15's app proves it is EmberMesh, so a backup is always
+  // required there, whatever the image and keepData say.
+  if ((nrf54 || needsBackup(r.image, r.keepData, id)) && backup === null) {
     throw new OpError(
       "E_NO_BACKUP",
       "Back up this device first. Installing here can erase its identity and contacts.",
@@ -408,7 +550,9 @@ export async function flash(
   }
   const img = nrf
     ? await prepareNrfImage(d, r.image, r.role, r.keepData, ctx)
-    : await prepareEspImage(d, r.image, r.role, r.ota ?? null, backup, r.keepData, ctx);
+    : nrf54
+      ? await prepareNrf54Image(d, r.image, r.role, r.keepData, ctx)
+      : await prepareEspImage(d, r.image, r.role, r.ota ?? null, backup, r.keepData, ctx);
   if (!r.keepData) {
     await ask(ctx, {
       title: "Erase contacts and identity",

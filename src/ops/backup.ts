@@ -1,9 +1,10 @@
 // Backup: read every file twice, keep it in the session, seal it and hand it to the user.
+// nRF54L15: the core is halted for the reads and restarted after.
 // nRF52: maint runs in place of the app for the reads (and gives the device id); the bond store
 // is cross-checked against CURRENT.UF2; the app goes back last, from the app.bin on the drive.
 import { PLAINTEXT_WARNING } from "../backup/archive";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
-import { Run, ask, begin, isNrf, leaveNrf, saveBackup, takeBackup } from "./common";
+import { Run, ask, begin, isNrf, isNrf54, leaveNrf, saveBackup, takeBackup } from "./common";
 import type { BackupRequest, Session, SessionBackup } from "./types";
 
 export async function backup(
@@ -45,6 +46,16 @@ export async function backup(
       run.step("put app back", false);
       run.wrote = true;
       await d.reset(ctx);
+    }
+    if (isNrf54(d)) {
+      // The reads halted the core; let the node run again. The backup is done and saved, so a
+      // reset that fails is reported, not raised.
+      run.step("reset", false);
+      try {
+        await d.reset(ctx);
+      } catch (e) {
+        ctx.log("warn", `The backup is saved, but the node could not be restarted: ${String(e)}`);
+      }
     }
     return b;
   });
