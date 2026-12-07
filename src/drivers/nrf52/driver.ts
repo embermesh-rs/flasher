@@ -341,7 +341,7 @@ export class Nrf52 implements DeviceDriver {
     const port =
       (await this.#grantedUnique(this.#usb.app)) ??
       (await ctx.ui.pickPort({
-        purpose: `Select the ${this.board.name}'s serial port (EmberMesh, or its bootloader). If it runs other firmware it is not listed: double-tap its reset button so its bootloader appears, then select that.`,
+        purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. If it runs other firmware it is not listed: double-tap its reset button so its bootloader appears, then choose that port.`,
         filters: [...this.#usb.app, ...this.#usb.bootloader],
       }));
     this.#checkAbort(ctx);
@@ -368,7 +368,7 @@ export class Nrf52 implements DeviceDriver {
     this.#bootPort = await this.#getPort(
       this.#usb.bootloader,
       ctx,
-      `Select the ${this.board.name}'s bootloader port (it restarted into its bootloader). If none appears, double-tap its reset button.`,
+      `The ${this.board.name} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, double-tap its reset button.`,
     );
     return seen;
   }
@@ -395,7 +395,11 @@ export class Nrf52 implements DeviceDriver {
   async #maintToBootloader(ctx: RunCtx): Promise<void> {
     const port =
       this.#maintPort ??
-      (await this.#getPort(this.#usb.maint, ctx, "Select the EmberMesh maint tool's port"));
+      (await this.#getPort(
+        this.#usb.maint,
+        ctx,
+        "Choose the maintenance tool's port in the list, then press Connect. It is the port the board shows while the backup tool runs in place of the app.",
+      ));
     const done = { asked: false };
     try {
       await withPort(port, { baudRate: MAINT_BAUD, state: this.#state }, async (io) => {
@@ -444,7 +448,7 @@ export class Nrf52 implements DeviceDriver {
     return this.#getPort(
       this.#usb.bootloader,
       ctx,
-      `Select the ${this.board.name}'s bootloader port`,
+      `Choose the ${this.board.name}'s bootloader port in the list, then press Connect.`,
     );
   }
 
@@ -616,7 +620,7 @@ export class Nrf52 implements DeviceDriver {
     this.#maintPort ??= await this.#getPort(
       this.#usb.maint,
       ctx,
-      `Select the EmberMesh maint tool's port (the ${this.board.name} now runs it)`,
+      `Choose the maintenance tool's port in the list, then press Connect. The ${this.board.name} now runs the backup tool in place of its app.`,
     );
     return this.#maintPort;
   }
@@ -748,7 +752,8 @@ export class Nrf52 implements DeviceDriver {
       const seen = await this.#reachBootloaderForIdentify(ctx);
 
       const drive = await ctx.ui.pickDrive({
-        purpose: `Select the ${this.board.name}'s bootloader drive (it holds INFO_UF2.TXT and CURRENT.UF2)`,
+        purpose:
+          "Open the drive that appeared on your computer (named like XIAO-BOOT). Choose that folder, then press Allow. The flasher only reads it, to confirm the board.",
       });
       let info: BootInfo;
       let known: "match" | "unknown";

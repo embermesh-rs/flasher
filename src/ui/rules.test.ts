@@ -10,6 +10,8 @@ import {
   EXT_KEY,
   lightingFor,
   passphraseOk,
+  passphraseProblem,
+  PASSPHRASE_RULE,
   regionOps,
   typedMatches,
 } from "./rules";
@@ -225,5 +227,29 @@ describe("canStart", () => {
     expect(canStart(t, state({ tab: "bootloader" }))).toBe(false);
     expect(canStart(t, state({ tab: "bootloader", pw1: good, pw2: good }))).toBe(true);
     expect(canStart(t, state({ tab: "bootloader", blSave: false }))).toBe(true);
+  });
+});
+
+describe("passphraseProblem", () => {
+  it("says nothing before anything is typed, and states the rule up front", () => {
+    expect(passphraseProblem("", "")).toBe("");
+    expect(PASSPHRASE_RULE).toBe(
+      "At least 10 characters. If you forget it, the backup can't be opened.",
+    );
+  });
+  it("names a short passphrase, counting characters not bytes", () => {
+    expect(passphraseProblem("123456789", "123456789")).toBe(
+      "Passphrase must be at least 10 characters.",
+    );
+    expect(passphraseProblem("ééééééééé", "ééééééééé")).toBe(
+      "Passphrase must be at least 10 characters.",
+    );
+  });
+  it("names a mismatch, including a repeat not typed yet", () => {
+    expect(passphraseProblem("1234567890", "123456789")).toBe("The two passphrases don't match.");
+    expect(passphraseProblem("1234567890", "")).toBe("The two passphrases don't match.");
+  });
+  it("is empty for a good pair", () => {
+    expect(passphraseProblem("1234567890", "1234567890")).toBe("");
   });
 });

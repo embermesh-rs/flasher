@@ -2,7 +2,7 @@
 // nRF54L15: the core is halted for the reads and restarted after.
 // nRF52: maint runs in place of the app for the reads (and gives the device id); the bond store
 // is cross-checked against CURRENT.UF2; the app goes back last, from the app.bin on the drive.
-import { PLAINTEXT_WARNING } from "../backup/archive";
+import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import { messageOf } from "../drivers/util";
 import {
@@ -33,7 +33,7 @@ export async function backup(
   if (r.passphrase === null) {
     await ask(ctx, {
       title: "Save without a passphrase?",
-      body: `${PLAINTEXT_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
+      body: `${PLAIN_BACKUP_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
     });
   }
   const run = new Run("backup", d.board.name, ctx);

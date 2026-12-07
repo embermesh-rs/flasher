@@ -13,7 +13,7 @@
 //  8. Optionally write the backup's data back (ext, bond, lfs).
 //  9. DFU the app; with no app, DFU wipe again (the node stays in its bootloader).
 // Every image is checked before the first write.
-import { PLAINTEXT_WARNING } from "../backup/archive";
+import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { VerifiedImage } from "../catalog/manifest";
 import type { OtafixBootloader } from "../catalog/types";
 import { DeviceError, type DeviceDriver, type InstallImage, type RunCtx } from "../drivers/types";
@@ -124,7 +124,7 @@ export async function otafixUpdate(
   if (r.save !== undefined && r.passphrase === null) {
     await ask(ctx, {
       title: "Save without a passphrase?",
-      body: `${PLAINTEXT_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
+      body: `${PLAIN_BACKUP_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
     });
   }
 

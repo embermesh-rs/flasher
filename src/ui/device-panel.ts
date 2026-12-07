@@ -2,6 +2,7 @@
 import { fill, h } from "./dom";
 import type { FlashMap } from "./flashmap";
 import { boardTag, type Picker } from "./picker";
+import { pickStepList } from "./userport";
 import type { UiBoard } from "./state";
 
 /** One line of the facts list. */
@@ -17,6 +18,8 @@ export interface ConnectionView {
   status: "disconnected" | "connecting" | "connected";
   /** Why the last connect failed, if it did. */
   error: string | null;
+  /** Something that is not an error (the user closed the port chooser). */
+  note: string | null;
   facts: readonly Fact[];
   /** A write ran since the facts were read. */
   stale: boolean;
@@ -31,6 +34,9 @@ export interface DevicePanelDeps {
   onConnect(): void;
   onDisconnect(): void;
 }
+
+/** What Connect may ask an nRF52840 user to choose: the two ports and the drive. */
+export const CONNECT_STEPS = 3;
 
 export function renderDevicePanel(
   host: HTMLElement,
@@ -107,6 +113,8 @@ export function renderDevicePanel(
     ),
     h("div", { class: "row mt-12" }, deps.picker.element, connected ? disconnect : connect),
     c.error === null ? null : h("div", { class: "warn danger mt-14", role: "alert" }, c.error),
+    c.note === null ? null : h("p", { class: "plain-note mt-14", role: "status" }, c.note),
+    c.status === "disconnected" && board.chip === "nRF52840" ? pickStepList(CONNECT_STEPS) : null,
     c.status === "disconnected" && c.error === null
       ? h(
           "p",

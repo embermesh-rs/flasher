@@ -51,16 +51,20 @@ export function createRunPanel(): RunPanel {
     bar,
   );
   const steps = h("ol", { class: "steps" });
+  // Progress for screen readers: the current step and the outcome, not every percent.
+  const live = h("p", { class: "sr-only", id: "run-live", "aria-live": "polite" });
   const log = h("div", { class: "log mono", role: "log", tabindex: "0", "aria-label": "Run log" });
   const element = h(
     "section",
     { class: "card run", "aria-labelledby": "run-title", hidden: true },
     h("div", { class: "dev-head" }, title, h("div", { class: "row" }, stop, badge)),
     prog,
+    live,
     steps,
     log,
   );
   let items: HTMLElement[] = [];
+  let stepLabels: readonly string[] = [];
   let begun = performance.now();
   let open: number | null = null;
   let stopHandler: () => void = () => undefined;
@@ -91,8 +95,10 @@ export function createRunPanel(): RunPanel {
       setProgress(0);
       stop.hidden = false;
       stop.disabled = false;
+      live.textContent = `${t} started.`;
       log.textContent = "";
       open = null;
+      stepLabels = labels;
       items = labels.map((label) =>
         h(
           "li",
@@ -111,6 +117,7 @@ export function createRunPanel(): RunPanel {
     startStep(i) {
       const li = items[i];
       if (li) li.className = "now";
+      live.textContent = `Now: ${stepLabels[i] ?? ""}`;
     },
     step(label) {
       if (open !== null) this.endStep(open, (performance.now() - begun) / 1000);
@@ -123,6 +130,7 @@ export function createRunPanel(): RunPanel {
       );
       items.push(li);
       steps.append(li);
+      live.textContent = `Now: ${label}`;
       open = items.length - 1;
       begun = performance.now();
     },
@@ -147,6 +155,7 @@ export function createRunPanel(): RunPanel {
         open = null;
       }
       setBadge(status);
+      live.textContent = `${BADGE[status].text}.`;
       stop.hidden = true;
       if (status === "done") setProgress(1);
     },

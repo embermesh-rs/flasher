@@ -1,7 +1,7 @@
 // Erase: take a safety backup (kept in the session), then blank the chosen data files.
 // nRF52: the erase runs through maint, and reset puts the app back afterwards; after a Stop or a
 // failure once maint runs, the app is put back too (the data may then be partly erased).
-import { PLAINTEXT_WARNING } from "../backup/archive";
+import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import { messageOf } from "../drivers/util";
 import type { BackupFileName } from "../wasm/types";
@@ -54,7 +54,7 @@ export async function erase(
   if (r.save !== undefined && passphrase === null) {
     await ask(ctx, {
       title: "Save without a passphrase?",
-      body: `${PLAINTEXT_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
+      body: `${PLAIN_BACKUP_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
     });
   }
   const nrf = isNrf(d);
@@ -77,7 +77,9 @@ export async function erase(
       }
       await ask(ctx, {
         title: "Erase now?",
-        body: `This permanently erases ${r.files.join(", ")} from the device. Only the backup held in this tab can bring it back.`,
+        body: r.files.some((f) => f !== "bond.bin")
+          ? "This permanently erases the node's identity, keys and contacts. Only a backup can bring them back, and the backup held in this tab is lost when you close it."
+          : "This permanently erases the node's Bluetooth bonds, so paired phones must pair again. Only a backup can bring them back, and the backup held in this tab is lost when you close it.",
         typed: "ERASE",
       });
     } catch (e) {

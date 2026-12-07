@@ -4,16 +4,24 @@ import { DriverUnavailableError } from "../drivers";
 import { DeviceError } from "../drivers/types";
 import { OpError } from "../ops/common";
 import { FsaError } from "../transport/fsa";
-import { describeError, journalNotice, STATE_ADVICE } from "./errors";
+import { describeError, journalNotice, plain, STATE_ADVICE } from "./errors";
 import { UserCancelledError } from "./userport";
 
 describe("describeError", () => {
-  it("shows OpError text with its code", () => {
+  it("shows OpError text without its code, and keeps the code apart for the log", () => {
     expect(describeError(new OpError("E_NO_BACKUP", "Back up first."))).toEqual({
       kind: "failed",
-      text: "Back up first. (E_NO_BACKUP)",
+      text: "Back up first.",
       code: "E_NO_BACKUP",
     });
+  });
+  it("never puts an internal code in the text", () => {
+    const e = new DeviceError("ESP_IDENTIFY_FAILED", "untouched", "Identify: no answer.");
+    const d = describeError(e, true);
+    expect(d.text).not.toMatch(/ESP_IDENTIFY_FAILED|[A-Z]+_[A-Z_]+/);
+    expect(d.code).toBe("ESP_IDENTIFY_FAILED");
+    expect(plain("Not applied. (E_BOOTLOADER)")).toBe("Not applied.");
+    expect(plain("Bootloader check: E_BOOT_INFO: bad file.")).toBe("Bootloader check: bad file.");
   });
   it("treats cancels as not failures and Stop as stopped", () => {
     expect(describeError(new OpError("E_CANCELLED", "Cancelled.")).kind).toBe("cancelled");
@@ -23,21 +31,30 @@ describe("describeError", () => {
       "stopped",
     );
   });
+  it("treats a driver error caused by the user closing a dialog as a cancel", () => {
+    const e = new DeviceError(
+      "ESP_IDENTIFY_FAILED",
+      "untouched",
+      "Identify: Cancelled by the user",
+      {
+        cause: new UserCancelledError(),
+      },
+    );
+    expect(describeError(e, true)).toEqual({ kind: "cancelled", text: "Cancelled.", code: null });
+  });
   it("keeps the advice an op already added to a DeviceError", () => {
     const msg = `Verify failed. ${STATE_ADVICE.interrupted}`;
     const d = describeError(new DeviceError("ESP_VERIFY_FAILED", "interrupted", msg), true);
-    expect(d.text).toBe(`${msg} (ESP_VERIFY_FAILED)`);
+    expect(d.text).toBe(msg);
   });
   it("adds state advice to a DeviceError only when asked", () => {
     const e = new DeviceError("SERIAL_LOST", "untouched", "The device went away.");
-    expect(describeError(e).text).toBe("The device went away. (SERIAL_LOST)");
-    expect(describeError(e, true).text).toBe(
-      `The device went away. ${STATE_ADVICE.untouched} (SERIAL_LOST)`,
-    );
+    expect(describeError(e).text).toBe("The device went away.");
+    expect(describeError(e, true).text).toBe(`The device went away. ${STATE_ADVICE.untouched}`);
   });
   it("hints at the passphrase for a failed decrypt", () => {
     expect(describeError(new BackupError("E_DECRYPT", "Could not decrypt.")).text).toMatch(
-      /Check the passphrase.*E_DECRYPT/,
+      /Check the passphrase/,
     );
   });
   it("shows the driver-unavailable message as is", () => {
@@ -54,7 +71,9 @@ describe("describeError", () => {
 describe("journalNotice", () => {
   it("says what was interrupted and how to recover for a write", () => {
     const n = journalNotice({ op: "flash", board: "xiao-esp32s3", step: "install" });
-    expect(n.title).toBe("A install on xiao-esp32s3 did not finish");
+    expect(n.title).toBe("Your last run (install) didn't finish");
+    expect(n.title).not.toMatch(/\bA install\b/);
+    expect(n.body).toMatch(/install on xiao-esp32s3/);
     expect(n.body).toMatch(/"install"/);
     expect(n.body).toMatch(/Recover/);
   });

@@ -1,10 +1,9 @@
 // Action panel: tabs and the form for each action. Rebuilt from state on every change; controls
 // carry `data-key` so focus survives the rebuild (see dom.snapshotFocus).
 import { fill, h, svgIcon, type Child } from "./dom";
-import { backupFileName } from "../backup/archive";
-import { MIN_PASSPHRASE_CODE_POINTS } from "../backup/envelope";
+import { backupFileName, PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { espReadSeconds, formatDuration, formatSize } from "./format";
-import { canStart, confirmCode } from "./rules";
+import { canStart, confirmCode, PASSPHRASE_RULE, passphraseProblem } from "./rules";
 import { verifyLines } from "./restore-text";
 import {
   ROLE_BLURBS,
@@ -34,6 +33,8 @@ export interface ActionDeps {
   loadSampleBackup(same: boolean, fileName: string | null): void;
   /** Open the file picker for a backup (Restore, Recover). Must run inside the click. */
   chooseBackup(): void;
+  /** A backup file dropped on the drop target. */
+  dropBackup(file: File): void;
   /** Read the chosen backup with its passphrase and show what is in it. */
   checkBackup(): void;
   /** Open the file picker for an install file of the user's own. Must run inside the click. */
@@ -202,33 +203,54 @@ function backupBox(
   );
 }
 
-function passphraseFields(deps: ActionDeps, s: UiState, refreshGo: () => void): HTMLElement {
-  const mk = (id: string, label: string, key: "pw1" | "pw2", value: string): HTMLElement => {
+/**
+ * The two passphrase inputs, the rule (shown before typing) and a polite live region that says
+ * what is wrong as the user types. Both inputs and the disabled action button point at them with
+ * aria-describedby; `refresh` is called on every keystroke to update the message and the button.
+ */
+function passphraseFields(
+  deps: ActionDeps,
+  s: UiState,
+  msg: HTMLElement,
+  refresh: () => void,
+): HTMLElement {
+  const mk = (
+    id: string,
+    label: string,
+    key: "pw1" | "pw2",
+    value: string,
+    describedBy: string,
+  ): HTMLElement => {
     const input = h("input", {
       type: "password",
       id,
       autocomplete: "new-password",
       value,
+      "aria-describedby": describedBy,
       "data-key": id,
     });
     input.addEventListener("input", () => {
       deps.quiet({ [key]: input.value });
-      refreshGo();
+      refresh();
     });
     return h("div", { class: "field" }, h("label", { for: id }, label), input);
   };
   return h(
     "div",
     { class: "opts" },
-    mk("pw1", `Passphrase (${String(MIN_PASSPHRASE_CODE_POINTS)}+ characters)`, "pw1", s.pw1),
-    mk("pw2", "Repeat", "pw2", s.pw2),
+    h("p", { class: "hint", id: "pw-rule" }, PASSPHRASE_RULE),
+    mk("pw1", "Passphrase", "pw1", s.pw1, "pw-rule pw-msg"),
+    mk("pw2", "Repeat the passphrase", "pw2", s.pw2, "pw-msg"),
+    msg,
   );
 }
+
+const KEEP_PLUGGED = "Keep the cable plugged in.";
 
 /** How long the two whole-flash reads of a backup take on an ESP32-S3. */
 function readTime(bytes: number): string {
   const once = espReadSeconds(bytes);
-  return `Reads at about 145 KiB/s: about ${formatDuration(once)} per ${formatSize(bytes)}, read twice (about ${formatDuration(2 * once)})`;
+  return `Reads at about 145 KiB/s: about ${formatDuration(once)} per ${formatSize(bytes)}, read twice (about ${formatDuration(2 * once)}). ${KEEP_PLUGGED}`;
 }
 
 function localFileBox(s: UiState, deps: ActionDeps): HTMLElement {
@@ -313,17 +335,43 @@ export function renderActionPanel(
   let goText: string | null = null;
   const body: Child[] = [];
 
+  const passphraseDone = (st: UiState): boolean =>
+    passphraseProblem(st.pw1, st.pw2) === "" && st.pw1 !== "";
   // Disabled state of the primary button is recomputed on typing without a rebuild.
   const go = h("button", { type: "button", class: goClass, "data-key": "go" });
+  const pwMsg = h("p", {
+    class: "pw-msg",
+    id: "pw-msg",
+    "aria-live": "polite",
+    "aria-atomic": "true",
+  });
   const refreshGo = (): void => {
     const st = deps.getState();
+    const pwUsed =
+      (st.tab === "backup" && st.enc) ||
+      (st.tab === "erase" && st.saveSafety && !deps.demo) ||
+      (st.tab === "bootloader" && st.blSave && st.enc);
+    const problem = pwUsed ? passphraseProblem(st.pw1, st.pw2) : "";
+    pwMsg.textContent = problem;
     go.disabled =
       !deps.connected() ||
       !canStart(board, st) ||
       (st.tab === "bootloader" &&
         !deps.demo &&
         ((board.otafixPin ?? null) === null || Boolean(board.otafixBlock)));
+    // A disabled button says why: the passphrase rule and message, or that no node is connected.
+    const why = [
+      go.disabled && pwUsed && !passphraseDone(st) ? "pw-rule pw-msg" : "",
+      !deps.connected() ? "go-why" : "",
+      go.disabled && whyId !== null ? whyId : "",
+    ]
+      .filter((x) => x !== "")
+      .join(" ");
+    if (why === "") go.removeAttribute("aria-describedby");
+    else go.setAttribute("aria-describedby", why);
   };
+  /** Id of a message in the body that explains why the button is off. */
+  let whyId: string | null = null;
 
   if (tab === "install") {
     body.push(
@@ -374,8 +422,10 @@ export function renderActionPanel(
         : board.roles.length === 0
           ? h(
               "div",
-              { class: "warn" },
-              "No firmware mirrored in this build, so there is nothing to install. Back up, restore and erase still work.",
+              { class: "warn", id: "install-why" },
+              deps.releaseTag() === null
+                ? "No firmware is mirrored in this build, so there is nothing to install. Back up, restore and erase still work."
+                : "No firmware for this board in this release. Choose another release above, or try again later.",
             )
           : h(
               "div",
@@ -440,11 +490,13 @@ export function renderActionPanel(
             "Starting fresh erases this node's identity and contacts. A backup from this session is required.",
           ),
     );
+    const nothing = board.status === "soon" || board.roles.length === 0;
+    if (nothing && !(s.src === "local" && !deps.demo)) whyId = "install-why";
     goLabel =
       s.src === "local" && !deps.demo
         ? "Install this file (unverified)"
-        : board.status === "soon" || board.roles.length === 0
-          ? "No release for this board yet"
+        : nothing
+          ? "Install"
           : `Install ${role.replace("_", " ")}`;
   }
 
@@ -472,27 +524,41 @@ export function renderActionPanel(
         ),
       ),
       s.enc
-        ? passphraseFields(deps, s, refreshGo)
-        : h(
-            "div",
-            { class: "warn" },
-            "An unencrypted backup is a copy of this node's private key. Store it like a password.",
-          ),
+        ? passphraseFields(deps, s, pwMsg, refreshGo)
+        : h("div", { class: "warn danger", role: "note" }, PLAIN_BACKUP_WARNING),
       backupBox(board, s.lastBk, name, deps),
     );
-    goLabel = "Back up and save";
-    goText = esp ? readTime(flashBytes) : "About 2 minutes";
+    // Without a passphrase the button is the quiet one: the safe choice is the default.
+    goLabel = s.enc ? "Back up and save" : "Back up without a passphrase";
+    if (!s.enc) goClass = "btn";
+    goText = esp ? readTime(flashBytes) : `About 2 minutes. ${KEEP_PLUGGED}`;
   }
 
   if (tab === "restore" || tab === "recover") {
     const bk = s.bk;
     const recovering = tab === "recover";
-    const drop = h(
+    // A real button (reachable by keyboard) inside a drop target (for the mouse).
+    const choose = h(
       "button",
-      { type: "button", class: bk ? "drop has" : "drop", "data-key": "drop" },
-      ...(bk
-        ? [
-            h("b", { class: "mono" }, bk.name),
+      { type: "button", class: "btn", "data-key": "drop" },
+      deps.demo
+        ? "Use a sample file"
+        : bk
+          ? "Choose another .embackup file…"
+          : "Choose a .embackup file…",
+    );
+    choose.addEventListener("click", () => {
+      if (deps.demo) deps.loadSampleBackup(true, null);
+      else deps.chooseBackup();
+    });
+    const drop = h(
+      "div",
+      { class: bk ? "drop has" : "drop" },
+      bk
+        ? h(
+            "p",
+            { class: "drop-file" },
+            h("b", { class: "mono", title: bk.name }, bk.name),
             h("br"),
             bk.parsed === undefined ? "Not read yet" : `From ${bk.from} · ${bk.content} · `,
             bk.parsed === undefined
@@ -502,13 +568,26 @@ export function renderActionPanel(
                   { class: bk.same ? "badge b-ok" : "badge b-bad" },
                   bk.same ? "Same node" : "Another node",
                 ),
-          ]
-        : [deps.demo ? "Pick a sample file below" : "Choose a .embackup file"]),
+          )
+        : null,
+      choose,
+      deps.demo ? null : h("p", { class: "hint" }, "or drop the file here"),
     );
-    drop.addEventListener("click", () => {
-      if (deps.demo) deps.loadSampleBackup(true, null);
-      else deps.chooseBackup();
-    });
+    if (!deps.demo) {
+      drop.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        drop.classList.add("over");
+      });
+      drop.addEventListener("dragleave", () => {
+        drop.classList.remove("over");
+      });
+      drop.addEventListener("drop", (e) => {
+        e.preventDefault();
+        drop.classList.remove("over");
+        const f = e.dataTransfer?.files[0];
+        if (f !== undefined) deps.dropBackup(f);
+      });
+    }
     const sample = (label: string, same: boolean): HTMLElement => {
       const b = h(
         "button",
@@ -589,7 +668,14 @@ export function renderActionPanel(
         : null,
       unlock,
       s.bkError === null ? null : h("div", { class: "warn danger", role: "alert" }, s.bkError),
-      bk && !recovering && bk.parsed !== undefined
+      nrf52 && !recovering && bk !== null && bk.parsed !== undefined
+        ? h(
+            "p",
+            { class: "lead" },
+            "Restores your identity, keys and contacts. The app stays as it is on the node; if the node has none, the app in the backup is put back.",
+          )
+        : null,
+      bk && !recovering && !nrf52 && bk.parsed !== undefined
         ? h(
             "div",
             { class: "field" },
@@ -616,12 +702,12 @@ export function renderActionPanel(
       bk && bk.parsed !== undefined && !bk.same
         ? h(
             "div",
-            { class: "warn danger" },
+            { class: "warn danger", id: "clone-why" },
             "This backup is from node ",
             h("span", { class: "mono" }, bk.from),
             recovering
               ? ". Recover only restores a node's own backup, so it cannot be used here."
-              : ". Restoring it here gives two nodes the same identity. ",
+              : ". Restoring it here gives two nodes the same identity. Both will pretend to be the same node and may disrupt your mesh. ",
             recovering
               ? null
               : (() => {
@@ -638,7 +724,7 @@ export function renderActionPanel(
                     "label",
                     { class: "inline", for: "clone" },
                     c,
-                    " I mean to clone this identity",
+                    " I understand, and I want to clone this identity",
                   );
                 })(),
           )
@@ -666,6 +752,7 @@ export function renderActionPanel(
           )
         : null,
     );
+    if (bk?.parsed !== undefined && !bk.same) whyId = "clone-why";
     goLabel = recovering ? "Erase the chip and recover" : "Restore";
     if (recovering) goClass = "btn red";
     if (esp) goText = readTime(flashBytes);
@@ -735,7 +822,7 @@ export function renderActionPanel(
               },
             ),
           ),
-      s.saveSafety && !deps.demo ? passphraseFields(deps, s, refreshGo) : null,
+      s.saveSafety && !deps.demo ? passphraseFields(deps, s, pwMsg, refreshGo) : null,
       h(
         "div",
         { class: "field" },
@@ -743,8 +830,8 @@ export function renderActionPanel(
           "label",
           { for: "conf" },
           `Type the last 4 characters of the ${board.idKind} (`,
-          h("span", { class: "mono" }, code),
-          ") to confirm",
+          h("code", { class: "mono" }, code),
+          ") to confirm. Capital letters do not matter.",
         ),
         conf,
       ),
@@ -848,7 +935,7 @@ export function renderActionPanel(
             },
           ),
         ),
-        s.blSave && s.enc ? passphraseFields(deps, s, refreshGo) : null,
+        s.blSave && s.enc ? passphraseFields(deps, s, pwMsg, refreshGo) : null,
         s.lastBk?.viaBootloader === true ? backupBox(board, s.lastBk, s.lastBk.name, deps) : null,
         none
           ? null
@@ -995,7 +1082,7 @@ export function renderActionPanel(
     tablist,
     h(
       "div",
-      { id: "tabpanel", role: "tabpanel", "aria-labelledby": `tab-${tab}` },
+      { id: "tabpanel", role: "tabpanel", "aria-labelledby": `tab-${tab}`, tabindex: 0 },
       h("h2", { id: "action-h" }, TAB_NAMES[tab]),
       h(
         "fieldset",
@@ -1006,7 +1093,9 @@ export function renderActionPanel(
           { class: "row" },
           go,
           goText === null ? null : h("span", { class: "hint" }, goText),
-          deps.connected() ? null : h("span", { class: "hint" }, "Connect the node first"),
+          deps.connected()
+            ? null
+            : h("span", { class: "hint", id: "go-why" }, "Connect the node first"),
         ),
       ),
     ),

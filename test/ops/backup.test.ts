@@ -71,7 +71,7 @@ describe("backup", () => {
       newSession(),
       t.ctx,
     );
-    expect(t.ui.asked[1]?.body).toContain("unencrypted and unauthenticated");
+    expect(t.ui.asked[1]?.body).toContain("an unencrypted backup contains this node's private key");
     expect(saved[0]).toMatch(/-PLAINTEXT\.tar$/);
   });
 
