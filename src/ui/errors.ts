@@ -26,8 +26,28 @@ export const STATE_ADVICE: Record<DeviceState, string> = {
     "The device is in its bootloader. Reconnect it and flash an app, or restore your backup.",
 };
 
-function withCode(text: string, code: string): string {
-  return `${text} (${code})`;
+/** An internal code in the text, like " (ESP_IDENTIFY_FAILED)" or "E_BOOT_INFO". */
+const CODE_IN_PARENS = /\s*\((?:[A-Z][A-Z0-9]*_)+[A-Z0-9]+\)/g;
+const BARE_CODE = /\b(?:E|ESP|SERIAL|MAINT|DFU|SWD|NRF)_[A-Z0-9_]+\b:?/g;
+
+/** Text for the user: never an internal code. The code is kept in `Described.code` for the log. */
+export function plain(text: string): string {
+  return text
+    .replace(CODE_IN_PARENS, "")
+    .replace(BARE_CODE, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([.,;:])/g, "$1")
+    .trim();
+}
+
+/** Whether the user closing a dialog is the error, or the cause of it, at any depth. */
+function causedByCancel(e: unknown): boolean {
+  let at: unknown = e;
+  for (let depth = 0; depth < 6 && at instanceof Error; depth++) {
+    if (at instanceof UserCancelledError) return true;
+    at = at.cause;
+  }
+  return false;
 }
 
 /**
@@ -36,6 +56,8 @@ function withCode(text: string, code: string): string {
  * one (connecting), so the state advice is added.
  */
 export function describeError(e: unknown, advise = false): Described {
+  // A driver wraps the user's "Cancel" in its own error (with the cause attached): still a cancel.
+  if (causedByCancel(e)) return { kind: "cancelled", text: "Cancelled.", code: null };
   if (e instanceof UserCancelledError) return { kind: "cancelled", text: "Cancelled.", code: null };
   if (e instanceof FsaError && e.code === "E_CANCELLED") {
     return { kind: "cancelled", text: "Cancelled.", code: null };
@@ -43,14 +65,14 @@ export function describeError(e: unknown, advise = false): Described {
   if (e instanceof OpError) {
     if (e.code === "E_CANCELLED") return { kind: "cancelled", text: "Cancelled.", code: e.code };
     if (e.code === "E_ABORTED") return { kind: "stopped", text: e.message, code: e.code };
-    return { kind: "failed", text: withCode(e.message, e.code), code: e.code };
+    return { kind: "failed", text: plain(e.message), code: e.code };
   }
   if (e instanceof DeviceError) {
     const text =
       advise && !e.message.includes(STATE_ADVICE[e.state])
         ? `${e.message} ${STATE_ADVICE[e.state]}`
         : e.message;
-    return { kind: "failed", text: withCode(text, e.code), code: e.code };
+    return { kind: "failed", text: plain(text), code: e.code };
   }
   if (e instanceof DriverUnavailableError) {
     return { kind: "failed", text: e.message, code: e.code };
@@ -58,10 +80,10 @@ export function describeError(e: unknown, advise = false): Described {
   if (e instanceof BackupError) {
     if (e.code === "E_KDF_DECLINED") return { kind: "cancelled", text: "Cancelled.", code: e.code };
     const hint = e.code === "E_DECRYPT" ? " Check the passphrase, or the file may be damaged." : "";
-    return { kind: "failed", text: withCode(`${e.message}${hint}`, e.code), code: e.code };
+    return { kind: "failed", text: plain(`${e.message}${hint}`), code: e.code };
   }
   if (e instanceof FsaError || e instanceof ManifestError) {
-    return { kind: "failed", text: withCode(e.message, e.code), code: e.code };
+    return { kind: "failed", text: plain(e.message), code: e.code };
   }
   return {
     kind: "failed",
@@ -85,9 +107,9 @@ export function journalNotice(e: JournalEntry): { title: string; body: string } 
   // An nRF52 backup puts the app back through the bootloader: that step writes.
   const writes = e.op !== "backup" || e.step === "put app back";
   return {
-    title: `A ${what} on ${e.board} did not finish`,
+    title: `Your last run (${what}) didn't finish`,
     body: writes
-      ? `This page was closed or reloaded during the step "${e.step}", after the node may have been changed. Plug the node in and choose Connect: the flasher reads what state it is in. If it does not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840: double-tap reset), then use Recover (ESP32-S3) or Restore (nRF52840) with your backup file, or Install to put firmware back. A backup held in a tab is gone once the tab closes, so keep your saved backup file.`
-      : `This page was closed or reloaded during the step "${e.step}". A backup only reads the node, so nothing on it was changed. Connect and run it again.`,
+      ? `This page was closed or reloaded during the ${what} on ${e.board}, at the step "${e.step}", after the node may have been changed. Plug the node in and choose Connect: the flasher reads what state it is in. If it does not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840: double-tap reset), then use Recover (ESP32-S3) or Restore (nRF52840) with your backup file, or Install to put firmware back. A backup held in a tab is gone once the tab closes, so keep your saved backup file.`
+      : `This page was closed or reloaded during the ${what} on ${e.board}, at the step "${e.step}". A backup only reads the node, so nothing on it was changed. Connect and run it again.`,
   };
 }

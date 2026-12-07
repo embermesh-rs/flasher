@@ -3,14 +3,14 @@
 // ones the demo build cannot reach. Not part of the production bundle.
 import "../../../src/ui/styles.css";
 import { createUserPort } from "../../../src/ui/userport";
-import { PLAINTEXT_WARNING } from "../../../src/backup/archive";
+import { PLAIN_BACKUP_WARNING } from "../../../src/backup/archive";
 
 const ui = createUserPort();
 (window as unknown as Record<string, unknown>)["dlg"] = {
   plainBackup: () =>
     ui.confirm({
       title: "Save without a passphrase?",
-      body: `${PLAINTEXT_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
+      body: `${PLAIN_BACKUP_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
     }),
   startFresh: () =>
     ui.confirm({
@@ -20,7 +20,7 @@ const ui = createUserPort();
   clone: () =>
     ui.confirm({
       title: "Copy another node's identity",
-      body: "This backup is from device 9F2C41D07A3E55B1. Restoring it onto 3C:84:27:C1:9A:10 makes two nodes with the same identity; run only one of them. Type CLONE to continue.",
+      body: "This backup is from device 9F2C41D07A3E55B1. Restoring it onto 3C:84:27:C1:9A:10 makes two nodes with the same identity. Both will pretend to be the same node and may disrupt your mesh; run only one of them. You confirmed this when you ticked the box. Type CLONE to continue.",
       typed: "CLONE",
     }),
   recover: () =>
@@ -32,7 +32,7 @@ const ui = createUserPort();
   erase: () =>
     ui.confirm({
       title: "Erase now?",
-      body: "This permanently erases bonds, lfs from the device. Only the backup held in this tab can bring it back.",
+      body: "This permanently erases the node's identity, keys and contacts. Only a backup can bring them back, and the backup held in this tab is lost when you close it.",
       typed: "ERASE",
     }),
   power: () =>

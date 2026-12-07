@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flush, installFakeDom, type FakeDocument, type FakeElement } from "../../test/ui/fake-dom";
-import { createUserPort, UserCancelledError } from "./userport";
+import { createUserPort, portStep, stepTitle, UserCancelledError } from "./userport";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -98,5 +98,68 @@ describe("pickUsbDevice", () => {
     expect(dlg.byText("BUTTON", "Choose probe…")).toBeUndefined();
     dlg.byText("BUTTON", "Cancel")?.click();
     await expect(p).rejects.toBeInstanceOf(UserCancelledError);
+  });
+});
+
+describe("step counter", () => {
+  it("tells the bootloader port, maintenance tool and node port apart by their purpose", () => {
+    expect(
+      portStep("Choose the board's serial port in the browser's list, then press Connect."),
+    ).toBe(1);
+    expect(
+      portStep("The board restarted into its bootloader. Choose its bootloader port in the list."),
+    ).toBe(2);
+    expect(portStep("Choose the maintenance tool's port in the list, then press Connect.")).toBe(4);
+  });
+  it("words the title with the step and the total, or plainly without", () => {
+    expect(stepTitle(2, 4)).toBe("Step 2 of 4: choose the bootloader port");
+    expect(stepTitle(3, 3)).toBe("Step 3 of 3: choose the bootloader drive");
+    expect(stepTitle(4, 3)).toBe("Step 4 of 4: choose the maintenance tool's port");
+    expect(stepTitle(3, null)).toBe("Choose the bootloader drive");
+  });
+  it("counts in the dialog title and lists the steps before the first pick", async () => {
+    const doc = installFakeDom({ serial: { requestPort: vi.fn() } });
+    const ui = createUserPort();
+    ui.setSteps(4);
+    const first = ui.pickPort({
+      purpose: "Choose the board's serial port.",
+      filters: [{ usbVendorId: 1 }],
+    });
+    const dlg = await dialogOf(doc);
+    expect(dlg.textContent).toContain("Step 1 of 4: choose the node's port");
+    expect(dlg.textContent).toContain("You'll be asked to choose up to 4 things:");
+    expect(dlg.textContent).toContain("the maintenance tool's port");
+    expect(dlg.textContent).toContain("Nothing is written until you confirm.");
+    dlg.byText("BUTTON", "Cancel")?.click();
+    await expect(first).rejects.toBeInstanceOf(UserCancelledError);
+  });
+  it("keeps the plain title and no list for a board that does not count steps", async () => {
+    const doc = installFakeDom({ serial: { requestPort: vi.fn() } });
+    const p = createUserPort().pickPort({ purpose: "Choose it.", filters: [{ usbVendorId: 1 }] });
+    const dlg = await dialogOf(doc);
+    expect(dlg.textContent).toContain("Choose the node's port");
+    expect(dlg.textContent).not.toContain("Step 1");
+    dlg.byText("BUTTON", "Cancel")?.click();
+    await expect(p).rejects.toBeInstanceOf(UserCancelledError);
+  });
+});
+
+describe("typed confirmation", () => {
+  it("names the danger button for what it does, shows the word as code, and ignores case", async () => {
+    const doc = installFakeDom({});
+    const p = createUserPort().confirm({ title: "Erase now?", body: "x", typed: "ERASE" });
+    const dlg = await dialogOf(doc);
+    const ok = dlg.byText("BUTTON", "Erase node");
+    if (ok === undefined) throw new Error("no Erase node button");
+    expect(ok.attrs.get("class")).toBe("btn red");
+    expect(ok.disabled).toBe(true);
+    expect(dlg.byText("CODE", "ERASE")).toBeDefined();
+    const input = dlg.all().find((e) => e.tagName === "INPUT");
+    if (input === undefined) throw new Error("no input");
+    (input as unknown as { value: string }).value = "erase";
+    input.dispatch("input");
+    expect(ok.disabled).toBe(false);
+    ok.click();
+    expect(await p).toBe(true);
   });
 });

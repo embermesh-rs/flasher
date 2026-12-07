@@ -18,10 +18,10 @@ import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
 import { runAction, runTitle } from "./actions";
-import { renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
+import { CONNECT_STEPS, renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
 import { fill, h, snapshotFocus, svgIcon } from "./dom";
 import { describeError, journalNotice } from "./errors";
-import { pickLocalFirmware } from "./files";
+import { pickLocalFirmware, readDropped } from "./files";
 import { createFlashMap } from "./flashmap";
 import { formatSize } from "./format";
 import { createPicker } from "./picker";
@@ -110,7 +110,7 @@ function releaseControls(onSelect: (tag: string) => void): ReleaseControls {
   };
 }
 
-function header(rel: ReleaseControls | null): HTMLElement {
+function header(rel: ReleaseControls | null, title: "h1" | "b" = "h1"): HTMLElement {
   return h(
     "header",
     { class: "band" },
@@ -124,7 +124,7 @@ function header(rel: ReleaseControls | null): HTMLElement {
         h(
           "div",
           {},
-          h("b", {}, "EmberMesh Flasher"),
+          h(title, { class: "brand-name" }, "EmberMesh Flasher"),
           h("br"),
           h("span", {}, "flasher.embermesh.dev"),
         ),
@@ -138,7 +138,7 @@ function header(rel: ReleaseControls | null): HTMLElement {
 export function mountUnsupported(root: HTMLElement): void {
   fill(
     root,
-    header(null),
+    header(null, "b"),
     h(
       "main",
       { class: "band", id: "main" },
@@ -169,7 +169,7 @@ export function mountUnsupported(root: HTMLElement): void {
 function mountBroken(root: HTMLElement, why: string): void {
   fill(
     root,
-    header(null),
+    header(null, "b"),
     h(
       "main",
       { class: "band", id: "main" },
@@ -246,6 +246,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   let conn: Connected | null = null;
   let connecting = false;
   let connectError: string | null = null;
+  let connectNote: string | null = null;
 
   const deviceHost = h("section", { class: "card", id: "device" });
   const actionHost = h("section", { class: "card", id: "action" });
@@ -318,6 +319,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     const c = conn;
     conn = null;
     connectError = null;
+    connectNote = null;
     c?.driver.close().catch((e: unknown) => {
       console.error(e);
     });
@@ -348,12 +350,13 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           : { label: "Bootloader", value: board.bootloader },
         { label: "Flash", value: board.flash },
       ];
-      return { status: "connected", error: null, facts, stale: false, simulated: true };
+      return { status: "connected", error: null, note: null, facts, stale: false, simulated: true };
     }
     if (conn === null) {
       return {
         status: connecting ? "connecting" : "disconnected",
         error: connectError,
+        note: connectNote,
         facts: [{ label: "Flash", value: board.flash }],
         stale: false,
         simulated: false,
@@ -362,6 +365,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     return {
       status: "connected",
       error: null,
+      note: null,
       facts: [
         ...conn.identity.facts.map((f) => ({ label: f.label, value: f.value })),
         { label: "Running", value: FIRMWARE_LABEL[conn.identity.firmware] },
@@ -372,7 +376,14 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   }
 
   function emptyConnection(): ConnectionView {
-    return { status: "disconnected", error: null, facts: [], stale: false, simulated: false };
+    return {
+      status: "disconnected",
+      error: null,
+      note: null,
+      facts: [],
+      stale: false,
+      simulated: false,
+    };
   }
 
   function renderDevice(): void {
@@ -406,6 +417,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     if (base === null || info === undefined) return;
     connecting = true;
     connectError = null;
+    connectNote = null;
+    ui.setSteps(base.chip === "nRF52840" ? CONNECT_STEPS : null);
     renderDevice();
     let driver: DeviceDriver | null = null;
     try {
@@ -418,7 +431,14 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         console.error(err);
       });
       const d = describeError(e, true);
-      connectError = d.kind === "cancelled" ? null : d.text;
+      if (d.kind === "cancelled") {
+        // Closing a chooser is the user's choice, not a failure.
+        connectNote = "No device connected. Press Connect when you're ready.";
+      } else {
+        connectError = d.text;
+        // The code is for whoever reads the console; the page shows plain words.
+        console.error(`Connect failed${d.code === null ? "" : ` (${d.code})`}`, e);
+      }
     } finally {
       connecting = false;
       renderAll();
@@ -492,6 +512,26 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     }
   }
 
+  /** A backup file was chosen or dropped: show it, and open it now if it needs no passphrase. */
+  function useBackup(f: { name: string; bytes: Uint8Array }): void {
+    const encrypted = hasMagic(f.bytes);
+    deps.update({
+      bk: {
+        name: f.name,
+        from: "",
+        same: false,
+        full: false,
+        content: "",
+        bytes: f.bytes,
+        encrypted,
+      },
+      clone: false,
+      rpass: "",
+      bkError: null,
+    });
+    if (!encrypted) void checkBackup();
+  }
+
   const deps: ActionDeps = {
     getState: () => state,
     update(patch) {
@@ -531,22 +571,18 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       // openBackupFile opens its picker before its first await: inside this click.
       openBackupFile().then(
         (f) => {
-          const encrypted = hasMagic(f.bytes);
-          deps.update({
-            bk: {
-              name: f.name,
-              from: "",
-              same: false,
-              full: false,
-              content: "",
-              bytes: f.bytes,
-              encrypted,
-            },
-            clone: false,
-            rpass: "",
-            bkError: null,
-          });
-          if (!encrypted) void checkBackup();
+          useBackup(f);
+        },
+        (e: unknown) => {
+          const d = describeError(e);
+          if (d.kind !== "cancelled") deps.update({ bkError: d.text });
+        },
+      );
+    },
+    dropBackup(file) {
+      readDropped(file).then(
+        (f) => {
+          useBackup(f);
         },
         (e: unknown) => {
           const d = describeError(e);
@@ -627,6 +663,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       rel.setBusy(true);
       renderAction();
       updateMap();
+      ui.setSteps(board.chip === "nRF52840" ? (tab === "install" ? 3 : 4) : null);
       runPanel.begin(runTitle(tab, board), []);
       runPanel.log("info", `> ${tab} on ${board.name} (${board.idKind} ${board.deviceId})`);
       const ctx = makeRunCtx(runPanel, controller.signal, ui);
@@ -648,6 +685,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         const d = describeError(e);
         if (d.kind === "failed") {
           runPanel.log("error", d.text);
+          if (d.code !== null) runPanel.log("info", `Details: ${d.code}`);
           runPanel.finish("failed");
         } else {
           runPanel.log("warn", d.text);
@@ -655,7 +693,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         }
       }
     } catch (e) {
-      runPanel.log("error", describeError(e).text);
+      const d = describeError(e);
+      runPanel.log("error", d.text);
+      if (d.code !== null) runPanel.log("info", `Details: ${d.code}`);
       runPanel.finish("failed");
     } finally {
       abort = null;
@@ -675,8 +715,11 @@ export async function mountApp(root: HTMLElement): Promise<void> {
 
   const pending = demoMod === null ? journalRead() : null;
   const note = h(
-    "div",
-    { class: demoMod === null ? "band note" : "band note demo-note" },
+    "section",
+    {
+      class: demoMod === null ? "band note" : "band note demo-note",
+      "aria-label": demoMod === null ? "Browser support" : "Demo build",
+    },
     h(
       "div",
       { class: "wrap" },

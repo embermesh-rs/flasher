@@ -39,11 +39,69 @@ function button(label: string, cls = "btn"): HTMLButtonElement {
   return h("button", { type: "button", class: cls }, label);
 }
 
+/**
+ * The things an nRF52 run can ask the user to choose, in the order they come up. A run asks for
+ * up to `total` of them (a flash needs three: the maintenance tool is not involved).
+ */
+export type PickStep = 1 | 2 | 3 | 4;
+const STEP_NOUN: Record<PickStep, string> = {
+  1: "the node's port",
+  2: "the bootloader port",
+  3: "the bootloader drive",
+  4: "the maintenance tool's port",
+};
+const STEP_LIST: Record<PickStep, string> = {
+  1: "the node's port",
+  2: "its bootloader port",
+  3: "the bootloader drive",
+  4: "the maintenance tool's port",
+};
+
+/** Which of the steps a port dialog is, from the purpose text the driver gives it. */
+export function portStep(purpose: string): PickStep {
+  if (/maint/i.test(purpose)) return 4;
+  if (/bootloader port/i.test(purpose)) return 2;
+  return 1;
+}
+
+/** "Step 2 of 4: choose the bootloader port", or just "Choose the bootloader port". */
+export function stepTitle(step: PickStep, total: number | null): string {
+  return total === null
+    ? `Choose ${STEP_NOUN[step]}`
+    : `Step ${String(step)} of ${String(Math.max(total, step))}: choose ${STEP_NOUN[step]}`;
+}
+
+/** The orientation shown before the first pick: what will be asked, and that nothing is written. */
+export function pickStepList(total: number): HTMLElement {
+  const steps = ([1, 2, 3, 4] as const).filter((n) => n <= total);
+  return h(
+    "div",
+    { class: "pick-steps" },
+    h("p", {}, `You'll be asked to choose up to ${String(total)} things:`),
+    h("ol", {}, ...steps.map((n) => h("li", {}, STEP_LIST[n]))),
+    h("p", {}, "Nothing is written until you confirm."),
+  );
+}
+
+/** The word typed to confirm, and the label of the button it unlocks. */
+const CONFIRM_LABEL: Record<string, string> = {
+  ERASE: "Erase node",
+  RECOVER: "Erase and recover",
+  CLONE: "Clone identity",
+};
+
+/** A UserPort that can also be told how many things the next run may ask to be chosen. */
+export interface UserPortUi extends UserPort {
+  /** nRF52 runs: the number of choices (3 or 4) so dialog titles can count; null for none. */
+  setSteps(total: number | null): void;
+}
+
 let dialogCount = 0;
 
-export function createUserPort(): UserPort {
+export function createUserPort(): UserPortUi {
   // One dialog at a time; later requests wait for the earlier one to close.
   let queue: Promise<unknown> = Promise.resolve();
+  let steps: number | null = null;
 
   function show<T>(title: string, build: Build<T>, onCancel: (api: Api<T>) => void): Promise<T> {
     const run = (): Promise<T> =>
@@ -104,15 +162,22 @@ export function createUserPort(): UserPort {
   };
 
   return {
+    setSteps(total) {
+      steps = total;
+    },
+
     pickPort(req) {
       if (req.filters.length === 0) {
         // An empty filter list would offer every serial port on the machine.
         return Promise.reject(new Error("pickPort needs at least one device filter"));
       }
+      // Only an nRF52 run counts its steps; any other board keeps the plain title.
+      const step = steps === null ? null : portStep(req.purpose);
       return show<SerialPort>(
-        "Choose the node's port",
+        step === null ? "Choose the node's port" : stepTitle(step, steps),
         (api) => {
           api.body.append(...paragraphs(req.purpose));
+          if (step === 1 && steps !== null) api.body.append(pickStepList(steps));
           const choose = button("Choose port…", "btn primary");
           const cancel = button("Cancel");
           cancel.addEventListener("click", () => {
@@ -201,15 +266,10 @@ export function createUserPort(): UserPort {
 
     pickDrive(req) {
       return show<{ infoUf2: string; currentUf2: Uint8Array }>(
-        "Choose the bootloader drive",
+        stepTitle(3, steps),
         (api) => {
-          api.body.append(
-            ...paragraphs(req.purpose),
-            ...paragraphs(
-              "Pick the folder of the drive that appeared (it holds INFO_UF2.TXT and CURRENT.UF2). The browser asks you to allow read access. Nothing is written to the drive from here.",
-            ),
-          );
-          const choose = button("Choose drive…", "btn primary");
+          api.body.append(...paragraphs(req.purpose));
+          const choose = button("Choose folder…", "btn primary");
           const cancel = button("Cancel");
           cancel.addEventListener("click", () => {
             cancelByRejecting(api);
@@ -264,7 +324,10 @@ export function createUserPort(): UserPort {
           api.body.append(...paragraphs(req.body));
           const typed = req.typed;
           const cancel = button("Cancel");
-          const ok = button("Confirm", typed === undefined ? "btn primary" : "btn red");
+          const ok = button(
+            (typed !== undefined && CONFIRM_LABEL[typed.toUpperCase()]) || "Confirm",
+            typed === undefined ? "btn primary" : "btn red",
+          );
           cancel.addEventListener("click", () => {
             api.resolve(false);
           });
@@ -300,8 +363,8 @@ export function createUserPort(): UserPort {
                 "label",
                 { for: "dlg-typed" },
                 "Type ",
-                h("span", { class: "mono" }, typed),
-                " to confirm",
+                h("code", { class: "mono" }, typed),
+                " to confirm (capital letters do not matter)",
               ),
               input,
             ),

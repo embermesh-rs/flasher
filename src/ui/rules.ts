@@ -1,5 +1,10 @@
 // Pure rules behind the panels: which regions an action lights, and when it may start.
-import { BackupError, checkNewPassphrase } from "../backup/envelope";
+import {
+  BackupError,
+  checkNewPassphrase,
+  MIN_PASSPHRASE_CODE_POINTS,
+  passphraseLength,
+} from "../backup/envelope";
 import type { Chip } from "../wasm/types";
 import type {
   Op,
@@ -117,6 +122,21 @@ export function passphraseOk(pw1: string, pw2: string): boolean {
     if (e instanceof BackupError) return false;
     throw e;
   }
+}
+
+/** Shown before anything is typed, so the rule is known up front. */
+export const PASSPHRASE_RULE = `At least ${String(MIN_PASSPHRASE_CODE_POINTS)} characters. If you forget it, the backup can't be opened.`;
+
+/**
+ * What is wrong with the passphrase pair, in words, or "" when there is nothing to say yet
+ * (nothing typed) or nothing wrong. Pair with `passphraseOk` for whether to enable the button.
+ */
+export function passphraseProblem(pw1: string, pw2: string): string {
+  if (pw1 === "" && pw2 === "") return "";
+  if (passphraseLength(pw1) < MIN_PASSPHRASE_CODE_POINTS) {
+    return `Passphrase must be at least ${String(MIN_PASSPHRASE_CODE_POINTS)} characters.`;
+  }
+  return passphraseOk(pw1, pw2) ? "" : "The two passphrases don't match.";
 }
 
 /** Whether the action button of the current tab is enabled. */

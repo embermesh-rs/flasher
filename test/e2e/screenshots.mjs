@@ -113,8 +113,29 @@ const SCENES = {
     await p.locator("[data-key=wipe-lfs]").check();
     await p.locator("[data-key=conf]").fill("55B1");
     await p.locator("[data-key=go]").click();
+    const d = p.getByRole("dialog"); await d.waitFor();
+    await d.getByRole("textbox").fill("erase");
+    await d.getByRole("button", { name: "Erase node" }).click();
     await p.locator("[data-key=stop]").click();
     await p.locator(".badge", { hasText: /Stopped|Done/ }).waitFor({ timeout: 30000 });
+  } },
+  "nrf52-connect-step-1": { init: [stubSerial()], run: async (p) => {
+    await gotoDefault(p); await pickBoard(p, BOARD.nrf52840);
+    await p.locator("[data-key=connect]").click(); await p.getByRole("dialog").waitFor();
+  } },
+  "nrf52-panel-step-list": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await pickBoard(p, BOARD.nrf52840); } },
+  "connect-cancelled-note": { init: [stubSerial()], run: async (p) => {
+    await gotoDefault(p); await pickBoard(p, BOARD.esp32s3);
+    await p.locator("[data-key=connect]").click();
+    await p.getByRole("button", { name: "Cancel" }).click();
+    await p.locator("#device .plain-note").waitFor();
+  } },
+  "tab-restore-nrf52": { run: async (p) => { await demoBoard(p, BOARD.nrf52840, "restore"); await p.locator("[data-key=sample-same]").click(); } },
+  "tab-restore-esp-parsed": { run: async (p) => { await demoBoard(p, BOARD.esp32s3, "restore"); await p.locator("[data-key=sample-same]").click(); } },
+  "tab-install-no-release": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await pickBoard(p, BOARD.esp32s3); await openTab(p, "install"); } },
+  "dialog-demo-erase-typed": { run: async (p) => {
+    await demoBoard(p, BOARD.nrf52840, "erase"); await p.locator("[data-key=wipe-lfs]").check();
+    await p.locator("[data-key=conf]").fill("55b1"); await p.locator("[data-key=go]").click(); await p.getByRole("dialog").waitFor();
   } },
   "resume-prompt": { init: [stubSerial(), seedJournal({ op: "otafix", board: "LilyGo T-Echo", step: "updater" })], run: gotoDefault },
   "resume-prompt-backup-readonly": { init: [stubSerial(), seedJournal({ op: "backup", board: "Seeed XIAO ESP32-S3", step: "read pass 1" })], run: gotoDefault },

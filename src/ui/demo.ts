@@ -3,9 +3,9 @@
 // Boards, regions and releases are the real catalog's (src/catalog). What is simulated is the
 // device itself (its id, running firmware and bootloader) and what a run does. Loaded only by
 // `?demo=1` (screenshots); it imports no driver and no operation, so it cannot reach a device.
+import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import type { UserPort } from "../drivers/types";
 import { UserCancelledError } from "./userport";
-import { confirmCode } from "./rules";
 import type { RunView } from "./run-log";
 import type { SavedBackup, TabId, UiBoard, UiState } from "./state";
 import { TAB_NAMES } from "./state";
@@ -184,24 +184,42 @@ async function preflight(run: DemoRun): Promise<boolean> {
       body: `This erases the identity and contacts on ${board.name}. A backup from this session is taken first.`,
     });
   }
+  if (tab === "backup" && !s.enc) {
+    return ui.confirm({
+      title: "Save without a passphrase?",
+      body: `${PLAIN_BACKUP_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
+    });
+  }
   if (tab === "restore" && s.bk !== null && !s.bk.same) {
     return ui.confirm({
-      title: "Give two nodes the same identity?",
-      body: `This backup came from node ${s.bk.from}, not ${board.deviceId}. Restoring it here clones that identity.`,
-      typed: "clone",
+      title: "Copy another node's identity",
+      body: `This backup is from device ${s.bk.from}. Restoring it onto ${board.deviceId} makes two nodes with the same identity. Both will pretend to be the same node and may disrupt your mesh; run only one of them. You confirmed this when you ticked the box. Type CLONE to continue.`,
+      typed: "CLONE",
+    });
+  }
+  if (tab === "recover") {
+    return ui.confirm({
+      title: "Erase the whole chip?",
+      body: "Everything on the chip is erased, then the backup is written. What is on the device now is not saved first. Type RECOVER to continue.",
+      typed: "RECOVER",
+    });
+  }
+  if (tab === "erase") {
+    return ui.confirm({
+      title: "Erase now?",
+      body: "This permanently erases the node's identity, keys and contacts. Only a backup can bring them back, and the backup held in this tab is lost when you close it.",
+      typed: "ERASE",
     });
   }
   if (tab === "bootloader") {
     const ok = await ui.confirm({
       title: "Update the bootloader and wipe this node?",
       body: `Bonds, /lfs${board.ext !== null ? " and the external flash" : ""} are cleared after the bootloader goes in. The flasher takes a backup first.`,
-      typed: confirmCode(board.deviceId),
     });
     if (!ok) return false;
-    await ui.instruct({
-      title: "Keep the node on USB power",
-      body: "If power is lost while the bootloader is being written, the node needs an SWD probe to recover.",
-      action: "USB power is connected",
+    return ui.confirm({
+      title: "Keep it on USB power",
+      body: `The bootloader is about to be replaced. Keep the ${board.name} plugged into USB and do not unplug it until this finishes: power lost while the bootloader is written needs an SWD probe to recover.`,
     });
   }
   return true;

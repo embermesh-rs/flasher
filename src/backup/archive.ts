@@ -19,6 +19,10 @@ export interface ArchiveCodec extends EnvelopeCodec {
   ): { meta: BackupMeta; files: Record<string, Uint8Array> };
 }
 
+/** What to tell the user before a backup is saved without a passphrase (panel and dialog alike). */
+export const PLAIN_BACKUP_WARNING =
+  "Warning: an unencrypted backup contains this node's private key. Anyone who gets the file can impersonate your node.";
+
 export const PLAINTEXT_WARNING =
   "This file is unencrypted and unauthenticated: anyone who can read it gets your private keys, and nothing proves it is untampered.";
 

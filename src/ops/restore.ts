@@ -74,7 +74,7 @@ async function confirmDevice(
   }
   await ask(ctx, {
     title: "Copy another node's identity",
-    body: `This backup is from device ${from}. Restoring it onto ${here} makes two nodes with the same identity; run only one of them. Type CLONE to continue.`,
+    body: `This backup is from device ${from}. Restoring it onto ${here} makes two nodes with the same identity. Both will pretend to be the same node and may disrupt your mesh; run only one of them. You confirmed this when you ticked the box. Type CLONE to continue.`,
     typed: "CLONE",
   });
 }

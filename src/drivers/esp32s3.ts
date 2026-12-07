@@ -215,7 +215,7 @@ export class Esp32s3 implements DeviceDriver {
     const port =
       this.#port ??
       (await this.#broker.get(this.#filters, ctx, {
-        purpose: `Select the ${this.board.name} (USB Serial/JTAG)`,
+        purpose: `Choose the ${this.board.name} in the browser's list, then press Connect.`,
         state: this.#state,
       }));
     this.#port = port;
@@ -572,7 +572,7 @@ export class Esp32s3 implements DeviceDriver {
         }
       }
       this.#port = await this.#broker.get(this.#filters, ctx, {
-        purpose: `Select the ${this.board.name} again (it restarted)`,
+        purpose: `The ${this.board.name} restarted. Choose it again in the list, then press Connect.`,
         graceMs: this.#grace,
         state: this.#state,
       });

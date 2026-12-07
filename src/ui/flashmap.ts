@@ -9,15 +9,23 @@ export interface FlashMap {
   update(board: UiBoard, ops: Record<string, Op>, busy: boolean): void;
 }
 
-const OP_WORD: Record<Op, string> = { read: "read", write: "written", erase: "erased" };
 /** A segment narrower than this (px) drops its size label. */
 const NARROW_PX = 56;
 
 interface Bar {
   element: HTMLElement;
+  /** The same regions as plain text, for assistive technology (the bar is picture only). */
+  text: HTMLElement;
   segs: HTMLElement[];
   shares: number[];
 }
+
+const STATE_WORD: Record<Op | "none", string> = {
+  read: "read",
+  write: "written",
+  erase: "erased",
+  none: "not touched",
+};
 
 function buildBar(
   regions: readonly UiRegion[],
@@ -40,27 +48,29 @@ function buildBar(
         ]
           .filter(Boolean)
           .join(" "),
-        role: "listitem",
         title: `${r.name} ${hex(r.start)}–${hex(r.end)} (${size})`,
       },
-      h("b", {}, r.name),
+      h("b", { title: r.name }, r.name),
       h("span", { class: "mono sz" }, size),
-      op ? h("span", { class: "sr-only" }, `, ${OP_WORD[op]}`) : null,
     );
     // Width is the region's share of the bar, set through CSSOM.
     seg.style.flex = `${String(shares[i] ?? 0)} 1 0`;
     return seg;
   });
-  const element = h(
-    "div",
-    {
-      class: ext ? "bar x" : "bar",
-      role: "list",
-      "aria-label": ext ? "External flash map" : "Internal flash map",
-    },
-    ...segs,
+  const label = ext ? "External flash" : "Internal flash";
+  const element = h("div", { class: ext ? "bar x" : "bar", "aria-hidden": "true" }, ...segs);
+  const text = h(
+    "ul",
+    { class: "sr-only", "aria-label": `${label}: what the action does to each region` },
+    ...regions.map((r) =>
+      h(
+        "li",
+        {},
+        `${r.name}, ${formatSize(r.end - r.start)}, ${STATE_WORD[ops[ext ? EXT_KEY : r.id] ?? "none"]}`,
+      ),
+    ),
   );
-  return { element, segs, shares };
+  return { element, text, segs, shares };
 }
 
 export function createFlashMap(): FlashMap {
@@ -114,11 +124,11 @@ export function createFlashMap(): FlashMap {
       const last = board.regions[board.regions.length - 1];
       range.textContent = first && last ? `${hex(first.start)} – ${hex(last.end)}` : "";
       const main = buildBar(board.regions, ops, false, busy);
-      fill(barHost, main.element);
+      fill(barHost, main.element, main.text);
       bars = [main];
       if (board.ext) {
         const ext = buildBar(board.ext, ops, true, busy);
-        fill(extHost, ext.element);
+        fill(extHost, ext.element, ext.text);
         bars.push(ext);
       } else {
         fill(extHost);
