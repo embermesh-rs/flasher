@@ -5,7 +5,7 @@ import { defineConfig } from "eslint/config";
 import tseslint from "typescript-eslint";
 
 export default defineConfig(
-  { ignores: ["dist/**", "public/firmware/**", "vendor/**", "node_modules/**"] },
+  { ignores: ["dist/**", "public/firmware/**", "vendor/**", "node_modules/**", "tools/hil/**"] },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
   {

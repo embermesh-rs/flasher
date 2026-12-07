@@ -1,0 +1,14 @@
+{
+  "name": "embermesh-flasher-hil",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Bench tool: runs the flasher's own driver and ops in Node against a real board through a Web Serial shim. Not part of the site.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "serialport": "13.0.0",
+    "vite": "8.4.1"
+  }
+}
