@@ -497,6 +497,25 @@ fieldset.plain {
 .field {
   margin: 0 0 14px;
 }
+/* Text inputs fill their field; without this they keep the browser default width and spill
+   into the next grid column (the passphrase pair). */
+.field > input {
+  width: 100%;
+}
+/* The passphrase pair: two equal columns (one on a phone), with the rule above and the
+   messages below on rows of their own. */
+.opts.pw {
+  grid-template-columns: 1fr 1fr;
+}
+@media (max-width: 480px) {
+  .opts.pw {
+    grid-template-columns: 1fr;
+  }
+}
+.opts.pw > .hint,
+.opts.pw > .pw-msg {
+  grid-column: 1 / -1;
+}
 .field > label,
 .lbl {
   display: block;
