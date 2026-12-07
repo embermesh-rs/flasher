@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runFetch } from "../scripts/fetch-firmware.mjs";
@@ -137,19 +138,38 @@ describe("fetch-firmware", () => {
 });
 
 describe("fetch-firmware CLI", () => {
-  const script = path.join(repoRoot, "scripts/fetch-firmware.mjs");
-  it("refuses the placeholder keys without --allow-placeholder", () => {
-    const r = spawnSync(process.execPath, [script, "--dry-run"], { encoding: "utf8" });
+  function runIn(
+    root: string,
+    cfg: string,
+    args: string[] = [],
+    env: NodeJS.ProcessEnv = { CI: "" },
+  ) {
+    return mkdir(path.join(root, "src/config"), { recursive: true }).then(async () => {
+      await writeFile(path.join(root, "firmware.json"), cfg);
+      await cp(path.join(repoRoot, "src/config/keys.ts"), path.join(root, "src/config/keys.ts"));
+      await cp(path.join(repoRoot, "scripts"), path.join(root, "scripts"), { recursive: true });
+      return spawnSync(process.execPath, [path.join(root, "scripts/fetch-firmware.mjs"), ...args], {
+        encoding: "utf8",
+        env: { ...process.env, EMBERMESH_DOCKER_BUILD: "", ...env },
+      });
+    });
+  }
+
+  const listed = '{ "tags": ["v1.19.0.2"], "tools": "v1.19.0.2" }';
+  it("refuses the placeholder keys without --allow-placeholder", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const r = await runIn(root, listed, ["--dry-run"]);
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/placeholder/);
   });
   it("runs a dry run against a fixture with --allow-placeholder", async () => {
-    // The CLI reads the repo's firmware.json (tag v1.19.0.2), so build the fixture under that tag.
+    // The temp root's firmware.json lists v1.19.0.2, so build the fixture under that tag.
     const f = await makeFixture(key, { tag: "v1.19.0.2" });
-    const r = spawnSync(
-      process.execPath,
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const r = await runIn(
+      root,
+      listed,
       [
-        script,
         "--dry-run",
         "--allow-placeholder",
         "--fixture-dir",
@@ -159,20 +179,43 @@ describe("fetch-firmware CLI", () => {
         "--ota-key-hex",
         OTA_KEY,
       ],
-      { encoding: "utf8", env: { ...process.env, CI: "", EMBERMESH_DOCKER_BUILD: "" } },
+      { CI: "" },
     );
     expect(r.stderr).toBe("");
     expect(r.status).toBe(0);
     expect(r.stdout).toMatch(/manifest verified/);
     expect(r.stdout).toContain(key.hex); // the key used is printed
   });
-  it("refuses the override flags when CI is set", () => {
-    const r = spawnSync(process.execPath, [script, "--dry-run", "--allow-placeholder"], {
-      encoding: "utf8",
-      env: { ...process.env, CI: "true" },
-    });
+  it("refuses the override flags when CI is set", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const r = await runIn(root, listed, ["--dry-run", "--allow-placeholder"], { CI: "true" });
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/refused in CI/);
+  });
+
+  it("writes an empty releases.ts and exits 0 even with placeholder keys", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const r = await runIn(root, '{ "tags": [], "tools": null }');
+    expect(r.status, r.stderr).toBe(0);
+    const out = readFileSync(path.join(root, "src/generated/releases.ts"), "utf8");
+    expect(out).toContain("RELEASE_TAGS: readonly string[] = []");
+    expect(out).toContain("TOOLS_TAG: string | null = null");
+    expect(existsSync(path.join(root, "public/firmware"))).toBe(false);
+  });
+
+  it("still refuses placeholder keys once a tag is listed", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const r = await runIn(root, '{ "tags": ["v1.0.0"], "tools": null }');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/placeholder/);
+    expect(existsSync(path.join(root, "src/generated/releases.ts"))).toBe(false);
+  });
+
+  it("refuses placeholder keys when only tools is listed", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const r = await runIn(root, '{ "tags": [], "tools": "v1.0.0" }');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/placeholder/);
   });
 });
 

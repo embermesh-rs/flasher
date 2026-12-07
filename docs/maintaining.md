@@ -97,6 +97,10 @@ Edit `firmware.json`:
 { "tags": ["v1.19.0.2"], "tools": "v1.19.0.2" }
 ```
 
+With nothing to ship, use `{ "tags": [], "tools": null }`. `npm run fetch` then writes an empty
+`src/generated/releases.ts` and exits 0 without checking keys (it fetches and trusts nothing). It
+refuses the placeholder keys as soon as any tag or tools tag is listed.
+
 - `tags`: the releases the site offers, newest first. The first is labelled "latest" and loads first.
 - `tools`: the release whose maint, wipe and OTAFIX packages the site uses. It may be a tag that is
   not in `tags`; it is mirrored too.
@@ -192,9 +196,13 @@ HEAD, returns 404 for unknown paths, and sets the security headers (CSP, Permiss
 cached for a year as immutable; everything else is `no-cache`. Base images are pinned by digest in
 the Dockerfile: change tag and digest together.
 
-This repository has only `.github/workflows/ci.yml` (lint, typecheck, tests, build, and
-`verify-firmware` on an empty catalog). It has no deploy or firmware-bump workflow, so the steps above
-are manual.
+This repository has `.github/workflows/ci.yml` (lint, typecheck, tests, build, and `verify-firmware`
+on an empty catalog) and `.github/workflows/docker.yml`, which runs `ci.yml`, then fetches and verifies
+firmware and pushes `ghcr.io/embermesh-rs/flasher` on pushes to `main` (tag `latest`) and `dev` (tag
+`dev`) and on `v*` tags (tag name), each also as `sha-<short>`. The fetch step fails while
+`src/config/keys.ts` has placeholder keys and `firmware.json` lists any tag. There is no deploy or firmware-bump workflow, so deploying
+stays manual: take the digest from the workflow's job summary, put it in `deploy/stack.yml` as
+`ghcr.io/embermesh-rs/flasher@sha256:<digest>` and run `docker stack deploy`.
 
 ## 4. Pages fallback
 
@@ -242,6 +250,6 @@ and backups hold private keys, so write them to a private directory and delete t
 2. Flasher repo: pin the keys (first time), update `firmware.json`, run `npm run fetch`.
 3. If the release changed em-web, run `node scripts/update-em-web.mjs <tag>` and commit the diff.
 4. Run `npm run lint && npm run typecheck && npm test && npm run build`.
-5. Build the image with the `firmware` context on a clean runner, push, update the digest in
+5. Push to `main` (or a `v*` tag): the `docker` workflow builds and pushes the image. Put its digest in
    `deploy/stack.yml`, deploy.
 6. Open the site, check the badge says **Manifest signed**, and try a board on the bench.

@@ -23,7 +23,10 @@ import {
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 /**
- * @param {{ root: string, keys: { pubkeysHex: string[], otaKeyHex: string },
+ * `keys` may be a function so that it is only called (and the placeholder check only applies) when
+ * there is something to fetch. With no tags and no tools nothing is fetched or trusted.
+ * @param {{ root: string, keys: { pubkeysHex: string[], otaKeyHex: string } |
+ *     (() => Promise<{ pubkeysHex: string[], otaKeyHex: string }>),
  *   makeSource: (tag: string) => import("./lib/release.mjs").AssetSource,
  *   dryRun?: boolean, log?: (s: string) => void }} o
  */
@@ -50,14 +53,17 @@ export async function runFetch(o) {
   if (new Set(tags).size !== tags.length) throw new Error("firmware.json: duplicate tag");
   const all = tools !== null && !tags.includes(tools) ? [...tags, tools] : tags;
 
+  const keys = all.length === 0 ? null : typeof o.keys === "function" ? await o.keys() : o.keys;
+
   // Verify everything before writing anything.
   const verified = [];
   for (const tag of all) {
+    if (keys === null) break;
     const v = await loadVerifiedTag({
       tag,
       source: o.makeSource(tag),
-      pubkeysHex: o.keys.pubkeysHex,
-      otaKeyHex: o.keys.otaKeyHex,
+      pubkeysHex: keys.pubkeysHex,
+      otaKeyHex: keys.otaKeyHex,
       // em-web is for update-em-web.mjs, not the site (see isShippedKind).
       wantKinds: isShippedKind,
     });
@@ -101,13 +107,12 @@ async function main() {
       "ota-key-hex": { type: "string" },
     },
   });
-  const keys = await resolveKeys(root, values, "fetch-firmware");
   const fixture = values["fixture-dir"];
   const repo = process.env["EM_RELEASE_REPO"] ?? "embermesh-rs/embermesh";
   const token = process.env["GITHUB_TOKEN"];
   await runFetch({
     root,
-    keys,
+    keys: () => resolveKeys(root, values, "fetch-firmware"),
     dryRun: values["dry-run"] === true,
     makeSource: (tag) =>
       fixture !== undefined
