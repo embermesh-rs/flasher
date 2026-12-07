@@ -23,19 +23,19 @@ publishes a GitHub **pre-release**. Do not create release tags by hand.
 
 The jobs, in order of dependency:
 
-| Job | Environment | Role |
-|---|---|---|
-| `check` | none | The tag has the right form and matches `embermesh/src/version.rs`. |
-| `build` | none | nRF images and the maint and wipe tools. |
-| `signer` | none | Builds `xtask`, which the signing jobs run. |
-| `scripts` | none | Uploads `release-manifest.py`, `otafix_lock.py`, `verify-esp-key.py` and `.github/otafix.lock`. |
-| `esp-build` | none | Builds the XIAO ESP32-S3 images with `EM_OTA_PUBKEY`. |
-| `esp-sign` | `release` | Signs the `.ota` packages (secret `EM_OTA_SIGNING_KEY`). |
-| `em-web` | none | Builds the wasm package `em-web.tar.gz`. |
-| `otafix` | none | Fetches the OTAFIX updaters pinned in `.github/otafix.lock`, checks their SHA-256 and repackages them. |
-| `assemble` | none | Collects the files, checks them, builds `embermesh-tools-<tag>.tar.gz`. |
-| `manifest-sign` | `release` | Makes `manifest.json`, signs it (secret `EM_MANIFEST_SIGNING_KEY`), checks it against `EM_MANIFEST_PUBKEY`. |
-| `publish` | none | Creates a draft release with every file and the manifest, then publishes it. |
+| Job             | Environment | Role                                                                                                        |
+| --------------- | ----------- | ----------------------------------------------------------------------------------------------------------- |
+| `check`         | none        | The tag has the right form and matches `embermesh/src/version.rs`.                                          |
+| `build`         | none        | nRF images and the maint and wipe tools.                                                                    |
+| `signer`        | none        | Builds `xtask`, which the signing jobs run.                                                                 |
+| `scripts`       | none        | Uploads `release-manifest.py`, `otafix_lock.py`, `verify-esp-key.py` and `.github/otafix.lock`.             |
+| `esp-build`     | none        | Builds the XIAO ESP32-S3 images with `EM_OTA_PUBKEY`.                                                       |
+| `esp-sign`      | `release`   | Signs the `.ota` packages (secret `EM_OTA_SIGNING_KEY`).                                                    |
+| `em-web`        | none        | Builds the wasm package `em-web.tar.gz`.                                                                    |
+| `otafix`        | none        | Fetches the OTAFIX updaters pinned in `.github/otafix.lock`, checks their SHA-256 and repackages them.      |
+| `assemble`      | none        | Collects the files, checks them, builds `embermesh-tools-<tag>.tar.gz`.                                     |
+| `manifest-sign` | `release`   | Makes `manifest.json`, signs it (secret `EM_MANIFEST_SIGNING_KEY`), checks it against `EM_MANIFEST_PUBKEY`. |
+| `publish`       | none        | Creates a draft release with every file and the manifest, then publishes it.                                |
 
 The release contains the images, `SHA256SUMS`, `manifest.json`, `manifest.json.sig`, and
 `embermesh-tools-<tag>.tar.gz`. The tools bundle holds the maint and wipe packages, the wipe UF2s, the
@@ -60,12 +60,12 @@ equal.
 
 In the firmware repository's settings:
 
-| Where | Name | Value |
-|---|---|---|
-| Repository variable | `EM_OTA_PUBKEY` | OTA public key, 64 hex digits |
-| Repository variable | `EM_MANIFEST_PUBKEY` | Manifest public key, 64 hex digits |
-| Secret in the `release` environment | `EM_OTA_SIGNING_KEY` | Content of the OTA key file |
-| Secret in the `release` environment | `EM_MANIFEST_SIGNING_KEY` | Content of the manifest key file |
+| Where                               | Name                      | Value                              |
+| ----------------------------------- | ------------------------- | ---------------------------------- |
+| Repository variable                 | `EM_OTA_PUBKEY`           | OTA public key, 64 hex digits      |
+| Repository variable                 | `EM_MANIFEST_PUBKEY`      | Manifest public key, 64 hex digits |
+| Secret in the `release` environment | `EM_OTA_SIGNING_KEY`      | Content of the OTA key file        |
+| Secret in the `release` environment | `EM_MANIFEST_SIGNING_KEY` | Content of the manifest key file   |
 
 On the `release` environment, set **required reviewers** and limit deployments to the `v*` tags.
 Both secrets belong in that environment only.

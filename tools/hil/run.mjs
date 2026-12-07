@@ -356,12 +356,20 @@ try {
   log(`FAILED ${err.name}${err.code ? ` [${err.code}]` : ""}: ${err.message}`);
   if (err.state) log(`device state: ${err.state}`);
   if (err.cause) log(`cause: ${err.cause instanceof Error ? err.cause.message : String(err.cause)}`);
-  if (process.env.EM_HIL_STACK) console.error(err.stack);
+  if (process.env.EM_HIL_STACK) {
+    // The whole cause chain: the root error is usually several wrappers down.
+    for (let c = err, depth = 0; c instanceof Error && depth < 8; c = c.cause, depth++) {
+      console.error(`${depth === 0 ? "" : "caused by: "}${c.stack}`);
+    }
+  }
 } finally {
   try {
     await driver?.close();
   } catch (e) {
     log(`close failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (code !== 0 && serial.trace?.length) {
+    log(`last USB transfers (EM_HIL_USBTRACE):\n  ${serial.trace.join("\n  ")}`);
   }
   serial.dispose();
   if (a.grants && serial.grants) {
