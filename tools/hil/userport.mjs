@@ -1,11 +1,15 @@
 // UserPort for the bench: no UI. Confirms are answered from a list of flags and every prompt is
 // logged with its answer. A prompt that matches no flag is declined (and says so).
+// Every browser chooser the user would see (serial port chooser, directory picker) is logged as
+// "PICKER" and counted in `prompts`.
 
 /**
- * @param {{ yes: string[]; log: (line: string) => void; serial: { requestPort: Function } }} o
+ * @param {{ yes: string[]; log: (line: string) => void; serial: { requestPort: Function };
+ *   drive?: (() => Promise<{ infoUf2: string; currentUf2: Uint8Array }>) | null }} o
  *   `yes`: case-insensitive substrings of prompt titles to accept; "*" accepts every prompt.
+ *   `drive`: reads the board's bootloader drive (nRF52); absent for ESP32-S3.
  */
-export function makeUserPort({ yes, log, serial }) {
+export function makeUserPort({ yes, log, serial, drive = null }) {
   const prompts = [];
   const accepts = (title) => yes.some((y) => y === "*" || title.toLowerCase().includes(y.toLowerCase()));
   return {
@@ -25,13 +29,16 @@ export function makeUserPort({ yes, log, serial }) {
       log(`PROMPT instruct "${title}" [${action}] ${String(body).split("\n")[0]} -> continuing`);
     },
     async pickPort({ purpose, filters }) {
-      log(`PROMPT pickPort "${purpose}" -> the only port the shim offers`);
+      const f = filters.map((x) => `${x.usbVendorId?.toString(16) ?? "*"}:${x.usbProductId?.toString(16) ?? "*"}`);
+      log(`PICKER port "${purpose}" filters=[${f.join(",")}]`);
       prompts.push({ kind: "pickPort", title: purpose, answer: true });
       return serial.requestPort({ filters });
     },
     async pickDrive({ purpose }) {
-      prompts.push({ kind: "pickDrive", title: purpose, answer: false });
-      throw new Error("pickDrive is not available on the bench (ESP32-S3 only)");
+      prompts.push({ kind: "pickDrive", title: purpose, answer: drive !== null });
+      if (drive === null) throw new Error("pickDrive is not available on the bench for this board");
+      log(`PICKER drive "${purpose}"`);
+      return drive();
     },
   };
 }
