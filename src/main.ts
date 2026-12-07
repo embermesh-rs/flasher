@@ -1,8 +1,13 @@
-// Bootstrap. The real UI (src/ui) is mounted here later.
+// Bootstrap: mount the UI, or the "use Chrome or Edge" state when Web Serial is missing.
+import "./ui/styles.css";
+import { mountApp, mountUnsupported } from "./ui/app";
+
 const root = document.getElementById("app");
 if (root === null) {
   throw new Error("missing #app element");
 }
-const p = document.createElement("p");
-p.textContent = "EmberMesh flasher: coming soon.";
-root.append(p);
+if ("serial" in navigator) {
+  mountApp(root);
+} else {
+  mountUnsupported(root);
+}
