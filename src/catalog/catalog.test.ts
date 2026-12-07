@@ -43,6 +43,7 @@ describe("policy", () => {
   it("hides rak3112 and the ABLabs carrier, lists the XIAO nRF54L15", () => {
     const names = listedBoards(emBoards()).map((b) => b.name);
     expect(names).not.toContain("rak3112");
+    expect(names).not.toContain("rak4631");
     expect(names).not.toContain("ablabs-xiao-nrf54l15-lr2021");
     expect(names.sort()).toEqual(
       [
@@ -54,7 +55,7 @@ describe("policy", () => {
         "xiao-nrf54l15",
       ].sort(),
     );
-    expect(HIDDEN_BOARDS).toEqual(["rak3112", "ablabs-xiao-nrf54l15-lr2021"]);
+    expect(HIDDEN_BOARDS).toEqual(["rak3112", "rak4631", "ablabs-xiao-nrf54l15-lr2021"]);
     expect(CHIPS_WITH_DRIVER).toContain("nRF54L15");
   });
   it("offers the nRF54L15 the usual tabs plus Recover, and its flash map from em-web", () => {

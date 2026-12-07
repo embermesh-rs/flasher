@@ -39,6 +39,13 @@ export const BOARD_UI: Readonly<Record<string, BoardUi>> = {
     chipLabel: "nRF52840",
     usb: usb("rak3401-1w"),
   },
+  rak4631: {
+    name: "RAK4631 (WisBlock)",
+    maker: "RAKwireless",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("rak4631"),
+  },
   "lilygo-techo": {
     name: "LilyGo T-Echo",
     maker: "LilyGo",

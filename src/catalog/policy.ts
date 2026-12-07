@@ -4,10 +4,15 @@ import type { RoleId } from "../ui/state";
 import type { ManifestFile } from "./types";
 
 /**
- * Boards em-web knows that the site never lists, whatever the manifest holds. The ABLabs LR2021
+ * Boards em-web knows that the site never lists, whatever the manifest holds (the RAK3112 and
+ * RAK4631 are dev and test boards, never released). The ABLabs LR2021
  * carrier has no flash-map layout entry yet, so it stays out even though its chip has a driver.
  */
-export const HIDDEN_BOARDS: readonly string[] = ["rak3112", "ablabs-xiao-nrf54l15-lr2021"];
+export const HIDDEN_BOARDS: readonly string[] = [
+  "rak3112",
+  "rak4631",
+  "ablabs-xiao-nrf54l15-lr2021",
+];
 
 /** Chips the site has a device driver for. */
 export const CHIPS_WITH_DRIVER: readonly Chip[] = ["ESP32-S3", "nRF52840", "nRF54L15"];

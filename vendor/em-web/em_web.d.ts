@@ -66,6 +66,7 @@ export interface BootInfo {
     version: string;
     model: string;
     boardId: string;
+    softdevice?: string | null;
 }
 
 export interface OtafixPinned {

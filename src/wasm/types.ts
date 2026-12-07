@@ -96,6 +96,8 @@ export interface BootInfo {
   version: string;
   model: string;
   boardId: string;
+  /** The `SoftDevice:` line (e.g. "S140 version 6.1.1"); null when the bootloader prints none. */
+  softdevice?: string | null;
 }
 export declare function parseBootInfo(text: string): BootInfo;
 // throws E_BOOT_OTHER_BOARD

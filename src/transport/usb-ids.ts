@@ -86,6 +86,16 @@ export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
     ],
     maint: NRF_MAINT,
   },
+  // The RAK4631 (WisBlock core) shares the RAK3401's bootloader identity. Dev and test only: hidden.
+  rak4631: {
+    app: NRF_APP,
+    bootloader: [
+      f(USB_IDS.rak3401OtafixBootloader),
+      f(USB_IDS.rak3401OtafixSerialOnly),
+      ADAFRUIT_VENDOR,
+    ],
+    maint: NRF_MAINT,
+  },
 };
 
 /** The USB filters of a board, or null if the board is not in the table. */
