@@ -4,6 +4,7 @@ import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import {
   crc16,
+  currentUf2Window,
   makeInitPacket,
   parseInitPacket,
   parseManifest,
@@ -351,5 +352,38 @@ describe("uf2ToBin", () => {
       pkgError(() => uf2ToBin(uf2([{ addr: BASE, data: D(256, 1) }]), BASE, { maxEnd: BASE + 100 }))
         .code,
     ).toBe("DFU_PACKAGE");
+  });
+});
+
+describe("currentUf2Window", () => {
+  const T1 = 0x239a_0071;
+  const A = { addr: 0x1000, data: D(256, 1) };
+  const B = { addr: 0x1100, data: D(256, 2) };
+  const blocks = [A, B];
+  it("reads a CURRENT.UF2 the bootloader stamped with its board family", () => {
+    const w = currentUf2Window(uf2(blocks, { family: T1 }), 0x1080, 0x100);
+    expect(w).toEqual(Uint8Array.from([...D(128, 1), ...D(128, 2)]));
+  });
+  it("reads a file without the family flag", () => {
+    expect(currentUf2Window(uf2(blocks, { flags: 0 }), 0x1000, 4)).toEqual(D(4, 1));
+  });
+  it("refuses mixed families", () => {
+    const mixed = Buffer.concat([
+      uf2Block({ ...A, no: 0, of: 2, family: T1 }),
+      uf2Block({ ...B, no: 1, of: 2, family: 0xada5_2840 }),
+    ]);
+    expect(currentUf2Window(mixed, 0x1000, 4)).toBeNull();
+  });
+  it("refuses a flagged and an unflagged block together", () => {
+    const mixed = Buffer.concat([
+      uf2Block({ ...A, no: 0, of: 2, family: T1 }),
+      uf2Block({ ...B, no: 1, of: 2, flags: 0 }),
+    ]);
+    expect(currentUf2Window(mixed, 0x1000, 4)).toBeNull();
+  });
+  it("refuses misnumbered blocks, an uncovered window and a short file", () => {
+    expect(currentUf2Window(uf2(blocks, { family: T1, of: 3 }), 0x1000, 4)).toBeNull();
+    expect(currentUf2Window(uf2(blocks, { family: T1 }), 0x3000, 4)).toBeNull();
+    expect(currentUf2Window(new Uint8Array(100), 0x1000, 4)).toBeNull();
   });
 });

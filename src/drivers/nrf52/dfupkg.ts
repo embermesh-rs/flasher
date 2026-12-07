@@ -386,3 +386,40 @@ export function uf2Window(
   }
   return out;
 }
+
+/**
+ * `uf2Window` for the bootloader drive's CURRENT.UF2. The bootloader stamps every block with its
+ * own board family (the Heltec T1's 0.9.0 writes 0x239a0071, not 0xADA52840), so the family is
+ * not checked against nRF52840; it only has to be the same on every block. This is the rule of
+ * em-backup's `uf2::app_from_current` ("CURRENT.UF2 mixes block families": a block without the
+ * family flag counts as family 0) and `uf2::parse` (whole 512-byte blocks, good magic, plain
+ * main-flash data blocks, numbering that agrees with the block count). Null when the file breaks
+ * the rule, or the window is not fully covered. Not for UF2 files the user supplies to flash:
+ * those go through `uf2ToBin`, which keeps the strict family check.
+ */
+export function currentUf2Window(uf2: Uint8Array, addr: number, len: number): Uint8Array | null {
+  if (uf2.length === 0 || uf2.length % UF2_BLOCK !== 0) return null;
+  const n = uf2.length / UF2_BLOCK;
+  const v = new DataView(uf2.buffer, uf2.byteOffset, uf2.byteLength);
+  let family = 0;
+  for (let b = 0; b < n; b++) {
+    const at = b * UF2_BLOCK;
+    if (
+      v.getUint32(at, true) !== UF2_MAGIC0 ||
+      v.getUint32(at + 4, true) !== UF2_MAGIC1 ||
+      v.getUint32(at + 508, true) !== UF2_MAGIC_END
+    ) {
+      return null;
+    }
+    const flags = v.getUint32(at + 8, true);
+    if ((flags & UF2_FLAG_NOT_MAIN) !== 0) return null;
+    const size = v.getUint32(at + 16, true);
+    if (size === 0 || size > UF2_MAX_PAYLOAD) return null;
+    if (v.getUint32(at + 20, true) !== b || v.getUint32(at + 24, true) !== n) return null;
+    const f = (flags & UF2_FLAG_FAMILY) !== 0 ? v.getUint32(at + 28, true) : 0;
+    if (b === 0) family = f;
+    else if (f !== family) return null;
+  }
+  // uf2Window skips blocks of another family and accepts unflagged ones, so one family it is.
+  return uf2Window(uf2, addr, len, family);
+}
