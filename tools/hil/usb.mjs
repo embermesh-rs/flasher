@@ -22,6 +22,8 @@ const matches = (d, filters) =>
 export class ProbeUsb extends EventTarget {
   /** Log of picker and grant events: {t, event, usb}. */
   events = [];
+  /** EM_HIL_USBTRACE: the last bulk transfers (direction, length, DAP command byte; no payload). */
+  trace = [];
   #serial;
   #log;
   #inner = new WebUSB({ allowAllDevices: true });
@@ -66,12 +68,37 @@ export class ProbeUsb extends EventTarget {
     }
     const key = this.#key(d);
     this.#grants.add(key);
+    if (process.env.EM_HIL_USBTRACE) traceDevice(d, this.trace);
     this.events.push({ t: Date.now(), event: "grant", usb: key });
     this.#log(`usb chooser: ${key} (${d.productName ?? "?"}) granted`);
     return d;
   }
 
   dispose() {}
+}
+
+const TRACE_KEEP = 40;
+
+/** Record each bulk transfer's direction, length and first byte (the DAP command id) only. */
+function traceDevice(d, trace) {
+  const push = (e) => {
+    trace.push(e);
+    if (trace.length > TRACE_KEEP) trace.shift();
+  };
+  const tout = d.transferOut.bind(d);
+  const tin = d.transferIn.bind(d);
+  d.transferOut = async (ep, data) => {
+    const b = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+    const r = await tout(ep, data);
+    push(`OUT ep${ep} len=${b.length} cmd=0x${(b[0] ?? 0).toString(16)} -> ${r.status}/${r.bytesWritten}`);
+    return r;
+  };
+  d.transferIn = async (ep, len) => {
+    const r = await tin(ep, len);
+    const n = r.data?.byteLength ?? -1;
+    push(`IN  ep${ep} req=${len} got=${n} cmd=0x${n > 0 ? r.data.getUint8(0).toString(16) : "-"} status=${r.status}`);
+    return r;
+  };
 }
 
 /** Install `navigator.usb` for the probe with this USB serial. */

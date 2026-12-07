@@ -17,5 +17,6 @@
     "allowJs": true,
     "checkJs": true
   },
-  "include": ["src", "scripts", "test", "vite.config.ts", "vitest.config.ts", "eslint.config.js"]
+  "include": ["src", "scripts", "test", "vite.config.ts", "vitest.config.ts", "eslint.config.js"],
+  "exclude": ["test/e2e"]
 }

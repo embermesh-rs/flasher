@@ -81,18 +81,18 @@ password.
 
 An encrypted backup is a `.embackup` file: a 48-byte header followed by the encrypted archive.
 
-| Offset | Size | Field |
-|---|---|---|
-| 0 | 4 | `EMBK` |
-| 4 | 1 | Version, 1 |
-| 5 | 1 | Key derivation, 1 (Argon2id) |
-| 6 | 2 | Reserved, 0 |
-| 8 | 4 | Argon2 memory in KiB, little endian |
-| 12 | 4 | Argon2 passes, little endian |
-| 16 | 4 | Argon2 lanes, little endian |
-| 20 | 16 | Salt |
-| 36 | 12 | AES-GCM IV |
-| 48 | rest | AES-256-GCM ciphertext followed by a 16-byte tag |
+| Offset | Size | Field                                            |
+| ------ | ---- | ------------------------------------------------ |
+| 0      | 4    | `EMBK`                                           |
+| 4      | 1    | Version, 1                                       |
+| 5      | 1    | Key derivation, 1 (Argon2id)                     |
+| 6      | 2    | Reserved, 0                                      |
+| 8      | 4    | Argon2 memory in KiB, little endian              |
+| 12     | 4    | Argon2 passes, little endian                     |
+| 16     | 4    | Argon2 lanes, little endian                      |
+| 20     | 16   | Salt                                             |
+| 36     | 12   | AES-GCM IV                                       |
+| 48     | rest | AES-256-GCM ciphertext followed by a 16-byte tag |
 
 - The key is 32 bytes of Argon2id (version 1.3) from the passphrase (NFC, UTF-8) and the salt, with
   memory 64 MiB (`m=65536` KiB), 3 passes (`t=3`) and 1 lane (`p=1`).

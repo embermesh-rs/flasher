@@ -43,12 +43,12 @@ This is also what to do when the node runs other firmware that does not show thi
 These boards have a bootloader that shows a USB drive. The page uses several pickers, one after the
 other. Each has a different job:
 
-| Picker | What to choose | Why |
-|---|---|---|
-| App port | The node's serial port (EmberMesh, or its bootloader). | The page sends the node a signal that restarts it into its bootloader. |
-| Bootloader port | The port of the bootloader, after the node restarted. | The page sends firmware over this port. |
+| Picker                          | What to choose                                                                                                                    | Why                                                                                                                                                     |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| App port                        | The node's serial port (EmberMesh, or its bootloader).                                                                            | The page sends the node a signal that restarts it into its bootloader.                                                                                  |
+| Bootloader port                 | The port of the bootloader, after the node restarted.                                                                             | The page sends firmware over this port.                                                                                                                 |
 | Drive folder (**Choose drive**) | The folder of the UF2 drive that appeared (it holds `INFO_UF2.TXT` and `CURRENT.UF2`). The browser asks you to allow read access. | The page reads the bootloader's name and the node's app from it, and checks it is the board you picked. It only reads; nothing is written to the drive. |
-| Maint port | The port of the "EmberMesh maint tool". | To read or write data, the page puts a small tool called maint in place of the app for a minute. It then puts your app back. |
+| Maint port                      | The port of the "EmberMesh maint tool".                                                                                           | To read or write data, the page puts a small tool called maint in place of the app for a minute. It then puts your app back.                            |
 
 Chrome remembers ports you have chosen, so on later runs some pickers do not appear.
 
@@ -144,11 +144,11 @@ What a backup contains:
 
 ### How long it takes
 
-| Board | Time |
-|---|---|
+| Board    | Time                                                                               |
+| -------- | ---------------------------------------------------------------------------------- |
 | ESP32-S3 | About 55 s for each read of the 8 MB flash, and it is read twice: about 2 minutes. |
-| nRF52840 | About 65 s. |
-| nRF54L15 | About 35 s. |
+| nRF52840 | About 65 s.                                                                        |
+| nRF54L15 | About 35 s.                                                                        |
 
 Keep the node connected the whole time. The page shows a time estimate beside the button; for
 nRF52840 it shows "About 2 minutes".

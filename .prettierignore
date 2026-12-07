@@ -5,3 +5,4 @@ vendor
 src/generated
 package-lock.json
 tools/hil
+test/e2e
