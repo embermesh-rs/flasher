@@ -54,6 +54,10 @@ The workflow runs `node scripts/fetch-firmware.mjs` (pinned keys only, no overri
 | push to `dev`    | `dev`, `sha-<short>`                       |
 | push of tag `v*` | the tag name, e.g. `v1.2.3`, `sha-<short>` |
 
+A `v*` tag publishes only if its commit is an ancestor of `main`; the workflow fails otherwise.
+Owner: also add a repository tag ruleset for `v*` (restrict creation to maintainers, block updates and
+deletions), so a published tag cannot be moved.
+
 Tags other than `sha-<short>` move or are chosen by hand; deploy by digest, not by tag.
 
 ## Deploy (owner)
