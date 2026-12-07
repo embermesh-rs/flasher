@@ -1,0 +1,304 @@
+import { describe, expect, it, vi } from "vitest";
+import { localImage, type VerifiedImage } from "../../src/catalog/manifest";
+import { DeviceError } from "../../src/drivers/types";
+import { OpError } from "../../src/ops/common";
+import { opsDeps, setOpsDeps } from "../../src/ops/deps";
+import { flash } from "../../src/ops/flash";
+import { makeBackup, newSession } from "../../src/ops/session";
+import { BOARD, BONDS, LFS, appImage, mergedImage } from "./esp-image";
+import { MAC, makeCtx, type FakeEsp } from "./fake-driver";
+import { archiveOf, foreignFlash, journal, oursFlash, useOps } from "./setup";
+import { verified } from "./verified";
+
+vi.mock("../../src/config/keys", async () => (await import("./keys-mock")).mock);
+
+useOps();
+
+const NEW_APP = appImage(0x77);
+const MERGED = mergedImage(NEW_APP, 0x33);
+
+async function release(
+  over: { board?: string | null; kind?: string; role?: string | null } = {},
+): Promise<VerifiedImage> {
+  const [img] = await verified([
+    {
+      path: "xiao_esp32s3_companion-merged.bin",
+      bytes: MERGED,
+      kind: over.kind ?? "esp-merged",
+      board: over.board === undefined ? BOARD : over.board,
+      role: over.role === undefined ? "companion" : over.role,
+    },
+  ]);
+  if (img === undefined) throw new Error("no image");
+  return img;
+}
+
+async function ota(role: string, bytes = new Uint8Array(200)): Promise<VerifiedImage> {
+  const [img] = await verified([{ path: "x.ota", bytes, kind: "esp-ota", board: BOARD, role }]);
+  if (img === undefined) throw new Error("no image");
+  return img;
+}
+
+async function withBackup(d: FakeEsp): Promise<ReturnType<typeof newSession>> {
+  return (await archiveOf(d)).session;
+}
+
+describe("flash, verified image", () => {
+  it("installs boot, then app, blanks otadata, resets; keeps data without a backup", async () => {
+    const d = oursFlash();
+    const t = makeCtx();
+    const bonds = d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len);
+    const lfs = d.flash.slice(LFS.addr, LFS.addr + LFS.len);
+    d.flash.fill(0x55, 0xd000, 0xf000);
+    await flash(d, { image: await release(), role: null, keepData: true }, newSession(), t.ctx);
+    expect(d.calls).toEqual(["identify", "install", "reset"]);
+    expect(t.ui.titles()[0]).toBe("Install firmware");
+    const img = d.installed[0];
+    if (img?.kind !== "esp") throw new Error("kind");
+    expect(img.writes.map((w) => w.addr)).toEqual([0, 0x10000]);
+    expect(img.writes[0]?.data.length).toBe(0x9000);
+    expect(img.blankOtadata).toEqual({ addr: 0xd000, len: 0x2000 });
+    expect(d.flash.slice(0x10000, 0x10000 + NEW_APP.length)).toEqual(NEW_APP);
+    expect(d.flash.slice(0xd000, 0xf000).every((b) => b === 0xff)).toBe(true);
+    expect(d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len)).toEqual(bonds);
+    expect(d.flash.slice(LFS.addr, LFS.addr + LFS.len)).toEqual(lfs);
+    expect(journal()).toBeNull();
+  });
+
+  it("takes the app from a verified .ota body when the release has one", async () => {
+    const d = oursFlash();
+    const body = appImage(0x99);
+    const pkg = new Uint8Array(160 + body.length);
+    pkg.set(body, 160);
+    const verifyOta = vi.fn(() => ({
+      board: BOARD,
+      role: "companion",
+      version: "1.0.0",
+      bodyOffset: 160 as const,
+      bodyLen: body.length,
+    }));
+    setOpsDeps({ em: { ...opsDeps().em, verifyOta } });
+    await flash(
+      d,
+      { image: await release(), role: null, keepData: true, ota: await ota("companion", pkg) },
+      newSession(),
+      makeCtx().ctx,
+    );
+    expect(verifyOta).toHaveBeenCalledWith(pkg, BOARD, "companion", opsDeps().otaPubkey);
+    expect(d.flash.slice(0x10000, 0x10000 + body.length)).toEqual(body);
+  });
+
+  it("refuses an OTA package that does not verify, before any write", async () => {
+    const d = oursFlash();
+    setOpsDeps({
+      em: {
+        ...opsDeps().em,
+        verifyOta: () => {
+          throw Object.assign(new Error("bad signature"), { code: "E_OTA_SIG" });
+        },
+      },
+    });
+    await expect(
+      flash(
+        d,
+        { image: await release(), role: null, keepData: true, ota: await ota("companion") },
+        newSession(),
+        makeCtx().ctx,
+      ),
+    ).rejects.toMatchObject({ code: "E_BAD_IMAGE" });
+    expect(d.wrote()).toBe(false);
+  });
+
+  it("refuses an OTA package for another role", async () => {
+    const d = oursFlash();
+    await expect(
+      flash(
+        d,
+        { image: await release(), role: null, keepData: true, ota: await ota("repeater") },
+        newSession(),
+        makeCtx().ctx,
+      ),
+    ).rejects.toMatchObject({ code: "E_BAD_IMAGE" });
+    expect(d.wrote()).toBe(false);
+  });
+
+  it("requires a backup when the node is not EmberMesh", async () => {
+    const d = foreignFlash();
+    await expect(
+      flash(d, { image: await release(), role: null, keepData: true }, newSession(), makeCtx().ctx),
+    ).rejects.toMatchObject({ code: "E_NO_BACKUP" });
+    expect(d.wrote()).toBe(false);
+  });
+
+  it("requires a backup of this device for keepData=false", async () => {
+    const d = oursFlash();
+    const s = newSession();
+    s.add(makeBackup(BOARD, "AAAAAAAAAAAA", new Map()));
+    expect(MAC).not.toBe("AAAAAAAAAAAA");
+    await expect(
+      flash(d, { image: await release(), role: null, keepData: false }, s, makeCtx().ctx),
+    ).rejects.toMatchObject({ code: "E_NO_BACKUP" });
+    expect(d.wrote()).toBe(false);
+  });
+
+  it("installs over a foreign node once backed up, then erases bond and lfs for keepData=false", async () => {
+    const d = foreignFlash();
+    const s = await withBackup(d);
+    const t = makeCtx();
+    await flash(d, { image: await release(), role: null, keepData: false }, s, t.ctx);
+    expect(d.calls.slice(-3)).toEqual(["install", "eraseData", "reset"]);
+    expect(d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len).every((b) => b === 0xff)).toBe(true);
+    expect(d.flash.slice(LFS.addr, LFS.addr + LFS.len).every((b) => b === 0xff)).toBe(true);
+    expect(t.ui.titles()).toContain("Erase contacts and identity");
+  });
+
+  it("refuses a release image for another board or kind", async () => {
+    const s = newSession();
+    const a = oursFlash();
+    await expect(
+      flash(
+        a,
+        { image: await release({ board: "rak3112" }), role: null, keepData: true },
+        s,
+        makeCtx().ctx,
+      ),
+    ).rejects.toMatchObject({ code: "E_BOARD_MISMATCH" });
+    await expect(
+      flash(
+        a,
+        { image: await release({ kind: "esp-ota" }), role: null, keepData: true },
+        s,
+        makeCtx().ctx,
+      ),
+    ).rejects.toMatchObject({ code: "E_BAD_IMAGE" });
+    expect(a.wrote()).toBe(false);
+  });
+
+  it("stops when the user declines the identity facts", async () => {
+    const d = oursFlash();
+    const t = makeCtx();
+    t.ui.decline = ["Install"];
+    await expect(
+      flash(d, { image: await release(), role: null, keepData: true }, newSession(), t.ctx),
+    ).rejects.toMatchObject({ code: "E_CANCELLED" });
+    expect(d.calls).toEqual(["identify"]);
+  });
+
+  it("honours abort before the first write", async () => {
+    const d = oursFlash();
+    const t = makeCtx();
+    t.ac.abort();
+    await expect(
+      flash(d, { image: await release(), role: null, keepData: true }, newSession(), t.ctx),
+    ).rejects.toBeInstanceOf(OpError);
+    expect(d.wrote()).toBe(false);
+  });
+
+  it("reports an interrupted install with the device state and what to do", async () => {
+    const d = oursFlash();
+    d.failOn = {
+      method: "install",
+      error: new DeviceError("ESP_INSTALL_FAILED", "interrupted", "Install failed: verify"),
+    };
+    const t = makeCtx();
+    const err = await flash(
+      d,
+      { image: await release(), role: null, keepData: true },
+      newSession(),
+      t.ctx,
+    ).catch((e: unknown) => e);
+    if (!(err instanceof DeviceError)) throw new Error("expected a DeviceError");
+    expect(err.state).toBe("interrupted");
+    expect(err.code).toBe("ESP_INSTALL_FAILED");
+    expect(err.message).toMatch(/may not start.*Recover/);
+    expect(t.logs.some((l) => l.level === "error")).toBe(true);
+    expect(JSON.parse(journal() ?? "{}")).toEqual({ op: "flash", board: BOARD, step: "install" });
+  });
+
+  it("leaves no journal behind when it fails before writing", async () => {
+    const d = oursFlash();
+    d.failOn = { method: "identify", error: new DeviceError("X", "untouched", "no port") };
+    await expect(
+      flash(d, { image: await release(), role: null, keepData: true }, newSession(), makeCtx().ctx),
+    ).rejects.toMatchObject({ code: "X" });
+    expect(journal()).toBeNull();
+  });
+});
+
+describe("flash, local image", () => {
+  it("refuses an image that was not acknowledged", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    const bad = { verified: false as const, name: "mine.bin", bytes: MERGED, acknowledged: false };
+    await expect(
+      // @ts-expect-error acknowledged must be true; an untyped caller could still pass false
+      flash(d, { image: bad, role: null, keepData: true }, s, makeCtx().ctx),
+    ).rejects.toMatchObject({ code: "E_NOT_ACKNOWLEDGED" });
+    expect(d.wrote()).toBe(false);
+  });
+
+  it("requires a session backup even for an EmberMesh node", async () => {
+    const d = oursFlash();
+    await expect(
+      flash(
+        d,
+        { image: localImage("mine.bin", MERGED, true), role: null, keepData: true },
+        newSession(),
+        makeCtx().ctx,
+      ),
+    ).rejects.toMatchObject({ code: "E_NO_BACKUP" });
+    expect(d.wrote()).toBe(false);
+  });
+
+  it("asks one confirm per code in the verdict, then installs the plan", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    const t = makeCtx();
+    await flash(
+      d,
+      { image: localImage("mine.bin", MERGED, true), role: null, keepData: true },
+      s,
+      t.ctx,
+    );
+    expect(t.ui.titles()).toEqual([
+      "Install firmware",
+      "Install an unverified file",
+      "Replace the bootloader",
+      "Board not confirmed",
+    ]);
+    expect(t.ui.asked[1]?.body).toContain("not from a signed release");
+    expect(d.installed).toHaveLength(1);
+    expect(d.flash.slice(0x10000, 0x10000 + NEW_APP.length)).toEqual(NEW_APP);
+  });
+
+  it("writes nothing when a confirm is declined", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    const t = makeCtx();
+    t.ui.decline = ["Replace the bootloader"];
+    await expect(
+      flash(
+        d,
+        { image: localImage("mine.bin", MERGED, true), role: null, keepData: true },
+        s,
+        t.ctx,
+      ),
+    ).rejects.toMatchObject({ code: "E_CANCELLED" });
+    expect(d.wrote()).toBe(false);
+  });
+
+  it("refuses a file the rules refuse", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    const junk = new Uint8Array(4096).fill(7);
+    await expect(
+      flash(
+        d,
+        { image: localImage("junk.bin", junk, true), role: null, keepData: true },
+        s,
+        makeCtx().ctx,
+      ),
+    ).rejects.toMatchObject({ code: "E_REFUSED" });
+    expect(d.wrote()).toBe(false);
+  });
+});
