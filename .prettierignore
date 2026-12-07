@@ -1,0 +1,6 @@
+dist
+node_modules
+public/firmware
+vendor
+src/generated
+package-lock.json

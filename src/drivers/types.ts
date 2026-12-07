@@ -1,0 +1,58 @@
+// Device driver contract (FLASHER-DESIGN.md, "Device drivers").
+import type { BackupFileName, BoardInfo, Chip, Region } from "../wasm/types";
+
+export interface Identity {
+  chip: Chip;
+  board: string /*selected, checked where possible*/;
+  deviceId: string | null; // ESP MAC 12 hex; nRF FICR 16 hex (known once maint ran)
+  firmware: "embermesh" | "maint" | "wipe" | "foreign" | "blank" | "unknown";
+  facts: { label: string; value: string }[]; // shown before any write
+  source: string; // board.txt source line
+}
+export interface RunCtx {
+  signal: AbortSignal; // honoured only between blocks/sectors
+  progress(p: { step: string; done: number; total: number }): void;
+  log(level: "info" | "warn" | "error", text: string): void; // never payload bytes or keys
+  ui: UserPort;
+}
+export interface UserPort {
+  // implemented in ui/userport.ts; gestures happen in its buttons
+  pickPort(r: { purpose: string; filters: SerialPortFilter[] }): Promise<SerialPort>;
+  pickDrive(r: { purpose: string }): Promise<{ infoUf2: string; currentUf2: Uint8Array }>;
+  instruct(r: { title: string; body: string; action: string }): Promise<void>;
+  confirm(r: { title: string; body: string; typed?: string }): Promise<boolean>;
+}
+export type InstallImage =
+  | { kind: "esp"; writes: { addr: number; data: Uint8Array }[]; blankOtadata: Region | null }
+  | {
+      kind: "nrf-dfu";
+      bin: Uint8Array;
+      dat: Uint8Array;
+      label: "app" | "maint" | "wipe" | "otafix";
+    }
+  | { kind: "nrf54"; spans: { addr: number; data: Uint8Array }[] }; // reserved; internals after the spike
+export interface DeviceDriver {
+  readonly board: BoardInfo;
+  readonly caps: { appReadable: boolean; eraseChip: boolean };
+  identify(ctx: RunCtx): Promise<Identity>; // no writes
+  read(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, Uint8Array>>; // one pass, transport-verified
+  writeData(w: { file: BackupFileName; data: Uint8Array }[], ctx: RunCtx): Promise<void>; // given order, changed sectors only, read-back verified; never app.bin on nRF52
+  eraseData(files: BackupFileName[], ctx: RunCtx): Promise<void>; // 0xFF + verify blank
+  install(img: InstallImage, ctx: RunCtx): Promise<void>;
+  eraseChip?(ctx: RunCtx): Promise<void>; // ESP recover only
+  reset(ctx: RunCtx): Promise<void>;
+  close(): Promise<void>;
+}
+
+export type DeviceState = "untouched" | "interrupted" | "in-maint" | "in-bootloader";
+
+export class DeviceError extends Error {
+  code: string;
+  state: DeviceState;
+  constructor(code: string, state: DeviceState, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "DeviceError";
+    this.code = code;
+    this.state = state;
+  }
+}
