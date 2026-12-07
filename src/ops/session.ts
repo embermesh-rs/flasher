@@ -1,0 +1,115 @@
+// In-memory session backups (this tab only) and the sessionStorage journal (no data, no keys).
+import type { BackupFileName } from "../wasm/types";
+import type { Session, SessionBackup } from "./types";
+
+export type JournalOp = "flash" | "backup" | "restore" | "erase" | "recover" | "otafix";
+export interface JournalEntry {
+  op: JournalOp;
+  board: string;
+  step: string;
+}
+export const JOURNAL_KEY = "embermesh.journal";
+
+const OPS: readonly JournalOp[] = ["flash", "backup", "restore", "erase", "recover", "otafix"];
+function isOp(x: unknown): x is JournalOp {
+  return OPS.some((o) => o === x);
+}
+
+export class MemorySession implements Session {
+  backups: SessionBackup[] = [];
+
+  /** Add (or replace the entry for the same board and device). */
+  add(b: SessionBackup): void {
+    this.backups = this.backups.filter((x) => !(x.board === b.board && x.deviceId === b.deviceId));
+    this.backups.push(b);
+  }
+
+  /** Newest backup for this board; with a device id it must match it. */
+  current(board: string, deviceId: string | null): SessionBackup | null {
+    for (let i = this.backups.length - 1; i >= 0; i--) {
+      const b = this.backups[i];
+      if (b?.board !== board) continue;
+      if (deviceId !== null && b.deviceId !== deviceId) continue;
+      return b;
+    }
+    return null;
+  }
+
+  /** Drop all held data, zeroing the buffers. */
+  clear(): void {
+    for (const b of this.backups) for (const f of b.files.values()) f.fill(0);
+    this.backups = [];
+  }
+}
+
+export function newSession(): MemorySession {
+  return new MemorySession();
+}
+
+export function makeBackup(
+  board: string,
+  deviceId: string,
+  files: Map<BackupFileName, Uint8Array>,
+): SessionBackup {
+  return { board, deviceId, files, savedSha256: null };
+}
+
+/** Hex SHA-256 of a byte string. */
+export async function sha256Hex(b: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(new ArrayBuffer(b.length));
+  copy.set(b);
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", copy));
+  return Array.from(d, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+function store(s?: Storage): Storage | null {
+  if (s) return s;
+  try {
+    return typeof sessionStorage === "undefined" ? null : sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Record progress. Only op, board and step are written; anything else is dropped. */
+export function journalWrite(e: JournalEntry, s?: Storage): void {
+  const st = store(s);
+  if (!st) return;
+  try {
+    st.setItem(JOURNAL_KEY, JSON.stringify({ op: e.op, board: e.board, step: e.step }));
+  } catch {
+    // Storage full or blocked: the journal is best-effort.
+  }
+}
+
+export function journalRead(s?: Storage): JournalEntry | null {
+  const st = store(s);
+  if (!st) return null;
+  let raw: string | null;
+  try {
+    raw = st.getItem(JOURNAL_KEY);
+  } catch {
+    return null;
+  }
+  if (raw === null) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const op: unknown = "op" in v ? v.op : undefined;
+  const board: unknown = "board" in v ? v.board : undefined;
+  const step: unknown = "step" in v ? v.step : undefined;
+  if (!isOp(op) || typeof board !== "string" || typeof step !== "string") return null;
+  return { op, board, step };
+}
+
+export function journalClear(s?: Storage): void {
+  try {
+    store(s)?.removeItem(JOURNAL_KEY);
+  } catch {
+    // ignore
+  }
+}
