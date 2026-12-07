@@ -181,24 +181,36 @@ export async function sessionBackupFor(
 
 /**
  * nRF52: a session backup found by its app.bin (`sessionBackupFor` before maint ran) authorises
- * nothing until maint has reported this node's device id and it is the backup's. Starts maint
- * (the app goes back on a refusal) with the backup's id as the one INFO must report. Does nothing
- * when the id is already known (then the backup was found by it).
+ * nothing until maint has reported this node's device id. Starts maint, learns the id and returns
+ * this node's backup: `s.current(board, id)`, which must be one of the backups whose app.bin
+ * matches (several nodes of one release share it, so the newest match may be another node's).
+ * When all matches are of one device, INFO must report that one (`expectDevice`). With no backup
+ * of this node the app goes back and the run is refused (E_NO_BACKUP). Returns `candidate` as is
+ * when the id was known already (then it was found by it).
  */
 export async function confirmBackupDevice(
   d: DeviceDriver,
   id: Identity,
-  backup: SessionBackup,
+  s: Session,
+  candidate: SessionBackup,
   ctx: RunCtx,
-): Promise<void> {
-  if (!isNrf(d) || deviceIdOf(d, id) !== null) return;
+): Promise<SessionBackup> {
+  if (!isNrf(d) || deviceIdOf(d, id) !== null) return candidate;
   const refuse = (cause?: unknown): OpError =>
     new OpError(
       "E_NO_BACKUP",
-      "Back up this device first: the backup in this tab is of another node with the same app (its device id differs). Nothing was written; the app was put back.",
+      "Back up this device first: the backups in this tab are of other nodes with the same app (their device ids differ). Nothing was written; the app was put back.",
       cause === undefined ? undefined : { cause },
     );
-  d.expectDevice(backup.deviceId);
+  const app = candidate.files.get("app.bin");
+  const matches = s.backups.filter((b) => {
+    const a = b.files.get("app.bin");
+    return (
+      b.board === candidate.board && app !== undefined && a !== undefined && bytesEqual(a, app)
+    );
+  });
+  const ids = new Set(matches.map((b) => b.deviceId.toUpperCase()));
+  if (ids.size === 1) d.expectDevice(candidate.deviceId);
   let got: string;
   try {
     got = await d.learnDeviceId(ctx);
@@ -207,10 +219,12 @@ export async function confirmBackupDevice(
     if (e instanceof DeviceError && e.code === "DEVICE_CHANGED") throw refuse(e);
     throw e;
   }
-  if (got.toUpperCase() !== backup.deviceId.toUpperCase()) {
+  const mine = s.current(candidate.board, got.toUpperCase());
+  if (mine === null || !matches.includes(mine)) {
     await leaveNrf(d, ctx);
     throw refuse();
   }
+  return mine;
 }
 
 /**
