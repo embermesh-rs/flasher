@@ -318,7 +318,11 @@ export function renderActionPanel(
   const refreshGo = (): void => {
     const st = deps.getState();
     go.disabled =
-      !deps.connected() || !canStart(board, st) || (st.tab === "bootloader" && !deps.demo);
+      !deps.connected() ||
+      !canStart(board, st) ||
+      (st.tab === "bootloader" &&
+        !deps.demo &&
+        ((board.otafixPin ?? null) === null || Boolean(board.otafixBlock)));
   };
 
   if (tab === "install") {
@@ -567,7 +571,11 @@ export function renderActionPanel(
         { class: "lead" },
         recovering
           ? "For a node that will not start: the whole chip is erased, then this node's own full backup is written back. What is on the node now is not saved first."
-          : "Put a backup back on the node it came from. A safety backup of the node as it is now is taken first.",
+          : `Put a backup back on the node it came from. A safety backup of the node as it is now is taken first.${
+              nrf52
+                ? " If the node does not start, double-tap its reset button so its bootloader drive shows, then connect and restore."
+                : ""
+            }`,
       ),
       drop,
       deps.demo
@@ -749,32 +757,44 @@ export function renderActionPanel(
     const none = s.blFw === "none";
     const after = none ? "fresh" : s.blAfter;
     const current = board.otafix === "current";
-    if (!deps.demo) {
-      body.push(
-        h(
-          "div",
-          { class: "warn" },
-          "The bootloader update is not available in this build yet. Nothing here touches the node.",
-        ),
-      );
-    }
+    const pin = board.otafixPin ?? null;
+    const pinText = pin === null ? "OTAFIX" : `${pin.name} ${pin.version}`;
+    const tag = deps.releaseTag();
     body.push(
       h(
         "p",
         { class: "lead" },
-        "Update the bootloader to OTAFIX 0.9.2. With it, a failed Bluetooth update falls back to the bootloader instead of leaving the node unreachable.",
+        `Update the bootloader to ${pinText}. With it, a failed Bluetooth update falls back to the bootloader instead of leaving the node unreachable.`,
       ),
       h(
         "dl",
         { class: "facts flush" },
-        h("dt", {}, "Now"),
+        h("dt", {}, "Installed"),
         h("dd", {}, board.bootloader),
-        h("dt", {}, "New"),
-        h("dd", {}, `OTAFIX 0.9.2, build for ${board.name}`),
+        h("dt", {}, "Pinned"),
+        h(
+          "dd",
+          {},
+          pin === null
+            ? "No OTAFIX package for this board in this release"
+            : `${pinText}, Board-ID ${pin.boardId}, SoftDevice ${pin.softdevice}`,
+        ),
       ),
     );
-    if (current) {
-      body.push(h("div", { class: "warn" }, "This node already runs OTAFIX 0.9.2. Nothing to do."));
+    if (pin === null) {
+      body.push(
+        h(
+          "div",
+          { class: "warn" },
+          "This release has no OTAFIX package for this board, so the bootloader cannot be updated here.",
+        ),
+      );
+    } else if (current) {
+      body.push(
+        h("div", { class: "warn" }, `This node already runs ${pinText} or newer. Nothing to do.`),
+      );
+    } else if (board.otafixBlock) {
+      body.push(h("div", { class: "warn danger" }, board.otafixBlock));
     } else {
       body.push(
         h(
@@ -782,6 +802,34 @@ export function renderActionPanel(
           { class: "warn danger" },
           h("b", {}, "This wipes the node."),
           ` OTAFIX needs a full erase after the bootloader goes in: bonds, /lfs${hasExt ? " and the external flash" : ""} are all cleared. The flasher takes a backup first and will not start without it.`,
+        ),
+        h(
+          "ol",
+          { class: "bl-steps" },
+          h(
+            "li",
+            {},
+            "Check the Board-ID, the installed version and the SoftDevice against the package.",
+          ),
+          h("li", {}, "Back up the whole node (kept in this tab; a file if you ask for one)."),
+          h("li", {}, "You confirm the node is on USB power."),
+          h("li", {}, `Send the updater; it writes ${pinText}.`),
+          h("li", {}, "Select the bootloader drive again: it must report the new version."),
+          h("li", {}, "Send the wipe tool, then check that every data region is blank."),
+          h(
+            "li",
+            {},
+            after === "restore"
+              ? "Write your identity and contacts back."
+              : "Leave the data blank.",
+          ),
+          h(
+            "li",
+            {},
+            none
+              ? "Send the wipe tool again: the node stays in its bootloader."
+              : "Install the app.",
+          ),
         ),
         h(
           "div",
@@ -814,7 +862,7 @@ export function renderActionPanel(
                   "restore",
                   after === "restore",
                   "Put my identity and contacts back",
-                  "From the backup taken in step 1",
+                  "From the backup taken in step 2",
                   () => {
                     deps.update({ blAfter: "restore" });
                   },
@@ -848,12 +896,43 @@ export function renderActionPanel(
           : null,
         verifyBox(
           board.otafixImage ?? "no OTAFIX package in this release",
-          "Board-ID in the package matches this bootloader",
+          tag,
+          `Board-ID ${pin.boardId} in the manifest must match this bootloader`,
         ),
         h(
           "div",
           { class: "warn" },
           "Keep the node on USB power until this finishes. If power is lost while the bootloader is being written, the node needs an SWD probe to recover.",
+        ),
+      );
+    }
+    if (board.wipeUf2 && tag !== null) {
+      const name = board.wipeUf2.slice(board.wipeUf2.lastIndexOf("/") + 1);
+      body.push(
+        h(
+          "div",
+          { class: "field" },
+          h("span", { class: "lbl" }, "Wipe without this site"),
+          h(
+            "p",
+            { class: "hint" },
+            "Drop this file on the node's bootloader drive to erase it with no browser connection.",
+          ),
+          h(
+            "div",
+            { class: "warn danger" },
+            h("b", {}, "Back up first: this erases identity and contacts."),
+          ),
+          h(
+            "a",
+            {
+              class: "btn small",
+              href: `/firmware/${tag}/${board.wipeUf2}`,
+              download: name,
+              "data-key": "wipe-uf2",
+            },
+            `Download ${name}`,
+          ),
         ),
       );
     }

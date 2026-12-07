@@ -1,0 +1,256 @@
+// An nRF52840 rig for the operation tests: the simulated board of the driver tests (read-only
+// use), the real Nrf52 driver, the real em-web, and signed release images. On top of the fake
+// board this adds what the tool images do when they run: the OTAFIX updater rewrites the
+// bootloader (INFO_UF2.TXT shows the new version) and drops to it; the wipe tool erases the data
+// regions and drops to the bootloader. The drive's CURRENT.UF2 covers [app base, 0xED000) like
+// the Adafruit bootloader's, so the bond store is in it.
+import type { VerifiedImage } from "../../src/catalog/manifest";
+import type { OtafixBootloader } from "../../src/catalog/types";
+import { Nrf52, type Nrf52Options } from "../../src/drivers/nrf52/driver";
+import type { RunCtx } from "../../src/drivers/types";
+import { backup } from "../../src/ops/backup";
+import { newSession, type MemorySession } from "../../src/ops/session";
+import type { BoardInfo } from "../../src/wasm/types";
+import * as em from "../../vendor/em-web/em_web.js";
+import { FakeBoard, currentUf2, dfuZip, type BoardOptions } from "../drivers/nrf52/fake-nrf";
+import { asSerial } from "../transport/fake-serial";
+import { PASS } from "./setup";
+import { verified } from "./verified";
+
+export const RAK = "rak3401-1w";
+const RAK_BOOT = { bootVid: 0x239a, bootPid: 0x00b3 };
+/** Where the Adafruit bootloader's CURRENT.UF2 ends (its user flash end). */
+const DRIVE_END = 0xed000;
+
+export function infoText(version: string, boardId = "RAK4631-R"): string {
+  return `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: RAK4631\nBoard-ID: ${boardId}\n`;
+}
+export const STOCK = "0.6.1";
+/** The Board-ID the stock RAK bootloader reports (OTAFIX reports PIN.boardId). */
+export const STOCK_ID = "WisBlock-RAK4631-Board";
+export const PIN: OtafixBootloader = {
+  name: "OTAFIX",
+  version: "0.9.2-OTAFIX2.3-BP1.4",
+  boardId: "RAK4631-R",
+  replacesBoardIds: [STOCK_ID],
+  softdevice: "S140 6.1.1",
+  upstreamUrl: "https://example.invalid/update-rak4631_bootloader.uf2",
+  upstreamSha256: "a".repeat(64),
+};
+
+function pattern(n: number, seed: number): Uint8Array {
+  return Uint8Array.from({ length: n }, (_, i) => (i * seed + 11) & 0xff);
+}
+
+export function startsWith(area: Uint8Array, img: Uint8Array): boolean {
+  return img.every((b, i) => area[i] === b);
+}
+
+export const OPTS = (b: FakeBoard): Nrf52Options => ({
+  serial: asSerial(b.serial),
+  dfuTiming: {
+    ackTimeoutMs: 40,
+    startAckTimeoutMs: 40,
+    pageWriteMs: 0,
+    pageEraseMs: 0,
+    minEraseWaitMs: 0,
+  },
+  maintTimeouts: { replyMs: 150, writeMs: 150, extShaMs: 400, tries: 3, gapMs: 5 },
+  touch: { holdMs: 0, settleMs: 0 },
+  portGraceMs: 60,
+  goneMs: 60,
+});
+
+export interface Images {
+  maint: VerifiedImage;
+  app: VerifiedImage;
+  wipe: VerifiedImage;
+  updater: VerifiedImage;
+}
+
+export interface RigOptions {
+  board?: Partial<BoardOptions>;
+  pin?: Partial<OtafixBootloader>;
+  /** INFO_UF2.TXT version before the update. */
+  bootVersion?: string;
+  /** INFO_UF2.TXT Board-ID before the update (default: the stock one). */
+  bootBoardId?: string;
+}
+
+export class NrfRig {
+  readonly fb: FakeBoard;
+  readonly session: MemorySession = newSession();
+  readonly appBin = pattern(40_000, 7);
+  readonly wipeBin = pattern(12_000, 29);
+  readonly updaterBin = pattern(16_000, 41);
+  /** What the user typed or answered, per confirm. */
+  readonly confirms: { title: string; typed?: string }[] = [];
+  /** The body of each confirm, in order. */
+  readonly bodies: string[] = [];
+  /** Confirm titles (substrings) answered "no". */
+  decline: string[] = [];
+  /** The version the updater writes; null: it fails silently (the old bootloader stays). */
+  updaterWrites: string | null;
+  /** The Board-ID the updated bootloader reports. */
+  updaterBoardId = PIN.boardId;
+  /** The wipe tool erases the data (false: a broken wipe that leaves it). */
+  wipeErases = true;
+  /** CURRENT.UF2 covers the bond store (false: only the app area, like a short drive). */
+  fullDrive = true;
+  /** Flip a byte of the bond store as CURRENT.UF2 shows it. */
+  tamperBond = false;
+  updates = 0;
+  wipes = 0;
+  images!: Images;
+
+  constructor(o: RigOptions = {}, info?: BoardInfo) {
+    const b = info ?? em.boards().find((x) => x.name === RAK);
+    if (b === undefined) throw new Error("no board");
+    this.fb = new FakeBoard(b, { ...RAK_BOOT, ...o.board });
+    this.fb.infoText = infoText(o.bootVersion ?? STOCK, o.bootBoardId ?? STOCK_ID);
+    this.updaterWrites = PIN.version;
+    const fb = this.fb;
+    const become = fb.become.bind(fb);
+    fb.become = (p) => {
+      if (p === "app" && startsWith(fb.appArea, this.updaterBin)) {
+        this.updates++;
+        if (this.updaterWrites !== null) {
+          fb.infoText = infoText(this.updaterWrites, this.updaterBoardId);
+        }
+        become("boot");
+        return;
+      }
+      if (p === "app" && startsWith(fb.appArea, this.wipeBin)) {
+        this.wipes++;
+        if (this.wipeErases) for (const r of fb.regions.values()) r.fill(0xff);
+        become("boot");
+        return;
+      }
+      become(p);
+    };
+    fb.ui.pickDrive = () => {
+      fb.drives++;
+      if (fb.now !== "boot") return Promise.reject(new Error("no drive"));
+      const base = fb.board.app.addr;
+      const flat = new Uint8Array((this.fullDrive ? DRIVE_END : base + fb.appArea.length) - base);
+      flat.fill(0xff);
+      flat.set(fb.appArea, 0);
+      if (this.fullDrive) {
+        for (const [code, r] of fb.regions) {
+          if (code === 3) continue;
+          const at = (fb.regionBase.get(code) ?? 0) - base;
+          flat.set(r.subarray(0, Math.min(r.length, flat.length - at)), at);
+        }
+        const bond = fb.board.backupFiles.find((f) => f.name === "bond.bin");
+        if (this.tamperBond && bond !== undefined) {
+          const at = bond.addr - base + 5;
+          flat[at] = (flat[at] ?? 0) ^ 0xff;
+        }
+      }
+      return Promise.resolve({ infoUf2: fb.infoText, currentUf2: currentUf2(flat, base) });
+    };
+    fb.ui.confirm = (r) => {
+      this.bodies.push(r.body);
+      this.confirms.push(
+        r.typed === undefined ? { title: r.title } : { title: r.title, typed: r.typed },
+      );
+      return Promise.resolve(!this.decline.some((t) => r.title.includes(t)));
+    };
+  }
+
+  /** Sign the release images (maint, companion app, wipe, OTAFIX updater) for this board. */
+  async sign(pin: Partial<OtafixBootloader> = {}): Promise<Images> {
+    const board = this.fb.board.name;
+    const [maint, app, wipe, updater] = await verified([
+      {
+        path: `tools/${board}_maint-ota.zip`,
+        bytes: dfuZip(this.fb.maintBin),
+        kind: "maint-dfu",
+        board,
+        role: null,
+        extra: { maintProtocol: 1 },
+      },
+      {
+        path: `${board}_companion-ota.zip`,
+        bytes: dfuZip(this.appBin),
+        kind: "nrf-dfu",
+        board,
+        role: "companion",
+        extra: { dfu: { sdReq: [0xb6] } },
+      },
+      {
+        path: `tools/${board}_wipe-ota.zip`,
+        bytes: dfuZip(this.wipeBin),
+        kind: "wipe-dfu",
+        board,
+        role: null,
+        extra: { dfu: { sdReq: [0xb6] } },
+      },
+      {
+        path: `tools/${board}_update-otafix.zip`,
+        bytes: dfuZip(this.updaterBin),
+        kind: "otafix-dfu",
+        board,
+        role: null,
+        extra: { dfu: { sdReq: [0xb6] }, bootloader: { ...PIN, ...pin } },
+      },
+    ]);
+    if (!maint || !app || !wipe || !updater) throw new Error("images missing");
+    this.images = { maint, app, wipe, updater };
+    return this.images;
+  }
+
+  /** A fresh driver for the board (a new connection). */
+  driver(): Nrf52 {
+    const maint = this.images.maint;
+    return new Nrf52(this.fb.board, em, { maint: () => Promise.resolve(maint) }, OPTS(this.fb));
+  }
+
+  ctx(signal?: AbortSignal): {
+    ctx: RunCtx;
+    logs: { level: string; text: string }[];
+  } {
+    const t = this.fb.ctx(signal);
+    return { ctx: t.ctx, logs: t.logs };
+  }
+
+  /** Copies of the data regions (bond, lfs). */
+  regions(): Map<number, Uint8Array> {
+    return new Map([...this.fb.regions].map(([k, v]) => [k, v.slice()]));
+  }
+
+  /** Bins sent over DFU, as names. */
+  dfuNames(): string[] {
+    return this.fb.dfus.map((x) =>
+      startsWith(x.bin, this.fb.maintBin)
+        ? "maint"
+        : startsWith(x.bin, this.updaterBin)
+          ? "updater"
+          : startsWith(x.bin, this.wipeBin)
+            ? "wipe"
+            : startsWith(x.bin, this.appBin)
+              ? "release-app"
+              : "app",
+    );
+  }
+
+  /** Take a backup with the backup op; returns the saved file. */
+  async backup(d: Nrf52, passphrase: string | null = PASS): Promise<Uint8Array> {
+    const saved: Uint8Array[] = [];
+    await backup(
+      d,
+      {
+        passphrase,
+        save: (_n, b) => {
+          saved.push(b.slice());
+          return Promise.resolve();
+        },
+      },
+      this.session,
+      this.ctx().ctx,
+    );
+    const out = saved[0];
+    if (out === undefined) throw new Error("nothing saved");
+    return out;
+  }
+}

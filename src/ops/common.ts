@@ -2,7 +2,7 @@
 // the journal, and error reporting after a write began.
 import { buildBackup, type ArchiveCodec } from "../backup/archive";
 import { DeviceError, type DeviceDriver, type Identity, type RunCtx } from "../drivers/types";
-import type { BackupFileName } from "../wasm/types";
+import type { BackupFileName, BootInfo } from "../wasm/types";
 import { opsDeps } from "./deps";
 import { journalClear, journalWrite, makeBackup, sha256Hex, type JournalOp } from "./session";
 import type { Session, SessionBackup } from "./types";
@@ -21,6 +21,10 @@ export type OpErrorCode =
   | "E_BAD_BACKUP"
   | "E_BAD_REQUEST"
   | "E_UNSTABLE_READ"
+  | "E_BOND_MISMATCH"
+  | "E_BOOTLOADER"
+  | "E_NOT_BLANK"
+  | "E_PLAN_OVERWRITES_DATA"
   | "E_UNSUPPORTED";
 
 /** A refusal made by an operation itself, before or between device writes. */
@@ -56,6 +60,41 @@ export function isEsp(d: DeviceDriver): boolean {
   return d.board.chip === "ESP32-S3";
 }
 
+/**
+ * What the nRF52840 driver offers beyond `DeviceDriver` (src/drivers/nrf52/driver.ts). Checked
+ * by shape so the operations do not load the driver module.
+ */
+export interface NrfDriver extends DeviceDriver {
+  /** The FICR device id, known once maint has run. */
+  readonly deviceId: string | null;
+  /** The bond store as CURRENT.UF2 showed it at identify (a copy), or null. */
+  readonly bondFromDrive: Uint8Array | null;
+  /** INFO_UF2.TXT as parsed at identify. */
+  readonly bootInfo: BootInfo | null;
+  /** An app image (from the app base) as a DFU package for `install` with label "app". */
+  packageApp(app: Uint8Array): Promise<{ bin: Uint8Array; dat: Uint8Array }>;
+  /** The device's SHA-256 of whole data regions, through maint. */
+  regionSha256(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, string>>;
+}
+
+export function isNrf(d: DeviceDriver): d is NrfDriver {
+  return (
+    d.board.chip === "nRF52840" &&
+    "deviceId" in d &&
+    "bondFromDrive" in d &&
+    "bootInfo" in d &&
+    "packageApp" in d &&
+    typeof d.packageApp === "function" &&
+    "regionSha256" in d &&
+    typeof d.regionSha256 === "function"
+  );
+}
+
+/** The device id: what identify said, else (nRF52) what maint reported since. */
+export function deviceIdOf(d: DeviceDriver, id: Identity): string | null {
+  return id.deviceId ?? (isNrf(d) ? d.deviceId : null);
+}
+
 export function boardFileNames(d: DeviceDriver): BackupFileName[] {
   return d.board.backupFiles.map((f) => f.name);
 }
@@ -87,9 +126,34 @@ export async function begin(
   return id;
 }
 
-export function sessionBackupFor(s: Session, id: Identity, board: string): SessionBackup | null {
-  if (id.deviceId === null) return null;
-  return s.current(board, id.deviceId);
+/**
+ * The session backup of this device. With a device id, the newest backup of the board with that
+ * id. On nRF52 before maint has run (no id yet), the newest backup of the board whose app.bin
+ * equals the app on the bootloader drive now.
+ */
+export async function sessionBackupFor(
+  d: DeviceDriver,
+  s: Session,
+  id: Identity,
+  ctx: RunCtx,
+): Promise<SessionBackup | null> {
+  const board = d.board.name;
+  const known = deviceIdOf(d, id);
+  if (known !== null) return s.current(board, known);
+  if (!isNrf(d)) return null;
+  const now = (await d.read(["app.bin"], ctx)).get("app.bin");
+  if (now === undefined) return null;
+  try {
+    for (let i = s.backups.length - 1; i >= 0; i--) {
+      const b = s.backups[i];
+      if (b?.board !== board) continue;
+      const app = b.files.get("app.bin");
+      if (app !== undefined && bytesEqual(app, now)) return b;
+    }
+    return null;
+  } finally {
+    now.fill(0);
+  }
 }
 
 /** Put `b` in the session, replacing and zeroing an older one for the same board and device. */
@@ -153,17 +217,69 @@ export async function takeBackup(
   s: Session,
   ctx: RunCtx,
 ): Promise<SessionBackup> {
-  if (id.deviceId === null) {
-    throw new OpError(
-      "E_NO_DEVICE_ID",
-      "The device did not give an id, so it cannot be backed up.",
-    );
-  }
+  const nrf = isNrf(d);
+  const noId = (): OpError =>
+    new OpError("E_NO_DEVICE_ID", "The device did not give an id, so it cannot be backed up.");
+  // nRF52 learns its id from maint, which the read starts; elsewhere identify gives it.
+  if (!nrf && id.deviceId === null) throw noId();
   const names = boardFileNames(d).filter((n) => n !== "app.bin" || d.caps.appReadable);
-  const files = await readTwice(d, names, ctx);
-  const b = makeBackup(d.board.name, id.deviceId, files);
-  addBackup(s, b);
-  return b;
+  let files: Map<BackupFileName, Uint8Array>;
+  try {
+    files = await readTwice(d, names, ctx);
+  } catch (e) {
+    // nRF52: maint may hold the app area; put the app back before reporting.
+    await leaveNrf(d, ctx);
+    throw e;
+  }
+  try {
+    const deviceId = deviceIdOf(d, id);
+    if (deviceId === null) throw noId();
+    if (nrf) checkBondWindow(d, files, ctx);
+    const b = makeBackup(d.board.name, deviceId, files);
+    addBackup(s, b);
+    return b;
+  } catch (e) {
+    for (const f of files.values()) f.fill(0);
+    await leaveNrf(d, ctx);
+    throw e;
+  }
+}
+
+/** nRF52: the bond store in CURRENT.UF2 must equal what maint read as bond.bin. */
+function checkBondWindow(d: NrfDriver, files: Map<BackupFileName, Uint8Array>, ctx: RunCtx): void {
+  const bond = files.get("bond.bin");
+  if (bond === undefined) return;
+  const drive = d.bondFromDrive;
+  if (drive === null) {
+    ctx.log(
+      "warn",
+      "The bootloader drive's CURRENT.UF2 does not cover the bond store, so bond.bin could not be cross-checked against it.",
+    );
+    return;
+  }
+  try {
+    if (!bytesEqual(drive, bond)) {
+      throw new OpError(
+        "E_BOND_MISMATCH",
+        "The bond store read through the maint tool differs from the one on the bootloader drive (CURRENT.UF2). The backup was not kept. Check the cable and try again.",
+      );
+    }
+  } finally {
+    drive.fill(0);
+  }
+}
+
+/**
+ * nRF52: after a refusal once maint may have run, put the app back so the node is not left in the
+ * maint tool. Best effort; the refusal is what the caller reports.
+ */
+export async function leaveNrf(d: DeviceDriver, ctx: RunCtx): Promise<void> {
+  if (!isNrf(d)) return;
+  try {
+    await d.reset(ctx);
+  } catch (e) {
+    ctx.log("warn", `Could not put the app back: ${errText(e)}`);
+  }
 }
 
 /** Seal a session backup and hand it to `save`; records the saved file's hash. */

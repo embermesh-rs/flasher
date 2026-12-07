@@ -2,13 +2,14 @@
 // the driver, session and run context, and tests pass in fakes.
 import type { Release } from "../catalog/manifest";
 import { localImage } from "../catalog/manifest";
-import { installImages } from "../catalog/policy";
+import { installImages, otafixFor } from "../catalog/policy";
 import type { ManifestFile } from "../catalog/types";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
-import { OpError } from "../ops/common";
+import { OpError, isNrf } from "../ops/common";
 import { backup } from "../ops/backup";
 import { erase, type EraseRequestWithSave } from "../ops/erase";
 import { flash, type FlashRequestEsp } from "../ops/flash";
+import { otafixUpdate, type OtafixRequestNrf } from "../ops/otafix";
 import { recover } from "../ops/recover";
 import { restore } from "../ops/restore";
 import type {
@@ -30,9 +31,10 @@ export interface Ops {
   restore(d: DeviceDriver, r: RestoreRequest, s: Session, ctx: RunCtx): Promise<void>;
   erase(d: DeviceDriver, r: EraseRequestWithSave, s: Session, ctx: RunCtx): Promise<void>;
   recover(d: DeviceDriver, r: RecoverRequest, s: Session, ctx: RunCtx): Promise<void>;
+  otafix(d: DeviceDriver, r: OtafixRequestNrf, s: Session, ctx: RunCtx): Promise<void>;
 }
 
-export const realOps: Ops = { flash, backup, restore, erase, recover };
+export const realOps: Ops = { flash, backup, restore, erase, recover, otafix: otafixUpdate };
 
 export interface ActionInput {
   board: UiBoard;
@@ -219,10 +221,80 @@ export async function runAction(
       await ops.erase(driver, req, session, ctx);
       return { backup: null, wrote: true };
     }
-    case "bootloader":
-      throw new OpError(
-        "E_UNSUPPORTED",
-        "The bootloader update is not available in this build. Nothing was changed.",
-      );
+    case "bootloader": {
+      const saved: { name?: string; size?: number } = {};
+      const req = await otafixRequest(i, saved);
+      await ops.otafix(driver, req, session, ctx);
+      const b = session.current(board.id, null);
+      const backup: SavedBackup | null =
+        saved.name !== undefined && saved.size !== undefined && typeof b?.savedSha256 === "string"
+          ? {
+              boardId: board.id,
+              name: saved.name,
+              enc: s.enc,
+              size: formatSize(saved.size),
+              hash: b.savedSha256,
+              viaBootloader: true,
+            }
+          : null;
+      return { backup, wrote: true };
+    }
   }
+}
+
+/** The Bootloader tab: the board's OTAFIX updater, wipe tool and chosen app, all fetched and checked. */
+async function otafixRequest(
+  i: ActionInput,
+  saved: { name?: string; size?: number },
+): Promise<OtafixRequestNrf> {
+  const { state: s, board, ctx } = i;
+  if (board.chip !== "nRF52840") {
+    throw new OpError("E_UNSUPPORTED", "The OTAFIX bootloader is for nRF52840 boards only.");
+  }
+  const release = requireRelease(i.release);
+  const files = release.manifest.files;
+  // One package per bootloader Board-ID: take the one for the drive identify read.
+  const driveId = isNrf(i.driver) ? i.driver.bootInfo?.boardId : undefined;
+  const updater = otafixFor(files, board.id, driveId);
+  if (updater === null) {
+    throw new OpError(
+      "E_BAD_IMAGE",
+      `Release ${release.tag} has no OTAFIX package for ${board.name}.`,
+    );
+  }
+  const wipe = files.find((f) => f.kind === "wipe-dfu" && f.board === board.id);
+  if (wipe === undefined) {
+    throw new OpError("E_BAD_IMAGE", `Release ${release.tag} has no wipe tool for ${board.name}.`);
+  }
+  const role = s.blFw === "none" ? null : (s.blFw ?? s.role ?? board.defaultRole);
+  let appEntry: ManifestFile | null = null;
+  if (role !== null) {
+    const e = installImages(files, { name: board.id, chip: board.chip })[role];
+    if (e === undefined) {
+      throw new OpError(
+        "E_BAD_IMAGE",
+        `Release ${release.tag} has no ${role} image for ${board.name}.`,
+      );
+    }
+    appEntry = e;
+  }
+  ctx.log(
+    "info",
+    `Fetching the OTAFIX updater, wipe tool and app from ${release.tag} and checking them ...`,
+  );
+  const req: OtafixRequestNrf = {
+    updater: await release.fetchVerified(updater, ctx.signal),
+    wipe: await release.fetchVerified(wipe, ctx.signal),
+    install: appEntry === null ? null : await release.fetchVerified(appEntry, ctx.signal),
+    after: role === null ? "fresh" : s.blAfter,
+  };
+  if (s.blSave) {
+    req.passphrase = s.enc ? s.pw1 : null;
+    req.save = async (name, bytes) => {
+      await i.save(name, bytes);
+      saved.name = name;
+      saved.size = bytes.length;
+    };
+  }
+  return req;
 }

@@ -117,5 +117,7 @@ export function withRelease(b: UiBoard, files: readonly ManifestFile[]): UiBoard
     defaultRole: roles.includes("companion") ? "companion" : (roles[0] ?? "companion"),
     images: Object.fromEntries(roles.map((r) => [r, images[r]?.path ?? ""])),
     otafixImage: otafixFor(files, b.id)?.path ?? null,
+    otafixPin: otafixFor(files, b.id)?.bootloader ?? null,
+    wipeUf2: files.find((f) => f.kind === "wipe-uf2" && f.board === b.id)?.path ?? null,
   };
 }

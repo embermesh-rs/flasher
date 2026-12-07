@@ -1,4 +1,5 @@
 // UI state and the shapes the panels share.
+import type { OtafixBootloader } from "../catalog/types";
 import type { Chip } from "../wasm/types";
 
 export type TabId = "install" | "backup" | "restore" | "erase" | "bootloader" | "recover";
@@ -44,6 +45,12 @@ export interface UiBoard {
   images: Partial<Record<RoleId, string>>;
   /** Manifest path of the OTAFIX updater package, if the release has one. */
   otafixImage: string | null;
+  /** The bootloader that package installs (from the signed manifest). */
+  otafixPin?: OtafixBootloader | null;
+  /** Why the connected node cannot take that update (wrong Board-ID, not older, SoftDevice). */
+  otafixBlock?: string | null;
+  /** Manifest path of the board's wipe .uf2 (a plain download), if the release has one. */
+  wipeUf2?: string | null;
 }
 
 export interface RestoreFile {

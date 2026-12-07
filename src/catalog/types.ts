@@ -22,6 +22,8 @@ export interface OtafixBootloader {
   softdevice: string;
   upstreamUrl: string;
   upstreamSha256: string;
+  /** Board-IDs of the stock bootloaders this update replaces (they differ from `boardId`). */
+  replacesBoardIds?: string[];
 }
 
 export interface ManifestFile {

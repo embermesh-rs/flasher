@@ -979,3 +979,10 @@ fieldset.plain {
     transition: none !important;
   }
 }
+
+/* Bootloader tab: the numbered list of what the update does. */
+.bl-steps {
+  margin: 0 0 12px 1.25em;
+  padding: 0;
+  line-height: 1.5;
+}

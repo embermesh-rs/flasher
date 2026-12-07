@@ -7,10 +7,13 @@ import { parseBackup } from "../backup/archive";
 import { hasMagic } from "../backup/envelope";
 import { catalogBoards, withRelease } from "../catalog/boards";
 import { loadRelease, type Release } from "../catalog/manifest";
+import { otafixFor } from "../catalog/policy";
 import { createDriver } from "../drivers";
 import type { DeviceDriver, Identity } from "../drivers/types";
 import { RELEASE_TAGS } from "../generated/releases";
+import { isNrf } from "../ops/common";
 import { opsDeps } from "../ops/deps";
+import { compareVersions, otafixRefusal } from "../ops/otafix";
 import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
@@ -255,11 +258,32 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     const withRel = release ? withRelease(base, release.manifest.files) : base;
     if (demoMod !== null) return demoMod.withDemoDevice(withRel);
     if (conn === null) return withRel;
-    return {
+    const out: UiBoard = {
       ...withRel,
-      deviceId: conn.identity.deviceId ?? "",
+      deviceId: conn.identity.deviceId ?? (isNrf(conn.driver) ? (conn.driver.deviceId ?? "") : ""),
       firmware: FIRMWARE_LABEL[conn.identity.firmware],
     };
+    // nRF52: the bootloader as INFO_UF2.TXT showed it, against the release's OTAFIX pin.
+    const info = isNrf(conn.driver) ? conn.driver.bootInfo : null;
+    if (info !== null) {
+      out.bootloader = info.version;
+      // A board may have one package per bootloader Board-ID: take the one for this drive.
+      const entry = release ? otafixFor(release.manifest.files, base.id, info.boardId) : null;
+      const pin = entry?.bootloader ?? null;
+      const bi = em.boards().find((b) => b.name === base.id);
+      if (entry !== null && pin !== null) {
+        const order = compareVersions(info.version, pin.version);
+        const current = info.boardId === pin.boardId && order !== null && order >= 0;
+        out.otafixImage = entry.path;
+        out.otafixPin = pin;
+        out.otafix = current ? "current" : "stock";
+        out.otafixBlock = current || bi === undefined ? null : otafixRefusal(bi, info, pin);
+      } else if (withRel.otafixPin) {
+        out.otafix = "na";
+        out.otafixBlock = `This release has no OTAFIX package for a bootloader with Board-ID ${info.boardId}.`;
+      }
+    }
+    return out;
   };
   const isConnected = (): boolean => (demo ? state.boardId !== null : conn !== null);
 
@@ -382,7 +406,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     renderDevice();
     let driver: DeviceDriver | null = null;
     try {
-      driver = await createDriver(info, { em });
+      driver = await createDriver(info, { em, release: () => release });
       const ctx = makeRunCtx(QUIET_VIEW, new AbortController().signal, ui);
       const identity = await driver.identify(ctx);
       conn = { driver, identity, stale: false };
@@ -428,14 +452,27 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         ", ",
       );
       const device = parsed.meta.device;
-      const mine = conn?.identity.deviceId ?? null;
-      const same = device !== null && mine !== null && device.toUpperCase() === mine.toUpperCase();
+      const nrfDriver = conn !== null && isNrf(conn.driver) ? conn.driver : null;
+      const mine = conn?.identity.deviceId ?? nrfDriver?.deviceId ?? null;
+      // nRF52 learns its id when the maint tool starts; the restore checks it then, before writing.
+      const later = nrfDriver !== null && mine === null;
+      const same =
+        later || (device !== null && mine !== null && device.toUpperCase() === mine.toUpperCase());
       const full = parsed.files.has("full.bin");
       const info = { unencrypted: parsed.unencrypted, warning: parsed.warning };
       for (const f of parsed.files.values()) f.fill(0);
       if (state.bk !== bk) return;
       deps.update({
-        bk: { ...bk, from: device ?? "unknown", same, full, content, parsed: info },
+        bk: {
+          ...bk,
+          from: later
+            ? `${device ?? "unknown"} (checked against the node when the maint tool starts)`
+            : (device ?? "unknown"),
+          same,
+          full,
+          content,
+          parsed: info,
+        },
         bkError: null,
       });
     } catch (e) {

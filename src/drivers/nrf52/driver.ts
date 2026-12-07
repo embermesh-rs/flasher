@@ -50,7 +50,7 @@ import {
   type RunCtx,
 } from "../types";
 import { DFU_BAUD, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
-import { makeInitPacket, readDfuZip } from "./dfupkg";
+import { makeInitPacket, readDfuZip, uf2Window } from "./dfupkg";
 import {
   MAINT_BAUD,
   MaintClient,
@@ -145,6 +145,8 @@ export class Nrf52 implements DeviceDriver {
   #bootInfo: BootInfo | null = null;
   #identity: Identity | null = null;
   #app: Uint8Array | null = null;
+  /** The bond window as CURRENT.UF2 showed it at identify (null: the drive does not cover it). */
+  #driveBond: Uint8Array | null = null;
   #appRestorable = false;
   #deviceId: string | null = null;
   #maintPkg: (DfuPackage & { sdReq: number[] }) | null = null;
@@ -175,6 +177,14 @@ export class Nrf52 implements DeviceDriver {
   /** The FICR device id (16 upper hex), known once maint has answered INFO. */
   get deviceId(): string | null {
     return this.#deviceId;
+  }
+
+  /**
+   * A copy of the bond store as the bootloader's CURRENT.UF2 showed it at identify, for the
+   * backup's cross-check against maint's bond.bin; null when the drive file does not cover it.
+   */
+  get bondFromDrive(): Uint8Array | null {
+    return this.#driveBond?.slice() ?? null;
   }
 
   /** What INFO_UF2.TXT said at identify. */
@@ -450,6 +460,7 @@ export class Nrf52 implements DeviceDriver {
       case "wipe":
         // The wipe image erases the data and returns to the bootloader by itself.
         this.#mode = "bootloader";
+        this.#forgetDriveBond();
         break;
       case "otafix":
         // The updater replaces the bootloader; the drive must be read again.
@@ -495,23 +506,34 @@ export class Nrf52 implements DeviceDriver {
   }
 
   /**
-   * The app to put back: the last one installed, else the app read from the drive (as a DFU
-   * package: its trailing erased pages dropped, but at least as long as maint so every page maint
-   * used is rewritten, with an init packet carrying the SoftDevice ids of this board's maint).
+   * The app to put back: the last one installed, else the app read from the drive. Null when
+   * there is none (blank, or the drive held a tool image).
    */
   async #appToRestore(): Promise<DfuPackage | null> {
     if (this.#appPkg) return this.#appPkg;
     const app = this.#app;
     if (app === null || !this.#appRestorable) return null;
-    let last = app.length;
+    this.#appPkg = await this.#packageAppOrNull(app);
+    return this.#appPkg;
+  }
+
+  /**
+   * An app image (starting at the board's app base) as a DFU package: its trailing erased pages
+   * dropped, but at least as long as maint (padded with 0xFF) so every page maint used is
+   * rewritten, with an init packet carrying the SoftDevice ids of this board's maint. Null for an
+   * all-erased image.
+   */
+  async #packageAppOrNull(app: Uint8Array): Promise<DfuPackage | null> {
+    let last = Math.min(app.length, this.board.app.len);
     while (last > 0 && app[last - 1] === 0xff) last--;
     if (last === 0) return null;
     const maint = await this.#maintPackage();
     const end = Math.min(
-      app.length,
+      this.board.app.len,
       Math.max(roundUp(last, SECTOR), roundUp(maint.bin.length, SECTOR)),
     );
-    const bin = app.slice(0, end);
+    const bin = new Uint8Array(end).fill(0xff);
+    bin.set(app.subarray(0, Math.min(app.length, end)));
     let dat: Uint8Array;
     try {
       dat = makeInitPacket({ bin, sdReq: maint.sdReq });
@@ -519,8 +541,27 @@ export class Nrf52 implements DeviceDriver {
       bin.fill(0);
       throw this.#restate(e, "DFU_PACKAGE", "Packaging the app");
     }
-    this.#appPkg = { bin, dat };
-    return this.#appPkg;
+    return { bin, dat };
+  }
+
+  /**
+   * Package an app image (as in a backup's app.bin, or a UF2 flattened from the app base) for
+   * `install` with label "app". The caller owns the result. Fetches the maint tool for its
+   * SoftDevice ids, so no write happens here.
+   */
+  async packageApp(app: Uint8Array): Promise<{ bin: Uint8Array; dat: Uint8Array }> {
+    if (app.length > this.board.app.len) {
+      throw this.#err("BAD_SIZE", `The app is larger than the ${this.board.name}'s app area.`);
+    }
+    const pkg = await this.#packageAppOrNull(app);
+    if (pkg === null) throw this.#err("BAD_IMAGE", "The app image is empty (all erased).");
+    return pkg;
+  }
+
+  /** The drive's bond window no longer shows the device once data was written or wiped. */
+  #forgetDriveBond(): void {
+    this.#driveBond?.fill(0);
+    this.#driveBond = null;
   }
 
   // ---- maint session -----------------------------------------------------------------------
@@ -647,6 +688,7 @@ export class Nrf52 implements DeviceDriver {
       let info: BootInfo;
       let known: "match" | "unknown";
       let app: Uint8Array;
+      let bond: Uint8Array | null = null;
       try {
         info = this.#em_(
           () => this.#em.parseBootInfo(drive.infoUf2),
@@ -663,6 +705,8 @@ export class Nrf52 implements DeviceDriver {
           "E_UF2",
           "CURRENT.UF2",
         );
+        const bf = this.board.backupFiles.find((f) => f.name === "bond.bin");
+        if (bf !== undefined) bond = uf2Window(drive.currentUf2, bf.addr, bf.size);
       } finally {
         drive.currentUf2.fill(0);
       }
@@ -701,6 +745,8 @@ export class Nrf52 implements DeviceDriver {
 
       this.#app?.fill(0);
       this.#app = app;
+      this.#driveBond?.fill(0);
+      this.#driveBond = bond;
       this.#appRestorable = firmware !== "blank" && firmware !== "maint" && firmware !== "wipe";
       this.#appPkg?.bin.fill(0);
       this.#appPkg = null;
@@ -857,6 +903,7 @@ export class Nrf52 implements DeviceDriver {
     verb: string,
     ctx: RunCtx,
   ): Promise<void> {
+    this.#forgetDriveBond();
     try {
       await this.#writableSession(ctx, async (c, regions) => {
         for (const { f, data } of items) {
@@ -899,6 +946,28 @@ export class Nrf52 implements DeviceDriver {
       });
     } catch (e) {
       throw this.#restate(e, "WRITE_FAILED", verb);
+    }
+  }
+
+  /**
+   * The device's SHA-256 (hex) of each data file's whole region, through maint; nothing is read
+   * back. Used to check a region is blank without reading it.
+   */
+  async regionSha256(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, string>> {
+    const list = files.map((n) => this.#dataFile(n));
+    try {
+      return await this.#session(ctx, async (c, _checked, regions) => {
+        const out = new Map<BackupFileName, string>();
+        for (const f of list) {
+          this.#checkAbort(ctx);
+          const region = regions.get(f.name);
+          if (region === undefined) throw this.#err("BAD_FILE", `maint has no ${f.name}.`);
+          out.set(f.name, await c.sha(region, 0, f.size));
+        }
+        return out;
+      });
+    } catch (e) {
+      throw this.#restate(e, "READ_FAILED", "Checksum");
     }
   }
 
@@ -951,6 +1020,8 @@ export class Nrf52 implements DeviceDriver {
   close(): Promise<void> {
     this.#app?.fill(0);
     this.#app = null;
+    this.#driveBond?.fill(0);
+    this.#driveBond = null;
     this.#appPkg?.bin.fill(0);
     this.#appPkg = null;
     this.#bootPort = null;

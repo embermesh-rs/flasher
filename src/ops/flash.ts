@@ -1,8 +1,23 @@
 // Flash: install a release image (or a local one, with checks) on a node.
+// ESP32-S3: boot and app written in place. nRF52840: the release DFU zip (or a release/local UF2
+// flattened and packaged) sent to the bootloader; with keepData=false the data is erased through
+// maint first, then the app goes on.
 import { VerifiedImage } from "../catalog/manifest";
+import { NRF52_DEVICE_TYPE, parseInitPacket, readDfuZip, uf2ToBin } from "../drivers/nrf52/dfupkg";
 import type { DeviceDriver, Identity, InstallImage, RunCtx } from "../drivers/types";
 import type { BackupFileName, EspReleaseLayout, Region, Verdict } from "../wasm/types";
-import { OpError, Run, ask, begin, fromEm, isEsp, sessionBackupFor, tableOf } from "./common";
+import {
+  OpError,
+  Run,
+  ask,
+  begin,
+  fromEm,
+  isEsp,
+  isNrf,
+  sessionBackupFor,
+  tableOf,
+  type NrfDriver,
+} from "./common";
 import { opsDeps } from "./deps";
 import type { FlashRequest, ImageSource, Session, SessionBackup } from "./types";
 
@@ -86,12 +101,97 @@ function verifiedEsp(
   };
 }
 
+/**
+ * Warnings from checkForeign that mean the install itself writes over the data. W_IDENTITY_AT_RISK
+ * is not one: em-flashrules always emits it (the other firmware may touch the data later), so it
+ * stays a warning in the confirm, with the session backup required.
+ */
+const DATA_RISK: readonly string[] = ["W_OVERWRITES_DATA"];
+
+function overlaps(a: Region, b: Region): boolean {
+  return a.addr < b.addr + b.len && b.addr < a.addr + a.len;
+}
+
+/**
+ * Keeping data: refuse a foreign plan that writes into a data window of the board, or that
+ * em-web warns puts the data at risk. "Start fresh" (keepData=false, after a backup) is the way.
+ */
+function refuseDataRisk(d: DeviceDriver, v: Verdict, keepData: boolean): void {
+  if (!keepData) return;
+  const spans: Region[] = [...(v.plan?.touches ?? [])];
+  for (const st of v.plan?.steps ?? []) {
+    if (st.kind === "write") spans.push({ addr: st.addr, len: st.len });
+    else if (st.kind === "program") spans.push(...st.spans);
+  }
+  const hit = d.board.data.find((w) => spans.some((sp) => overlaps(sp, w)));
+  const risk = v.warnings.filter((w) => DATA_RISK.includes(w.code));
+  if (hit === undefined && risk.length === 0) return;
+  const why = [
+    ...(hit === undefined
+      ? []
+      : [
+          `it writes into the data at 0x${hit.addr.toString(16)}..0x${(hit.addr + hit.len).toString(16)}`,
+        ]),
+    ...risk.map((w) => `${w.code}: ${w.detail}`),
+  ].join("\n");
+  throw new OpError(
+    "E_PLAN_OVERWRITES_DATA",
+    `This file cannot be installed while keeping the node's identity and contacts:\n${why}\nBack up the node, then choose "Start fresh" to install it.`,
+  );
+}
+
+async function askUnverified(
+  ctx: RunCtx,
+  name: string,
+  warnings: Verdict["warnings"],
+): Promise<void> {
+  await ask(ctx, {
+    title: "Install an unverified file",
+    body: `${name} is not from a signed release. Nobody has checked it. It can stop the node from working, erase its contacts or expose its keys.${
+      warnings.length > 0 ? `\n\n${warnings.map((w) => w.detail).join("\n")}` : ""
+    }`,
+  });
+}
+
+/**
+ * A local file that is an EmberMesh merged image for this board (its own partition table): the
+ * same boot + app slot + otadata install as a release, so the data windows are left alone. Null
+ * when the file is anything else.
+ */
+function ownLayoutEsp(d: DeviceDriver, bytes: Uint8Array): InstallImage | null {
+  let layout: EspReleaseLayout;
+  try {
+    layout = opsDeps().em.espReleaseLayout(d.board.name, bytes);
+  } catch {
+    return null;
+  }
+  const app = sub(bytes, layout.appInMerged.addr, layout.appInMerged.len);
+  if (app.length === 0 || app.length > layout.appSlot.len) {
+    throw new OpError("E_BAD_IMAGE", "The app does not fit its slot.");
+  }
+  return {
+    kind: "esp",
+    writes: [
+      { addr: layout.boot.addr, data: sub(bytes, layout.boot.addr, layout.boot.len) },
+      { addr: layout.appSlot.addr, data: app },
+    ],
+    blankOtadata: layout.otadata,
+  };
+}
+
 async function localEsp(
   d: DeviceDriver,
   image: Extract<ImageSource, { verified: false }>,
   backup: SessionBackup | null,
+  keepData: boolean,
   ctx: RunCtx,
 ): Promise<InstallImage> {
+  const own = ownLayoutEsp(d, image.bytes);
+  if (own !== null) {
+    await askUnverified(ctx, image.name, []);
+    ctx.log("info", `${image.name} carries EmberMesh's own table: installed like a release.`);
+    return own;
+  }
   let v: Verdict;
   try {
     v = opsDeps().em.checkForeign(d.board.name, image.bytes, tableOf(backup));
@@ -110,12 +210,8 @@ async function localEsp(
         : "This file has no install plan.",
     );
   }
-  await ask(ctx, {
-    title: "Install an unverified file",
-    body: `${image.name} is not from a signed release. Nobody has checked it. It can stop the node from working or expose its keys.${
-      v.warnings.length > 0 ? `\n\n${v.warnings.map((w) => w.detail).join("\n")}` : ""
-    }`,
-  });
+  refuseDataRisk(d, v, keepData);
+  await askUnverified(ctx, image.name, v.warnings);
   for (const c of v.confirm) {
     await ask(ctx, {
       title: c === "ReplaceBootloader" ? "Replace the bootloader" : "Board not confirmed",
@@ -142,6 +238,7 @@ async function localEsp(
 /**
  * Build the install for an ESP image. Refuses before any write. Shared with restore.
  * `backup` is the session backup (its table is the node's table for an app-only file).
+ * `keepData`: a local file that would write into (or put at risk) the data is refused.
  */
 export async function prepareEspImage(
   d: DeviceDriver,
@@ -149,16 +246,140 @@ export async function prepareEspImage(
   role: string | null,
   ota: VerifiedImage | null,
   backup: SessionBackup | null,
+  keepData: boolean,
   ctx: RunCtx,
 ): Promise<InstallImage> {
   checkAcknowledged(image);
   if (image instanceof VerifiedImage) return verifiedEsp(d, image, role, ota);
-  return localEsp(d, image, backup, ctx);
+  return localEsp(d, image, backup, keepData, ctx);
+}
+
+type NrfInstall = Extract<InstallImage, { kind: "nrf-dfu" }>;
+
+/** A release DFU zip, unzipped once from the verified bytes; its init packet must be EmberMesh's. */
+export function nrfZip(image: VerifiedImage, label: NrfInstall["label"]): NrfInstall {
+  let z: ReturnType<typeof readDfuZip>;
+  try {
+    z = readDfuZip(image.bytes);
+  } catch (e) {
+    throw fromEm(e, "E_BAD_IMAGE", `${image.entry.path} is not a usable DFU package`);
+  }
+  const init = parseInitPacket(z.dat);
+  if (init.deviceType !== NRF52_DEVICE_TYPE) {
+    throw new OpError(
+      "E_BAD_IMAGE",
+      `${image.entry.path} is not an EmberMesh nRF52 package (device type differs).`,
+    );
+  }
+  const want = image.entry.dfu?.sdReq;
+  if (
+    want !== undefined &&
+    (want.length !== init.sdReq.length || want.some((x, i) => init.sdReq[i] !== x))
+  ) {
+    throw new OpError(
+      "E_BAD_IMAGE",
+      `${image.entry.path} requires a different SoftDevice than the manifest says.`,
+    );
+  }
+  return { kind: "nrf-dfu", bin: z.bin, dat: z.dat, label };
+}
+
+/** A UF2 flattened from the board's app base and packaged with a generated init packet. */
+async function nrfUf2(d: NrfDriver, bytes: Uint8Array): Promise<NrfInstall> {
+  const app = d.board.app;
+  let bin: Uint8Array;
+  try {
+    bin = uf2ToBin(bytes, app.addr, { maxEnd: app.addr + app.len });
+  } catch (e) {
+    throw fromEm(e, "E_BAD_IMAGE", "The UF2 file cannot be installed");
+  }
+  try {
+    const pkg = await d.packageApp(bin);
+    return { kind: "nrf-dfu", bin: pkg.bin, dat: pkg.dat, label: "app" };
+  } finally {
+    bin.fill(0);
+  }
+}
+
+function verifiedNrf(d: NrfDriver, image: VerifiedImage, role: string | null): Promise<NrfInstall> {
+  const e = image.entry;
+  const board = d.board.name;
+  if (e.board !== board) {
+    throw new OpError(
+      "E_BOARD_MISMATCH",
+      `${e.path} is for ${e.board ?? "no board"}, not ${board}.`,
+    );
+  }
+  if (role !== null && e.role !== role) {
+    throw new OpError("E_BAD_IMAGE", `${e.path} is the ${e.role ?? "tool"} image, not ${role}.`);
+  }
+  if (e.kind === "nrf-dfu") {
+    const img = nrfZip(image, "app");
+    if (img.bin.length > d.board.app.len) {
+      throw new OpError("E_BAD_IMAGE", "The app does not fit the app area.");
+    }
+    return Promise.resolve(img);
+  }
+  if (e.kind === "nrf-uf2") return nrfUf2(d, image.bytes);
+  throw new OpError("E_BAD_IMAGE", `${e.path} is not an nRF52840 app image.`);
+}
+
+async function localNrf(
+  d: NrfDriver,
+  image: Extract<ImageSource, { verified: false }>,
+  keepData: boolean,
+  ctx: RunCtx,
+): Promise<NrfInstall> {
+  let v: Verdict;
+  try {
+    v = opsDeps().em.checkForeign(d.board.name, image.bytes);
+  } catch (e) {
+    throw fromEm(e, "E_BAD_IMAGE", "The file could not be checked");
+  }
+  if (v.refusals.length > 0) {
+    const why = v.refusals.map((r) => `${r.code}: ${r.detail}`).join("\n");
+    throw new OpError("E_REFUSED", `This file cannot be installed.\n${why}`);
+  }
+  if (v.plan === null) throw new OpError("E_REFUSED", "This file has no install plan.");
+  if (v.plan.format !== "Uf2") {
+    throw new OpError(
+      "E_UNSUPPORTED",
+      `This is a ${v.plan.format} file. On ${d.board.chip}, only UF2 files can be installed here.`,
+    );
+  }
+  refuseDataRisk(d, v, keepData);
+  await askUnverified(ctx, image.name, v.warnings);
+  for (const c of v.confirm) {
+    await ask(ctx, {
+      title: c === "ReplaceBootloader" ? "Replace the bootloader" : "Board not confirmed",
+      body:
+        c === "ReplaceBootloader"
+          ? "This file replaces the bootloader. Your backup is the way back."
+          : `The file does not say which board it is for. Continue only if it was built for ${d.board.name}.`,
+    });
+  }
+  return nrfUf2(d, image.bytes);
+}
+
+/** Build the install for an nRF52 app. Refuses before any write. Shared with restore and otafix. */
+export async function prepareNrfImage(
+  d: NrfDriver,
+  image: ImageSource,
+  role: string | null,
+  keepData: boolean,
+  ctx: RunCtx,
+): Promise<NrfInstall> {
+  checkAcknowledged(image);
+  if (image instanceof VerifiedImage) return verifiedNrf(d, image, role);
+  return localNrf(d, image, keepData, ctx);
 }
 
 function dataFiles(d: DeviceDriver): BackupFileName[] {
   const have = d.board.backupFiles.map((f) => f.name);
-  return (["bond.bin", "lfs.bin"] as const).filter((n) => have.includes(n));
+  const names: readonly BackupFileName[] = isEsp(d)
+    ? ["bond.bin", "lfs.bin"]
+    : ["ext.bin", "bond.bin", "lfs.bin"];
+  return names.filter((n) => have.includes(n));
 }
 
 export async function flash(
@@ -173,18 +394,21 @@ export async function flash(
     `This will write firmware to the ${d.board.name} you connected.`,
     ctx,
   );
-  if (!isEsp(d)) {
+  const nrf = isNrf(d);
+  if (!isEsp(d) && !nrf) {
     throw new OpError("E_UNSUPPORTED", `Installing on ${d.board.chip} is not available yet.`);
   }
   checkAcknowledged(r.image);
-  const backup = sessionBackupFor(s, id, d.board.name);
+  const backup = await sessionBackupFor(d, s, id, ctx);
   if (needsBackup(r.image, r.keepData, id) && backup === null) {
     throw new OpError(
       "E_NO_BACKUP",
       "Back up this device first. Installing here can erase its identity and contacts.",
     );
   }
-  const img = await prepareEspImage(d, r.image, r.role, r.ota ?? null, backup, ctx);
+  const img = nrf
+    ? await prepareNrfImage(d, r.image, r.role, r.keepData, ctx)
+    : await prepareEspImage(d, r.image, r.role, r.ota ?? null, backup, r.keepData, ctx);
   if (!r.keepData) {
     await ask(ctx, {
       title: "Erase contacts and identity",
@@ -193,9 +417,14 @@ export async function flash(
   }
   const run = new Run("flash", d.board.name, ctx);
   await run.exec(async () => {
+    // nRF52 erases through maint, which takes the app area: erase first, then the app goes on.
+    if (nrf && !r.keepData) {
+      run.step("erase data", true);
+      await d.eraseData(dataFiles(d), ctx);
+    }
     run.step("install", true);
     await d.install(img, ctx);
-    if (!r.keepData) {
+    if (!nrf && !r.keepData) {
       run.step("erase data", true);
       await d.eraseData(dataFiles(d), ctx);
     }

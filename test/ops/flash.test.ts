@@ -6,6 +6,7 @@ import { opsDeps, setOpsDeps } from "../../src/ops/deps";
 import { flash } from "../../src/ops/flash";
 import { makeBackup, newSession } from "../../src/ops/session";
 import { BOARD, BONDS, LFS, appImage, mergedImage } from "./esp-image";
+import { foreignMerged } from "./esp-image-foreign";
 import { MAC, makeCtx, type FakeEsp } from "./fake-driver";
 import { archiveOf, foreignFlash, journal, oursFlash, useOps } from "./setup";
 import { verified } from "./verified";
@@ -250,32 +251,31 @@ describe("flash, local image", () => {
     expect(d.wrote()).toBe(false);
   });
 
-  it("asks one confirm per code in the verdict, then installs the plan", async () => {
+  it("installs a local EmberMesh merged image like a release: boot, app slot, otadata; data kept", async () => {
     const d = oursFlash();
     const s = await withBackup(d);
     const t = makeCtx();
+    const bonds = d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len);
+    const lfs = d.flash.slice(LFS.addr, LFS.addr + LFS.len);
     await flash(
       d,
       { image: localImage("mine.bin", MERGED, true), role: null, keepData: true },
       s,
       t.ctx,
     );
-    expect(t.ui.titles()).toEqual([
-      "Install firmware",
-      "Install an unverified file",
-      "Replace the bootloader",
-      "Board not confirmed",
-    ]);
+    expect(t.ui.titles()).toEqual(["Install firmware", "Install an unverified file"]);
     expect(t.ui.asked[1]?.body).toContain("not from a signed release");
     expect(d.installed).toHaveLength(1);
     expect(d.flash.slice(0x10000, 0x10000 + NEW_APP.length)).toEqual(NEW_APP);
+    expect(d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len)).toEqual(bonds);
+    expect(d.flash.slice(LFS.addr, LFS.addr + LFS.len)).toEqual(lfs);
   });
 
   it("writes nothing when a confirm is declined", async () => {
     const d = oursFlash();
     const s = await withBackup(d);
     const t = makeCtx();
-    t.ui.decline = ["Replace the bootloader"];
+    t.ui.decline = ["Install an unverified file"];
     await expect(
       flash(
         d,
@@ -285,6 +285,44 @@ describe("flash, local image", () => {
       ),
     ).rejects.toMatchObject({ code: "E_CANCELLED" });
     expect(d.wrote()).toBe(false);
+  });
+
+  it("refuses a foreign merged image spanning the whole flash while keeping data (regression)", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    const t = makeCtx();
+    const e = await flash(
+      d,
+      { image: localImage("vendor-full.bin", foreignMerged(), true), role: null, keepData: true },
+      s,
+      t.ctx,
+    ).catch((x: unknown) => x);
+    expect(e).toMatchObject({ code: "E_PLAN_OVERWRITES_DATA" });
+    expect((e as Error).message).toContain("Start fresh");
+    expect((e as Error).message).toContain("W_OVERWRITES_DATA");
+    expect(d.wrote()).toBe(false);
+    // Refused before any confirm about the file itself.
+    expect(t.ui.titles()).toEqual(["Install firmware"]);
+  });
+
+  it("installs that foreign image only with Start fresh, after its confirms", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    const t = makeCtx();
+    await flash(
+      d,
+      { image: localImage("vendor-full.bin", foreignMerged(), true), role: null, keepData: false },
+      s,
+      t.ctx,
+    );
+    expect(t.ui.titles()).toEqual([
+      "Install firmware",
+      "Install an unverified file",
+      "Replace the bootloader",
+      "Board not confirmed",
+      "Erase contacts and identity",
+    ]);
+    expect(d.installed).toHaveLength(1);
   });
 
   it("refuses a file the rules refuse", async () => {
