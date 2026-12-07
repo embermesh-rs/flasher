@@ -72,10 +72,10 @@ export function rolesFor(
 
 /**
  * Boards whose OTAFIX update has passed on the bench (updater, double-press back to USB, wipe,
- * data restore, app install). Only these are offered the update. Heltec T1: 2026-12-07. Add a board
+ * data restore, app install). Only these are offered the update. Heltec T1 and RAK3401: 2026-12-07. Add a board
  * only after the same bench run passes on it.
  */
-export const OTAFIX_BENCH_TESTED: readonly string[] = ["heltec-t1"];
+export const OTAFIX_BENCH_TESTED: readonly string[] = ["heltec-t1", "rak3401-1w"];
 
 let otafixAll = false;
 
