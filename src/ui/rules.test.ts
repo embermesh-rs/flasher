@@ -163,10 +163,46 @@ describe("canStart", () => {
     expect(canStart(b, state({ tab: "backup", pw1: good, pw2: "other" }))).toBe(false);
     expect(canStart(b, state({ tab: "backup", enc: false }))).toBe(true);
   });
+  it("a local install needs a file and the acknowledgement, whatever the release has", () => {
+    const b = board("xiao-esp32s3", []);
+    const local = { name: "a.bin", bytes: new Uint8Array(1) };
+    expect(canStart(b, state({ src: "local" }))).toBe(false);
+    expect(canStart(b, state({ src: "local", local }))).toBe(false);
+    expect(canStart(b, state({ src: "local", local, localAck: true }))).toBe(true);
+  });
+  it("recover needs the node's own, opened backup", () => {
+    const b = board("xiao-esp32s3");
+    const f = {
+      name: "x",
+      from: "y",
+      full: true,
+      content: "",
+      parsed: { unencrypted: false, warning: null },
+    };
+    expect(canStart(b, state({ tab: "recover" }))).toBe(false);
+    expect(canStart(b, state({ tab: "recover", bk: { ...f, same: false }, clone: true }))).toBe(
+      false,
+    );
+    expect(canStart(b, state({ tab: "recover", bk: { ...f, same: true } }))).toBe(true);
+  });
+  it("erase with a saved safety backup needs a good passphrase", () => {
+    const b = board("xiao-nrf52840");
+    const typed = { tab: "erase" as const, confirm: "55b1", saveSafety: true };
+    expect(canStart(b, state(typed))).toBe(false);
+    expect(canStart(b, state({ ...typed, pw1: good, pw2: good }))).toBe(true);
+  });
   it("restore needs a file, and a clone acknowledgement for another node", () => {
     const b = board("xiao-nrf52840");
-    const f = { name: "x", from: "y", full: false, content: "" };
+    const f = {
+      name: "x",
+      from: "y",
+      full: false,
+      content: "",
+      parsed: { unencrypted: false, warning: null },
+    };
     expect(canStart(b, state({ tab: "restore" }))).toBe(false);
+    const unread = { name: f.name, from: f.from, full: f.full, content: f.content };
+    expect(canStart(b, state({ tab: "restore", bk: { ...unread, same: true } }))).toBe(false);
     expect(canStart(b, state({ tab: "restore", bk: { ...f, same: true } }))).toBe(true);
     expect(canStart(b, state({ tab: "restore", bk: { ...f, same: false } }))).toBe(false);
     expect(canStart(b, state({ tab: "restore", bk: { ...f, same: false }, clone: true }))).toBe(

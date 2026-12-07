@@ -65,6 +65,10 @@ export function regionOps(
     }
     if (board.hasExt) ops[EXT_KEY] = "write";
   }
+  if (tab === "recover") {
+    // Whole chip: erased, then the full backup is written back.
+    for (const r of board.regions) ops[r.id] = "write";
+  }
   if (tab === "erase") {
     if (o.wipe.bonds && has("bonds")) ops["bonds"] = "erase";
     if (o.wipe.lfs) ops["lfs"] = "erase";
@@ -120,15 +124,19 @@ export function canStart(board: UiBoard, s: UiState): boolean {
   if (s.running) return false;
   switch (s.tab) {
     case "install":
+      if (s.src === "local") return s.local !== null && s.localAck;
       return board.status !== "soon" && board.roles.length > 0;
     case "backup":
       return !s.enc || passphraseOk(s.pw1, s.pw2);
     case "restore":
-      return s.bk !== null && (s.bk.same || s.clone);
+      return s.bk?.parsed !== undefined && (s.bk.same || s.clone);
+    case "recover":
+      return s.bk?.parsed !== undefined && s.bk.same;
     case "erase": {
       const w = s.wipe;
       const any = w.bonds || w.lfs || (board.ext !== null && w.ext);
-      return any && typedMatches(s.confirm, confirmCode(board.deviceId));
+      const saved = !s.saveSafety || passphraseOk(s.pw1, s.pw2);
+      return any && saved && typedMatches(s.confirm, confirmCode(board.deviceId));
     }
     case "bootloader":
       return board.otafix !== "current" && (!s.blSave || !s.enc || passphraseOk(s.pw1, s.pw2));

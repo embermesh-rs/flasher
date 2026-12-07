@@ -1,0 +1,37 @@
+// Picking a firmware file of the user's own. Call from a click handler: the picker opens
+// synchronously, inside the user's gesture.
+import { FsaError } from "../transport/fsa";
+
+/** The biggest file accepted: a merged ESP32-S3 image is at most 16 MB. */
+export const MAX_LOCAL_BYTES = 32 * 1024 * 1024;
+
+export function pickLocalFirmware(): Promise<{ name: string; bytes: Uint8Array }> {
+  return new Promise((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".bin,.hex,.uf2,.zip,.elf,application/octet-stream";
+    input.addEventListener("change", () => {
+      const f = input.files?.[0];
+      if (f === undefined) {
+        reject(new FsaError("E_CANCELLED", "Selection cancelled."));
+        return;
+      }
+      if (f.size > MAX_LOCAL_BYTES) {
+        reject(new FsaError("E_FILE_TOO_BIG", `${f.name} is too large to be firmware.`));
+        return;
+      }
+      f.arrayBuffer().then(
+        (buf) => {
+          resolve({ name: f.name, bytes: new Uint8Array(buf) });
+        },
+        (e: unknown) => {
+          reject(e instanceof Error ? e : new Error("The file could not be read."));
+        },
+      );
+    });
+    input.addEventListener("cancel", () => {
+      reject(new FsaError("E_CANCELLED", "Selection cancelled."));
+    });
+    input.click();
+  });
+}

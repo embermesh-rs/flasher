@@ -8,6 +8,8 @@ export type RunStatus = "running" | "done" | "stopped" | "failed";
 export interface RunView {
   begin(title: string, steps: readonly string[]): void;
   startStep(i: number): void;
+  /** A run whose steps are not known up front: close the current step and open this one. */
+  step(label: string): void;
   endStep(i: number, seconds: number): void;
   setProgress(fraction: number): void;
   log(level: "info" | "warn" | "error", text: string): void;
@@ -59,6 +61,8 @@ export function createRunPanel(): RunPanel {
     log,
   );
   let items: HTMLElement[] = [];
+  let begun = performance.now();
+  let open: number | null = null;
   let stopHandler: () => void = () => undefined;
   stop.addEventListener("click", () => {
     stop.disabled = true;
@@ -88,6 +92,7 @@ export function createRunPanel(): RunPanel {
       stop.hidden = false;
       stop.disabled = false;
       log.textContent = "";
+      open = null;
       items = labels.map((label) =>
         h(
           "li",
@@ -107,6 +112,20 @@ export function createRunPanel(): RunPanel {
       const li = items[i];
       if (li) li.className = "now";
     },
+    step(label) {
+      if (open !== null) this.endStep(open, (performance.now() - begun) / 1000);
+      const li = h(
+        "li",
+        { class: "now" },
+        h("span", { class: "ic" }),
+        h("span", {}, label),
+        h("span", { class: "t" }),
+      );
+      items.push(li);
+      steps.append(li);
+      open = items.length - 1;
+      begun = performance.now();
+    },
     endStep(i, seconds) {
       const li = items[i];
       if (!li) return;
@@ -123,6 +142,10 @@ export function createRunPanel(): RunPanel {
       log.scrollTop = log.scrollHeight;
     },
     finish(status) {
+      if (open !== null) {
+        if (status === "done") this.endStep(open, (performance.now() - begun) / 1000);
+        open = null;
+      }
       setBadge(status);
       stop.hidden = true;
       if (status === "done") setProgress(1);
@@ -132,6 +155,7 @@ export function createRunPanel(): RunPanel {
 
 /** Adapt a run panel to the RunCtx the ops and drivers are written against. */
 export function makeRunCtx(view: RunView, signal: AbortSignal, ui: UserPort): RunCtx {
+  let last: string | null = null;
   return {
     signal,
     ui,
@@ -139,6 +163,10 @@ export function makeRunCtx(view: RunView, signal: AbortSignal, ui: UserPort): Ru
       view.log(level, text);
     },
     progress: (p) => {
+      if (p.step !== last) {
+        last = p.step;
+        view.step(p.step);
+      }
       view.setProgress(p.total > 0 ? p.done / p.total : 0);
     },
   };
