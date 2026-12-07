@@ -13,13 +13,14 @@ import {
   deviceIdOf,
   isEsp,
   isNrf,
+  isNrf54,
   leaveNrf,
   takeBackup,
   verifyWritten,
   type NrfDriver,
 } from "./common";
 import { opsDeps } from "./deps";
-import { prepareEspImage, prepareNrfImage } from "./flash";
+import { prepareEspImage, prepareNrf54Image, prepareNrfImage } from "./flash";
 import type { Session } from "./types";
 import type { RestoreRequest } from "./types";
 
@@ -119,24 +120,32 @@ export async function restore(
     `This writes a backup to the ${d.board.name} you connected.`,
     ctx,
   );
-  const esp = isEsp(d);
+  const nrf54 = isNrf54(d);
+  // The nRF54L15 has one flat image like the ESP (full.bin = app and data), but no partition table.
+  const flat = isEsp(d) || nrf54;
   const nrf = isNrf(d);
-  if (!esp && !nrf) {
+  if (!flat && !nrf) {
     throw new OpError("E_UNSUPPORTED", `Restoring on ${d.board.chip} is not available yet.`);
   }
-  if (esp && r.mode === "data-only" && id.firmware !== "embermesh") {
+  if (nrf54 && id.deviceId === null) {
+    throw new OpError(
+      "E_NO_DEVICE_ID",
+      "The nRF54L15's debug access is locked, so a backup cannot be restored onto it. Use Recover (a full chip erase) instead.",
+    );
+  }
+  if (isEsp(d) && r.mode === "data-only" && id.firmware !== "embermesh") {
     throw new OpError(
       "E_FOREIGN_TABLE",
       "This device does not have the EmberMesh layout, so data cannot be restored alone. Use a full restore.",
     );
   }
-  if (esp && typeof r.app !== "string" && r.mode === "full") {
+  if (flat && typeof r.app !== "string" && r.mode === "full") {
     throw new OpError("E_BAD_REQUEST", "A full restore already includes the app.");
   }
-  if (esp && r.mode === "full" && r.app === "keep") {
+  if (flat && r.mode === "full" && r.app === "keep") {
     throw new OpError("E_BAD_REQUEST", "A full restore replaces the app; it cannot keep it.");
   }
-  if (esp && r.mode === "data-only" && r.app === "backup") {
+  if (flat && r.mode === "data-only" && r.app === "backup") {
     throw new OpError("E_BAD_REQUEST", "A data-only restore has no app in it.");
   }
   if (nrf && r.mode === "full") {
@@ -154,7 +163,7 @@ export async function restore(
 
     const writes: { file: BackupFileName; data: Uint8Array }[] = [];
     const have = d.board.backupFiles.map((f) => f.name);
-    if (esp && r.mode === "full") {
+    if (flat && r.mode === "full") {
       const full = parsed.files.get("full.bin");
       if (full === undefined) {
         throw new OpError(
@@ -191,7 +200,9 @@ export async function restore(
           ? await nrfApp(d, app, parsed, id, ctx)
           : typeof app === "string"
             ? null
-            : await prepareEspImage(d, app, null, null, safety, true, ctx);
+            : nrf54
+              ? await prepareNrf54Image(d, app, null, true, ctx)
+              : await prepareEspImage(d, app, null, null, safety, true, ctx);
       } catch (e) {
         if (nrf) await leaveNrf(d, ctx);
         throw e;

@@ -28,7 +28,7 @@ export interface UiBoard {
   status: BoardStatus;
   /** How the browser talks to it, e.g. "Web Serial, USB-Serial-JTAG (303A:1001)". */
   via: string;
-  /** What the identifier below is: "MAC", "USB serial", "Probe serial". */
+  /** What the identifier below is: "MAC", "USB serial", "Device ID". */
   idKind: string;
   deviceId: string;
   firmware: string;

@@ -148,6 +148,57 @@ export function createUserPort(): UserPort {
       );
     },
 
+    pickUsbDevice(req) {
+      if (req.filters.length === 0) {
+        // An empty filter list would offer every USB device on the machine.
+        return Promise.reject(new Error("pickUsbDevice needs at least one device filter"));
+      }
+      return show<USBDevice>(
+        "Choose the node's USB probe",
+        (api) => {
+          const cancel = button("Cancel");
+          cancel.addEventListener("click", () => {
+            cancelByRejecting(api);
+          });
+          if (!("usb" in navigator)) {
+            // WebUSB is Chromium-only: say so instead of offering a button that cannot work.
+            api.body.append(
+              h("h3", {}, "Use Chrome or Edge on desktop"),
+              ...paragraphs(
+                "This browser has no WebUSB, which the nRF54L15's on-board debug probe needs. Open this page in Chrome or Edge on a laptop or desktop computer.",
+              ),
+            );
+            api.footer.append(cancel);
+            return cancel;
+          }
+          api.body.append(...paragraphs(req.purpose));
+          const choose = button("Choose probe…", "btn primary");
+          choose.addEventListener("click", () => {
+            // requestDevice() is called here, synchronously, inside the click.
+            choose.disabled = true;
+            api.setError("");
+            navigator.usb.requestDevice({ filters: req.filters }).then(
+              (device) => {
+                api.resolve(device);
+              },
+              (e: unknown) => {
+                choose.disabled = false;
+                if (e instanceof DOMException && e.name === "NotFoundError") {
+                  api.setError("No device was chosen. Choose again, or cancel.");
+                } else {
+                  api.setError(e instanceof Error ? e.message : "The probe could not be opened.");
+                }
+                choose.focus();
+              },
+            );
+          });
+          api.footer.append(cancel, choose);
+          return choose;
+        },
+        cancelByRejecting,
+      );
+    },
+
     pickDrive(req) {
       return show<{ infoUf2: string; currentUf2: Uint8Array }>(
         "Choose the bootloader drive",

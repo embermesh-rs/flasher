@@ -3,11 +3,14 @@ import type { BoardInfo, Chip } from "../wasm/types";
 import type { RoleId } from "../ui/state";
 import type { ManifestFile } from "./types";
 
-/** Boards em-web knows that the site never lists, whatever the manifest holds. */
-export const HIDDEN_BOARDS: readonly string[] = ["rak3112"];
+/**
+ * Boards em-web knows that the site never lists, whatever the manifest holds. The ABLabs LR2021
+ * carrier has no flash-map layout entry yet, so it stays out even though its chip has a driver.
+ */
+export const HIDDEN_BOARDS: readonly string[] = ["rak3112", "ablabs-xiao-nrf54l15-lr2021"];
 
-/** Chips the site has a device driver for. nRF54L15 joins when its driver is built. */
-export const CHIPS_WITH_DRIVER: readonly Chip[] = ["ESP32-S3", "nRF52840"];
+/** Chips the site has a device driver for. */
+export const CHIPS_WITH_DRIVER: readonly Chip[] = ["ESP32-S3", "nRF52840", "nRF54L15"];
 
 /** Boards shown in the picker: `boards()` minus the hidden ones and the chips without a driver. */
 export function listedBoards(all: readonly BoardInfo[]): BoardInfo[] {

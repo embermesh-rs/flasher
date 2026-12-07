@@ -77,6 +77,11 @@ export interface NrfDriver extends DeviceDriver {
   regionSha256(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, string>>;
 }
 
+/** The nRF54L15 driver (src/drivers/nrf54/driver.ts): identify gives the FICR id, null when locked. */
+export function isNrf54(d: DeviceDriver): boolean {
+  return d.board.chip === "nRF54L15";
+}
+
 export function isNrf(d: DeviceDriver): d is NrfDriver {
   return (
     d.board.chip === "nRF52840" &&
@@ -219,7 +224,12 @@ export async function takeBackup(
 ): Promise<SessionBackup> {
   const nrf = isNrf(d);
   const noId = (): OpError =>
-    new OpError("E_NO_DEVICE_ID", "The device did not give an id, so it cannot be backed up.");
+    new OpError(
+      "E_NO_DEVICE_ID",
+      isNrf54(d)
+        ? "The nRF54L15 did not give a device id: its debug access is locked, so it cannot be read or backed up. Recover is the only way in (it erases the chip)."
+        : "The device did not give an id, so it cannot be backed up.",
+    );
   // nRF52 learns its id from maint, which the read starts; elsewhere identify gives it.
   if (!nrf && id.deviceId === null) throw noId();
   const names = boardFileNames(d).filter((n) => n !== "app.bin" || d.caps.appReadable);

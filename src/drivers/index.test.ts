@@ -5,6 +5,7 @@ import * as em from "../wasm/em";
 import type { BoardInfo } from "../wasm/types";
 import { createDriver, DriverUnavailableError, NRF52_COMING, releaseTools } from "./index";
 import { Esp32s3 } from "./esp32s3";
+import { Nrf54 } from "./nrf54/driver";
 
 function board(chip: BoardInfo["chip"], name = "test-board"): BoardInfo {
   return {
@@ -79,10 +80,21 @@ describe("createDriver", () => {
     expect(seen[3]).toBe(opts);
   });
 
-  it("never makes a driver for nRF54L15", async () => {
-    await expect(createDriver(board("nRF54L15", "xiao-nrf54l15"), { em })).rejects.toBeInstanceOf(
-      DriverUnavailableError,
-    );
+  it("makes an Nrf54 for an nRF54L15 board, handing it the options, without opening anything", async () => {
+    const b = board("nRF54L15", "xiao-nrf54l15");
+    const getDevice = (): Promise<never> => Promise.reject(new Error("must not be called"));
+    const d = await createDriver(b, { em, nrf54: { getDevice } });
+    expect(d).toBeInstanceOf(Nrf54);
+    expect(d.board).toBe(b);
+    expect(d.caps).toEqual({ appReadable: true, eraseChip: true });
+  });
+
+  it("says so when the nRF54L15 driver module does not load", async () => {
+    const err = await createDriver(board("nRF54L15", "xiao-nrf54l15"), {
+      em,
+      loadNrf54: () => Promise.reject(new Error("chunk failed")),
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DriverUnavailableError);
   });
 });
 

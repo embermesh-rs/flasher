@@ -3,6 +3,7 @@ import type { Release, VerifiedImage } from "../catalog/manifest";
 import type { BoardInfo } from "../wasm/types";
 import { Esp32s3, type Esp32s3Options, type EspEm } from "./esp32s3";
 import type { Nrf52Em, Nrf52Tools } from "./nrf52/driver";
+import type { Nrf54Options } from "./nrf54/driver";
 import type { DeviceDriver } from "./types";
 
 /** The board has no usable driver in this build. The message is meant to be shown as is. */
@@ -55,6 +56,10 @@ export interface DriverDeps {
   esp?: Esp32s3Options;
   /** Options handed to the nRF52 driver's constructor. */
   nrf?: object;
+  /** Options handed to the nRF54L15 driver's constructor (tests inject a fake probe). */
+  nrf54?: Nrf54Options;
+  /** Loads the nRF54L15 driver module (its own lazy chunk, with DAPjs). */
+  loadNrf54?: () => Promise<typeof import("./nrf54/driver")>;
   /** Loads the nRF52 driver module. Defaults to `./nrf52/driver` when that file exists. */
   loadNrf52?: () => Promise<unknown>;
 }
@@ -83,7 +88,8 @@ function isConstructor(x: unknown): x is Nrf52Constructor {
 /**
  * Make the driver for a board. Nothing is opened yet: the first `identify` asks for the port.
  * nRF52840 without a driver module (or one that does not load or build) is a
- * `DriverUnavailableError` saying support is coming; nRF54L15 is never offered (see policy).
+ * `DriverUnavailableError` saying support is coming. nRF54L15 loads its driver lazily; a module
+ * that does not load is a `DriverUnavailableError` too.
  */
 export async function createDriver(board: BoardInfo, deps: DriverDeps): Promise<DeviceDriver> {
   switch (board.chip) {
@@ -103,7 +109,15 @@ export async function createDriver(board: BoardInfo, deps: DriverDeps): Promise<
         throw new DriverUnavailableError(NRF52_COMING, { cause: e });
       }
     }
-    case "nRF54L15":
-      throw new DriverUnavailableError(`${board.name} is not supported by this site.`);
+    case "nRF54L15": {
+      try {
+        const mod = await (deps.loadNrf54 ?? (() => import("./nrf54/driver")))();
+        return new mod.Nrf54(board, deps.nrf54 ?? {});
+      } catch (e) {
+        throw new DriverUnavailableError(`${board.name} could not be set up in this browser.`, {
+          cause: e,
+        });
+      }
+    }
   }
 }

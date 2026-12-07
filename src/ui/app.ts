@@ -455,7 +455,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       const nrfDriver = conn !== null && isNrf(conn.driver) ? conn.driver : null;
       const mine = conn?.identity.deviceId ?? nrfDriver?.deviceId ?? null;
       // nRF52 learns its id when the maint tool starts; the restore checks it then, before writing.
-      const later = nrfDriver !== null && mine === null;
+      // A locked nRF54L15 gives no id either: Recover checks it after the chip erase.
+      const locked54 = conn?.driver.board.chip === "nRF54L15" && mine === null;
+      const later = (nrfDriver !== null && mine === null) || locked54;
       const same =
         later || (device !== null && mine !== null && device.toUpperCase() === mine.toUpperCase());
       const full = parsed.files.has("full.bin");
@@ -466,7 +468,11 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         bk: {
           ...bk,
           from: later
-            ? `${device ?? "unknown"} (checked against the node when the maint tool starts)`
+            ? `${device ?? "unknown"} (${
+                locked54
+                  ? "checked against the chip after it is erased"
+                  : "checked against the node when the maint tool starts"
+              })`
             : (device ?? "unknown"),
           same,
           full,
