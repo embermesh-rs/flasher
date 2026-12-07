@@ -873,7 +873,7 @@ export class Nrf52 implements DeviceDriver {
 
       const drive = await ctx.ui.pickDrive({
         purpose:
-          "Open the drive that appeared on your computer (named like XIAO-BOOT). Choose that folder, then press Allow. The flasher only reads it, to confirm the board.",
+          "Open the drive that appeared on your computer (named like XIAO-BOOT). Choose that folder and press Allow, or choose its two files INFO_UF2.TXT and CURRENT.UF2. The flasher only reads them, to confirm the board.",
       });
       let info: BootInfo;
       let known: "match" | "unknown";

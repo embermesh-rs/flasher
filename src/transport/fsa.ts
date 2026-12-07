@@ -134,14 +134,19 @@ async function fileIn(dir: FileSystemDirectoryHandle, name: string): Promise<Fil
 }
 
 /**
- * Read INFO_UF2.TXT and CURRENT.UF2 from the bootloader drive. Directory picker first;
- * a multi-file input when the API is missing. Call only from a user gesture.
+ * Read INFO_UF2.TXT and CURRENT.UF2 from the bootloader drive. `folder` uses the directory
+ * picker (falling back to files when the API is missing); `files` asks for the two files with a
+ * multi-file input. Chrome refuses folders under its blocked paths ("This folder contains system
+ * files"), which includes where Linux mounts removable drives (/run/media, /media), so Linux users
+ * need `files`. Call only from a user gesture.
  */
-export async function pickDrive(): Promise<{ infoUf2: string; currentUf2: Uint8Array }> {
+export async function pickDrive(
+  mode: "folder" | "files" = "folder",
+): Promise<{ infoUf2: string; currentUf2: Uint8Array }> {
   const w = win();
   let info: File;
   let current: File;
-  if (w.showDirectoryPicker) {
+  if (mode === "folder" && w.showDirectoryPicker) {
     try {
       const dir = await w.showDirectoryPicker({ mode: "read" });
       info = await fileIn(dir, "INFO_UF2.TXT");
