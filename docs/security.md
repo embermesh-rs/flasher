@@ -1,0 +1,125 @@
+# Security: what the flasher protects and what it does not
+
+This page explains the trust model in plain words. Owners should read
+[What signing does and does not protect](#what-signing-does-and-does-not-protect) and
+[Backups hold your private key](#backups-hold-your-private-key). Maintainers also need
+[Revoking a release](#revoking-a-release).
+
+## How a firmware file is trusted
+
+Each EmberMesh release publishes a `manifest.json` and a `manifest.json.sig`. The manifest lists
+every file of the release with its size and SHA-256.
+
+1. **The signature.** `manifest.json.sig` is an Ed25519 signature over the bytes
+   `EMBERMESH-MANIFEST-1`, a zero byte, and then the exact bytes of `manifest.json`. The site has the
+   public keys that may sign manifests built into it (`src/config/keys.ts`, a set, so keys can be
+   rotated). A manifest that no pinned key signed is rejected. The signature file must be exactly 128
+   lowercase hex characters, with an optional newline.
+2. **The contents.** After the signature checks, the site parses the manifest. It rejects duplicate
+   JSON keys, a tag that is not the directory's tag, unsafe file paths, files over 64 MiB, and a
+   `prerelease` flag that disagrees with GitHub's. A file kind the site does not know is ignored.
+3. **Each file.** Before a file is written to a node, its size and SHA-256 must equal the manifest's.
+   The manifest, not the file name, says which board and role a file is for.
+4. **The OTA key.** ESP32-S3 `.ota` packages carry their own signature, made with a second key (the OTA
+   key). The manifest names it as `otaKey`, and it must equal the OTA public key pinned in
+   `src/config/keys.ts`. The page checks the package's signed header for your board and role before
+   it uses the app inside.
+5. **nRF52840 packages.** The DFU package must be an EmberMesh one for the right device type and
+   SoftDevice, and a bootloader package must carry the unlock revision. A bootloader update and the
+   wipe tool only ever come from a signed release, never from a local file.
+
+The checks run twice. At build time, `npm run fetch` and `npm run verify-firmware` (also inside the
+Docker build) check everything and fail on any difference, including a file the manifest does not
+list. In your browser, the page checks the signature and each file again. Nothing from a release is
+written to a node before both pass.
+
+The manifest key and the OTA key are different keys. The release workflow refuses to run if they are
+equal.
+
+## What signing does and does not protect
+
+Signing protects against:
+
+- a wrong or damaged file in the mirror;
+- someone swapping a firmware file in the mirror or in transit without the signing key;
+- a release that was not built and signed by the release workflow;
+- mistakes: a file for another board or role, a stale release.
+
+Signing does **not** protect against:
+
+- **A compromised site.** The checks run in JavaScript that the site itself serves. Someone who
+  controls the site (or its hosting or domain) can serve a page that skips the checks or pins their own
+  keys. The keys are in the page's code, so a bad page defeats signing. Only use the official address
+  and keep your browser up to date.
+- **A stolen signing key.** Anyone with the manifest key can sign a manifest the site accepts. Anyone
+  with the OTA key can sign a node update that nodes accept. The release workflow keeps both keys in a
+  protected environment, but there is no second signature.
+- **A bad release signed on purpose.** A signature says who signed it, not that the code is good.
+- **Someone with your node in hand.** A modified board can claim to be any board. The flasher's board
+  checks catch mistakes, not an attacker.
+- **Files you choose yourself.** An **Unverified** file (one from your computer) is not signed or
+  checked for who made it. The page checks that it fits your board and no more.
+- **Backups.** See below.
+
+The page also asks the browser for strict rules (a content security policy that allows only its own
+scripts, and no outside requests), but those too come from the site.
+
+## Backups hold your private key
+
+A backup holds the node's private key and its other secrets. Anyone who gets the key can pretend to
+be your node. On an ESP32-S3 that ran an observer, the backup also holds its WiFi password and MQTT
+password.
+
+- The page encrypts a backup by default and asks for a passphrase of at least 10 characters (counted
+  in Unicode characters, after NFC normalisation), typed twice.
+- Keep the passphrase apart from the file. If you lose it, the backup cannot be opened.
+- Never commit a backup to git or post one in an issue.
+- A file named `...-PLAINTEXT.tar` is not encrypted and not authenticated. Treat it as the key
+  itself.
+
+### Encryption details
+
+An encrypted backup is a `.embackup` file: a 48-byte header followed by the encrypted archive.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `EMBK` |
+| 4 | 1 | Version, 1 |
+| 5 | 1 | Key derivation, 1 (Argon2id) |
+| 6 | 2 | Reserved, 0 |
+| 8 | 4 | Argon2 memory in KiB, little endian |
+| 12 | 4 | Argon2 passes, little endian |
+| 16 | 4 | Argon2 lanes, little endian |
+| 20 | 16 | Salt |
+| 36 | 12 | AES-GCM IV |
+| 48 | rest | AES-256-GCM ciphertext followed by a 16-byte tag |
+
+- The key is 32 bytes of Argon2id (version 1.3) from the passphrase (NFC, UTF-8) and the salt, with
+  memory 64 MiB (`m=65536` KiB), 3 passes (`t=3`) and 1 lane (`p=1`).
+- The encryption is AES-256-GCM. The 48-byte header is the authenticated data, so changing the
+  header breaks the tag.
+- Every save draws a fresh random salt and IV.
+- On opening, the file is decrypted in full and the tag checked before anything inside is read. A
+  wrong passphrase and a changed file give the same error.
+- The reader refuses a version or key-derivation it does not know, non-zero reserved bytes, and
+  settings below the minimum above. It refuses settings over 256 MiB, 16 passes or 4 lanes. For
+  settings above the defaults but under those caps it asks you first, because a file could otherwise
+  make your browser use a lot of memory.
+- The command `cargo xtask backup-open` opens the same file (see the firmware repository's
+  `docs/flashing.md`).
+
+### Restore authenticity is not guaranteed
+
+A backup has no signature. The tag proves that the file is unchanged since it was sealed, and that
+whoever sealed it knew the passphrase. It does not prove who sealed it. Anyone who knows the
+passphrase can make a valid file with any contents, and a plain `.tar` can be edited by anyone. Restore
+only files that you made or that came to you from someone you trust, and only onto the node they were
+made for. The page says this when you restore an unencrypted file, and never marks one as verified.
+
+## Revoking a release
+
+To stop the site from offering a release, remove its tag from `firmware.json` and deploy a new build.
+The new build no longer contains that release, and the build fails if a stale release directory is
+left over. A removal does not reach a page that someone already has open or cached until they reload
+it. To stop trusting a signing key, remove it from `src/config/keys.ts`
+and deploy. See [maintaining.md](maintaining.md).

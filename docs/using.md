@@ -1,0 +1,360 @@
+# Using the EmberMesh web flasher
+
+For node owners. You can install EmberMesh, back up a node, restore a backup, erase a node's data,
+and (nRF52840 boards) update the bootloader. You need desktop Chrome or Edge and a USB data cable.
+
+Read [Before you start](#before-you-start) once. Then go to the section for what you want to do.
+
+## Before you start
+
+- Plug the node in directly. A cable that only charges will not work.
+- Close anything else that uses the node: serial monitors, other tabs of this site, other flashers.
+  Only one program can hold the node's port.
+- Keep the node plugged in until a run finishes. Never unplug it during a write.
+- Take a backup before you change a node that matters. A backup holds the node's identity (its
+  private key) and, on most boards, its contacts. See [Back up](#back-up).
+- Pick a release in the **Release** box at the top right. The badge next to it says **Manifest
+  signed** when the page has checked the release's signature. If it says **Manifest rejected**, do
+  not use that release. See [security.md](security.md).
+
+## Connect a node
+
+1. In **Connect a node**, search for your board (by name, maker or chip) and pick it.
+2. Choose **Connect**. The page reads the node and shows what it found: the node's ID, what firmware
+   it runs, the flash size. Nothing is written yet.
+3. Choose a tab: **Install**, **Back up**, **Restore**, **Erase**, and **Recover** (ESP32-S3 and
+   nRF54L15) or **Bootloader** (nRF52840).
+
+Every action starts with a dialog that shows what the page found and asks you to confirm. Read it:
+check that the ID is the node you mean.
+
+What the browser asks you to choose depends on the chip.
+
+### ESP32-S3 (XIAO ESP32-S3)
+
+One picker: **Choose port**. Choose the USB Serial/JTAG device. The page may ask once more after the
+node restarts.
+
+If the page cannot connect, hold the BOOT button while you plug the board in, then connect again.
+This is also what to do when the node runs other firmware that does not show this port.
+
+### nRF52840 (XIAO nRF52840, Heltec T1, LilyGo T-Echo, RAK3401)
+
+These boards have a bootloader that shows a USB drive. The page uses several pickers, one after the
+other. Each has a different job:
+
+| Picker | What to choose | Why |
+|---|---|---|
+| App port | The node's serial port (EmberMesh, or its bootloader). | The page sends the node a signal that restarts it into its bootloader. |
+| Bootloader port | The port of the bootloader, after the node restarted. | The page sends firmware over this port. |
+| Drive folder (**Choose drive**) | The folder of the UF2 drive that appeared (it holds `INFO_UF2.TXT` and `CURRENT.UF2`). The browser asks you to allow read access. | The page reads the bootloader's name and the node's app from it, and checks it is the board you picked. It only reads; nothing is written to the drive. |
+| Maint port | The port of the "EmberMesh maint tool". | To read or write data, the page puts a small tool called maint in place of the app for a minute. It then puts your app back. |
+
+Chrome remembers ports you have chosen, so on later runs some pickers do not appear.
+
+If the node runs other firmware, its port is not listed. Double-tap its reset button (on the Heltec
+T1, double-click the power button) so the bootloader drive appears, then choose the bootloader port.
+The same applies if no bootloader port shows up after the restart.
+
+On some boards the page cannot tell the bootloader port from the app port. It then asks "Is the board
+in its bootloader?". Answer yes only if the bootloader drive is showing.
+
+### nRF54L15 (XIAO nRF54L15)
+
+One picker: **Choose probe**. Choose the board's on-board debug probe (USB ID 2886:0066). The page
+talks to the chip through it over WebUSB. If a probe is already allowed, the picker is skipped.
+
+If the chip's debug access is locked, the page cannot read an ID. Back up and Install are refused.
+**Recover** (which erases the whole chip) is the only way in.
+
+## Install
+
+Puts a release on the node.
+
+1. Choose the **Install** tab.
+2. **Firmware**: leave it on **A signed EmberMesh release**.
+3. Choose a **Role**. Only roles that the release lists for your board appear.
+4. **Node data**:
+   - **Keep identity and contacts** leaves the node's identity, contacts and Bluetooth pairings
+     alone. This is the default.
+   - **Start fresh** gives the node a new identity and no contacts. It needs a backup from this
+     session (see below).
+5. Choose **Install** and confirm the dialogs.
+
+The page fetches the file from this site and checks its SHA-256 against the signed manifest before it
+writes anything.
+
+**A backup comes first.** The page refuses to install, and tells you to back up, when the node:
+
+- is not running EmberMesh (other firmware, or blank), or
+- is an nRF54L15 (always), or
+- is being installed with **Start fresh**, or
+- gets a file of your own (below).
+
+A backup taken earlier in the same browser tab counts. Reloading the page loses it.
+
+How it installs:
+
+- ESP32-S3: the app goes into the first app slot and the boot slot is reset. Identity and contacts
+  stay unless you chose **Start fresh**.
+- nRF52840: the file is sent to the bootloader over serial DFU, like a phone's BLE update.
+- nRF54L15: written over SWD and read back.
+
+### A file from my computer (unverified)
+
+Choose **A file from my computer** to install firmware that is not from a signed release, for example
+another firmware's UF2. **Unverified** means nobody has checked the file: it is not in a signed
+release, so the page cannot tell where it came from or whether it was changed. It can stop the node
+from working, erase its contacts or expose its keys.
+
+You must tick "I understand this file is not verified and I accept the risk", and the page asks
+again before it writes. The page still checks that the file fits your board and refuses it if it
+would write over the node's identity and contacts while you chose to keep them. Back up first. The
+accepted file types: an EmberMesh or other ESP32-S3 image, a UF2 for nRF52840, Intel HEX for
+nRF54L15.
+
+## Back up
+
+Reads the node and saves a file. Use it before anything risky.
+
+1. Choose the **Back up** tab.
+2. Leave **Encrypt the backup with a passphrase** ticked (recommended). Type a passphrase twice.
+3. Choose **Back up and save**. Confirm the dialog.
+4. When asked, choose where to save the file.
+
+The page reads everything twice and keeps the backup only if both reads match. When it is saved, the
+page shows the file name and its SHA-256. Copy the SHA-256 if you want to check the file later with
+`sha256sum <file>`.
+
+**Passphrase rules.** At least 10 characters, typed twice, both the same. Spaces and non-English
+characters are fine. If you lose the passphrase, the backup cannot be opened and nobody can recover it.
+
+**Without a passphrase** the file is a plain archive named `...-PLAINTEXT.tar`. Anyone who gets it
+gets the node's private key, and nothing proves the file was not changed. Store it like a password.
+
+The file is named `<board>-<last 6 digits of the node ID>-<UTC time>.embackup`.
+
+What a backup contains:
+
+- ESP32-S3: the whole flash (8 MB on the XIAO). On a node that ran an observer, this includes its
+  WiFi password.
+- nRF52840: the app, the Bluetooth bonds, `/lfs` (identity, settings) and, on the XIAO and T-Echo,
+  the external flash (contacts, channels).
+- nRF54L15: the whole app and data area.
+
+### How long it takes
+
+| Board | Time |
+|---|---|
+| ESP32-S3 | About 55 s for each read of the 8 MB flash, and it is read twice: about 2 minutes. |
+| nRF52840 | About 65 s. |
+| nRF54L15 | About 35 s. |
+
+Keep the node connected the whole time. The page shows a time estimate beside the button; for
+nRF52840 it shows "About 2 minutes".
+
+On an nRF52840, the node runs the maint tool during the backup and then gets its app back. If the
+last step fails, the page tells you the backup is saved and that you should reconnect the node and
+install firmware (or restore the backup).
+
+## Restore
+
+Puts a backup back on the node it came from.
+
+1. Choose the **Restore** tab.
+2. Choose **Choose a .embackup file**. If it is encrypted, type its passphrase and choose **Open the
+   backup**. The page shows what the file holds, which node it came from, and **Same node** or
+   **Another node**.
+3. Choose what to restore (ESP32-S3 and nRF54L15): **Everything** (the whole flash, as backed up)
+   or **Data only** (keeps the app that runs now).
+4. Choose **Restore** and confirm.
+
+Before it writes, the page takes a safety backup of the node as it is now and keeps it in the tab.
+That backup is lost when the tab closes. Save it if you want it: use **Back up** first.
+
+On an nRF52840, restore writes the data (external flash, bonds, then `/lfs`) and then puts an app
+back: the one already running, or, if the node has none, the one in the backup. If the node does not
+start, double-tap its reset button so the bootloader drive appears, then connect and restore.
+
+### Restore onto another node (clone an identity)
+
+A backup holds one node's identity. Restoring it onto a different node gives two nodes the same
+identity. Do not run both. The page shows **Another node** and refuses unless you tick "I mean to
+clone this identity". It then asks you to type `CLONE`. Use this to move an identity to a new board,
+and turn the old board off or erase it.
+
+The nRF52840 ID is only known once the maint tool runs, so the check happens then, before any
+write. Recover cannot clone: it only accepts a node's own backup.
+
+### What the file check means
+
+- An encrypted file shows that the passphrase was right and that the file is unchanged.
+- A plain `.tar` shows a warning. Its internal checksums cannot prove it was not edited. The page
+  asks you to confirm before it restores one.
+
+Neither kind is signed. A restore proves a file is intact, not that it came from you. See
+[security.md](security.md).
+
+## Erase
+
+A factory erase of the node's data. The node gets a new identity and forgets its contacts and paired
+phones. The app stays, so the node starts again straight away.
+
+1. Choose the **Erase** tab.
+2. Tick what to erase: **Bluetooth bonds**, **/lfs** (identity and settings), and **External
+   flash** (contacts and channels) where the board has it.
+3. Optional: tick **Also offer to save the safety backup as a file** and set a passphrase. The page
+   always takes a backup first and holds it in the tab. This keeps a copy on your computer.
+4. Type the last 4 characters of the node's ID, as shown, and choose **Erase node data**.
+5. Type `ERASE` in the last dialog.
+
+This cannot be undone without a backup.
+
+## Recover (ESP32-S3 and nRF54L15)
+
+For a node that will not start. Recover erases the whole chip and writes the node's own full backup
+back. It does not save what is on the node first.
+
+1. Choose the **Recover** tab.
+2. Choose the backup file (and passphrase). It must be this node's own backup and contain the whole
+   flash.
+3. Choose **Erase the chip and recover**. Type `RECOVER`.
+
+For an nRF54L15 whose debug access is locked, the ID cannot be read until the chip is erased. The
+page checks after the erase that the backup is this chip's, and writes it only then. If it is not,
+the chip stays blank and nothing is written.
+
+Recover refuses if the chip's erase protection is on.
+
+For an nRF52840 that will not start, use **Restore** from the bootloader instead (see above).
+
+## Update the bootloader (nRF52840)
+
+The **Bootloader** tab replaces the board's bootloader with OTAFIX. With it, a failed Bluetooth
+update falls back to the bootloader and does not leave the node unreachable. The tab shows the
+**Installed** and **Pinned** bootloader. If the node already runs the pinned version or newer, the
+page says there is nothing to do. If the release has no OTAFIX package for your bootloader, the tab
+says so.
+
+**This wipes the node.** OTAFIX needs a full erase after the bootloader goes in. Bonds, `/lfs` and
+external flash are cleared. The page takes a backup first and will not start without one.
+
+**Keep the node on USB power until it finishes. Never unplug it.** If power is lost while the
+bootloader is being written, the node needs an SWD debug probe to recover.
+
+Steps the page runs:
+
+1. Checks the bootloader's Board-ID, the installed version and the SoftDevice against the package.
+2. Backs up the whole node (kept in the tab, saved as a file if you ask).
+3. Asks you to confirm the node is on USB power.
+4. Sends the updater. The new bootloader starts.
+5. Asks you to choose the bootloader drive again. It must report the new version.
+6. Checks it is still the same board, sends the wipe tool and checks every data area is blank.
+7. Writes your identity and contacts back, if you chose that.
+8. Installs the app, or, with **No firmware**, sends the wipe tool again.
+
+Your choices:
+
+- **Also download the backup as a file**: on by default. It is the only way back if you close the
+  tab. It is required when you start fresh.
+- **After the wipe**: **Put my identity and contacts back** (from the backup in step 2) or **Start
+  fresh**.
+- **Then install**: a role, or **No firmware**. With **No firmware** the node ends blank in its
+  bootloader: the drive shows and it runs nothing until you install firmware. Use it to hand a board
+  on or to start clean with another firmware.
+
+### The wipe .uf2
+
+If the release has one for your board, the tab offers **Download ...WIPE-identity-and-contacts.uf2**.
+Dropping this file on the node's bootloader drive erases the node with no browser involved.
+
+**Back up first. The wipe file erases the node's identity and contacts as soon as it runs.** Check the
+file name and your board before you copy it to a drive. Do not use it on a node you have not backed
+up.
+
+## If you closed the page in the middle of a run
+
+When you load the page after a run did not finish, a red banner shows at the top: "A restore on
+&lt;board&gt; did not finish". It names the step that was running. The banner only appears in the
+browser tab session that was running (a reload keeps it; a new browser session does not).
+
+What to do:
+
+1. Plug the node in and choose **Connect**. The page reads what state it is in.
+2. If it did not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840:
+   double-tap reset).
+3. Use **Recover** (ESP32-S3) or **Restore** (nRF52840) with your backup file, or **Install** to put
+   firmware back.
+
+If the node shows as running the maint tool ("a backup was interrupted"), connect, then finish the
+restore or install an app.
+
+A backup held only in a tab is gone once the tab closes. Keep your saved backup file. If the banner
+says a backup did not finish, nothing on the node was changed: connect and run it again.
+
+Press **Stop after this step** in the run panel to stop a run. It stops between steps, not in the
+middle of one.
+
+## Troubleshooting
+
+The page shows an error code in parentheses at the end of a message, for example `(E_DECRYPT)`. Quote
+it when you ask for help.
+
+**"Use Chrome or Edge on desktop".** Your browser has no Web Serial. Use desktop Chrome or Edge.
+
+**No port is listed.** The node may run firmware that does not show up here, or the cable has no
+data lines. On an ESP32-S3, hold BOOT while you plug it in. On an nRF52840, double-tap reset so the
+bootloader drive appears.
+
+**Double-tap reset.** Press the reset button twice quickly. The Heltec T1 uses a double-click of the
+power button. The bootloader drive appears. This is how you reach a board that runs other firmware or
+does not start.
+
+**"Could not open the serial port" / port busy.** Another tab or program holds the port. Close serial
+monitors, other tabs of this site, other flasher pages and any tool such as `cargo xtask` or
+`espflash`. Then try again. For an nRF54L15 the message names the probe: close nRF Connect, probe-rs
+and other flasher tabs.
+
+**Linux: no permission to open the port.** Add yourself to the group that owns serial ports, then log
+out and in again:
+
+```sh
+sudo usermod -aG dialout $USER
+```
+
+The group is `dialout` on Debian and Ubuntu; other distributions use another name, such as `uucp`
+(unverified).
+
+**Linux: the nRF54L15 probe is not allowed.** The browser needs permission to open the probe's USB
+device. The firmware repository does not ship a udev rules file for it (there is no
+`69-embermesh-probes.rules`). A rule like this is a common way to give a logged-in user access
+(unverified; save it as `/etc/udev/rules.d/69-embermesh-probes.rules`, then run
+`sudo udevadm control --reload && sudo udevadm trigger`, and replug the board):
+
+```text
+SUBSYSTEM=="usb", ATTR{idVendor}=="2886", ATTR{idProduct}=="0066", MODE="0660", TAG+="uaccess"
+```
+
+**Linux: the bootloader drive does not show in the folder picker.** The drive must be mounted. Open it
+in your file manager first, then choose its folder.
+
+**Windows.** The serial ports of these boards should work with the drivers that Windows installs
+itself (unverified). If the nRF54L15 probe cannot be opened, another driver may have claimed it. Close
+other tools that use the probe and replug the board.
+
+**"This backup is for X, not Y".** The backup is for another board model. Pick the board it came
+from.
+
+**"Wrong passphrase, or the file is damaged" (`E_DECRYPT`).** Check the passphrase. A wrong passphrase
+and a changed file give the same message.
+
+**"The passphrase needs at least 10 characters" / "do not match".** See the passphrase rules above.
+
+**"Back up this device first" (`E_NO_BACKUP`).** Take a backup in this tab, then retry. The backups in
+the tab may be of another node with the same firmware.
+
+**The page says the maint tool is running.** An earlier run stopped half-way. Connect and finish the
+restore, or install an app.
+
+**The node does not transmit after install.** A new node needs a radio preset before it sends. See
+"After flashing" in the firmware repository's `docs/flashing.md`.
