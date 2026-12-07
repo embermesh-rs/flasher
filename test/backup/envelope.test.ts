@@ -1,16 +1,26 @@
 import { argon2id } from "hash-wasm";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  aboveDefaults,
   BackupError,
   CAP_M_KIB,
   checkNewPassphrase,
-  open,
+  open as open0,
   passphraseLength,
-  seal,
+  seal as seal0,
+  V1_M_KIB,
+  type EnvelopeCodec,
 } from "../../src/backup/envelope";
+import { argon2idRaw } from "../../src/backup/kdf-core";
 import { fakeEm } from "./fake-em";
 
 const em = fakeEm();
+const yes = (): Promise<boolean> => Promise.resolve(true);
+// Node has no Worker; the worker path is covered in kdf.test.ts.
+const seal = (c: EnvelopeCodec, pt: Uint8Array, pw: string) =>
+  seal0(c, pt, pw, { kdf: argon2idRaw });
+const open = (c: EnvelopeCodec, f: Uint8Array, pw: string) =>
+  open0(c, f, pw, { kdf: argon2idRaw, confirmParams: yes });
 const PASS = "correct horse battery";
 const PT = new TextEncoder().encode("tar bytes go here, private keys and all");
 
@@ -264,5 +274,59 @@ describe("passphrase rules", () => {
     expect(() => {
       checkNewPassphrase("é-0123456789", "é-0123456789");
     }).not.toThrow();
+  });
+});
+
+describe("above-default parameters", () => {
+  it("aboveDefaults flags anything over m=65536, t=3, p=1", () => {
+    expect(aboveDefaults(V1_M_KIB, 3, 1)).toBe(false);
+    expect(aboveDefaults(V1_M_KIB + 1, 3, 1)).toBe(true);
+    expect(aboveDefaults(V1_M_KIB, 4, 1)).toBe(true);
+    expect(aboveDefaults(V1_M_KIB, 3, 2)).toBe(true);
+  });
+  it("asks before running the KDF, with the header's numbers", async () => {
+    const f = patched((b) => {
+      setU32(b, 12, 5);
+    });
+    const ask = vi.fn(yes);
+    const kdf = vi.fn(argon2idRaw);
+    await expect(open0(em, f, PASS, { kdf, confirmParams: ask })).rejects.toMatchObject({
+      code: "E_DECRYPT",
+    });
+    expect(ask).toHaveBeenCalledExactlyOnceWith({ mKib: V1_M_KIB, t: 5, p: 1 });
+    expect(kdf).toHaveBeenCalledOnce();
+  });
+  it("does not run the KDF when declined, or when there is no hook", async () => {
+    const f = patched((b) => {
+      setU32(b, 12, 5);
+    });
+    const kdf = vi.fn(argon2idRaw);
+    const no = (): Promise<boolean> => Promise.resolve(false);
+    expect(await codeOf(open0(em, f, PASS, { kdf, confirmParams: no }))).toBe("E_KDF_DECLINED");
+    expect(await codeOf(open0(em, f, PASS, { kdf }))).toBe("E_KDF_DECLINED");
+    expect(kdf).not.toHaveBeenCalled();
+  });
+  it("never asks for a default-parameter file", async () => {
+    const ask = vi.fn(yes);
+    expect(await open0(em, sealed, PASS, { kdf: argon2idRaw, confirmParams: ask })).toEqual(PT);
+    expect(ask).not.toHaveBeenCalled();
+  });
+  it("maps a failing KDF to E_KDF_FAILED", async () => {
+    const kdf = (): Promise<Uint8Array> => Promise.reject(new Error("oom"));
+    expect(await codeOf(open0(em, sealed, PASS, { kdf }))).toBe("E_KDF_FAILED");
+  });
+});
+
+describe("zeroing", () => {
+  it("zeroes the password and derived key bytes it hands out", async () => {
+    let seen: { password: Uint8Array; raw: Uint8Array } | undefined;
+    const kdf = async (i: Parameters<typeof argon2idRaw>[0]): Promise<Uint8Array> => {
+      const raw = await argon2idRaw(i);
+      seen = { password: i.password, raw };
+      return raw;
+    };
+    await seal0(em, PT, PASS, { kdf });
+    expect(seen?.password.every((b) => b === 0)).toBe(true);
+    expect(seen?.raw.every((b) => b === 0)).toBe(true);
   });
 });

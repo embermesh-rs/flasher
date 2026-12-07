@@ -5,9 +5,36 @@ TLS (and so the HSTS header being meaningful) comes from the reverse proxy in fr
 
 ## Build
 
-From the repo root (run `npm run fetch` first to mirror firmware into `public/firmware/`; the image also works with none):
+The image contains only firmware that `scripts/verify-firmware.mjs` re-verified inside the build.
+Firmware never comes in through `COPY . .`: `public/firmware` is in `.dockerignore`. It enters through
+a dedicated named build context, `firmware`, which `Dockerfile` declares as an empty stage
+(`FROM scratch AS firmware`) and copies to `public/firmware/` before verifying.
+
+Without firmware (empty catalog; this is also what CI and `docker build` on a fresh checkout give):
 
     docker build -f deploy/Dockerfile -t embermesh-flasher:dev .
+
+With firmware (the deploy workflow, on a clean runner, in this order):
+
+    npm ci --ignore-scripts
+    npm run fetch                      # verifies against src/config/keys.ts, writes public/firmware
+                                       # and src/generated/releases.ts
+    docker build -f deploy/Dockerfile -t embermesh-flasher:dev \
+      --build-context firmware=public/firmware .
+
+`node scripts/verify-firmware.mjs` then runs before `vite build` and fails the build unless, for every
+`<tag>/`: the manifest signature verifies against the keys pinned in `src/config/keys.ts` (it has no
+override flags), the manifest tag equals the directory, every listed file has the listed size and
+sha256, nothing unlisted is present (symlinks included), and the tags equal those in
+`src/generated/releases.ts`. Firmware with the placeholder keys always fails.
+
+`fetch-firmware.mjs` and `update-em-web.mjs` accept `--allow-placeholder`, `--pubkey-hex` and
+`--ota-key-hex` for local tests only. They refuse them when `CI` is set or inside the Docker build, and
+every run prints the keys it verified against.
+
+Use fresh runners (or `--no-cache`) for deploy builds: BuildKit may reuse an earlier build's cached
+layers when the repo files are identical and the `firmware` context is omitted.
+`npm ci` runs with `--ignore-scripts`; none of the dependencies needs an install script.
 
 ## Run locally
 

@@ -8,10 +8,12 @@ import {
   timestamp,
 } from "../../src/backup/archive";
 import { BackupError } from "../../src/backup/envelope";
+import { argon2idRaw } from "../../src/backup/kdf-core";
 import type { BackupFileName } from "../../src/wasm/types";
 import { fakeEm } from "./fake-em";
 
 const em = fakeEm();
+const O = { kdf: argon2idRaw };
 const files = new Map<BackupFileName, Uint8Array>([
   ["lfs.bin", new Uint8Array([1, 2, 3])],
   ["bond.bin", new Uint8Array([4, 5])],
@@ -36,16 +38,20 @@ describe("naming", () => {
 
 describe("buildBackup/parseBackup", () => {
   it("encrypted round trip", async () => {
-    const b = await buildBackup(em, {
-      board: "b",
-      deviceId: "AABBCCDDEEFF",
-      files,
-      passphrase: "a long passphrase",
-      when: WHEN,
-    });
+    const b = await buildBackup(
+      em,
+      {
+        board: "b",
+        deviceId: "AABBCCDDEEFF",
+        files,
+        passphrase: "a long passphrase",
+        when: WHEN,
+      },
+      O,
+    );
     expect(b.unencrypted).toBe(false);
     expect(b.name).toBe("b-ddeeff-20261207T090503Z.embackup");
-    const p = await parseBackup(em, "b", b.bytes, "a long passphrase");
+    const p = await parseBackup(em, "b", b.bytes, "a long passphrase", O);
     expect(p.unencrypted).toBe(false);
     expect(p.warning).toBeNull();
     expect(p.files.get("lfs.bin")).toEqual(new Uint8Array([1, 2, 3]));
@@ -75,19 +81,23 @@ describe("buildBackup/parseBackup", () => {
   });
 
   it("encrypted input without a passphrase, wrong passphrase, wrong board", async () => {
-    const b = await buildBackup(em, {
-      board: "b",
-      deviceId: null,
-      files,
-      passphrase: "a long passphrase",
-    });
+    const b = await buildBackup(
+      em,
+      {
+        board: "b",
+        deviceId: null,
+        files,
+        passphrase: "a long passphrase",
+      },
+      O,
+    );
     await expect(parseBackup(em, "b", b.bytes, null)).rejects.toMatchObject({
       code: "E_PASSPHRASE_REQUIRED",
     });
-    await expect(parseBackup(em, "b", b.bytes, "another long one")).rejects.toMatchObject({
+    await expect(parseBackup(em, "b", b.bytes, "another long one", O)).rejects.toMatchObject({
       code: "E_DECRYPT",
     });
-    await expect(parseBackup(em, "other", b.bytes, "a long passphrase")).rejects.toMatchObject({
+    await expect(parseBackup(em, "other", b.bytes, "a long passphrase", O)).rejects.toMatchObject({
       code: "E_ARCHIVE",
     });
   });
@@ -101,7 +111,23 @@ describe("buildBackup/parseBackup", () => {
 
   it("seals with a short passphrase refused", async () => {
     await expect(
-      buildBackup(em, { board: "b", deviceId: null, files, passphrase: "short" }),
+      buildBackup(em, { board: "b", deviceId: null, files, passphrase: "short" }, O),
     ).rejects.toMatchObject({ code: "E_PASSPHRASE_SHORT" });
+  });
+
+  it("zeroes the tar copy when seal throws", async () => {
+    let tar: Uint8Array | undefined;
+    const spy = {
+      ...em,
+      packArchive(board: string, f: Record<string, Uint8Array>) {
+        tar = em.packArchive(board, f);
+        return tar;
+      },
+    };
+    await expect(
+      buildBackup(spy, { board: "b", deviceId: null, files, passphrase: "short" }, O),
+    ).rejects.toMatchObject({ code: "E_PASSPHRASE_SHORT" });
+    expect(tar?.length).toBeGreaterThan(0);
+    expect(tar?.every((b) => b === 0)).toBe(true);
   });
 });
