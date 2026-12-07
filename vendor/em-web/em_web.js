@@ -417,7 +417,9 @@ export function maintWriteArgs(r, offset, sector) {
 
 /**
  * Packs a backup: `files` maps file names (`board.txt` and the board's files) to bytes. Adds
- * `.crc`, and checks names, sizes and `board.txt`.
+ * `.crc`, and checks names, sizes and `board.txt`. The copies of the files and the tar held in
+ * this module's memory are zeroed before they are freed; a buffer that cannot be allocated
+ * throws `E_NO_MEMORY`.
  * @param {string} board
  * @param {Record<string, Uint8Array>} files
  * @returns {Uint8Array}
@@ -426,12 +428,10 @@ export function packArchive(board, files) {
     const ptr0 = passStringToWasm0(board, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.packArchive(ptr0, len0, files);
-    if (ret[3]) {
-        throw takeFromExternrefTable0(ret[2]);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
     }
-    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-    return v2;
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**
@@ -450,7 +450,28 @@ export function parseBootInfo(text) {
 }
 
 /**
- * Reads and checks a backup archive (a ustar tar) for the board.
+ * The 64 signature bytes in the text of a `.sig` file (what `cargo xtask sign-manifest`
+ * writes): exactly 128 lowercase hex digits and at most one final `\n`. Throws `E_SIG` on
+ * anything else.
+ * @param {string} text
+ * @returns {Uint8Array}
+ */
+export function parseManifestSig(text) {
+    const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.parseManifestSig(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * Reads and checks a backup archive (a ustar tar) for the board. The tar is taken by value
+ * and zeroed before it is freed, so the files (private keys) do not stay in this module's
+ * memory.
  * @param {string} board
  * @param {Uint8Array} tar
  * @returns {{ meta: BackupMeta; files: Record<string, Uint8Array> }}
