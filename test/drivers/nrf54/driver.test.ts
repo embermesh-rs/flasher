@@ -429,16 +429,41 @@ describe("eraseChip", () => {
 });
 
 describe("reset", () => {
-  it("releases debug, requests a system reset and lets go of the probe", async () => {
+  it("requests a system reset while still halted, then releases debug and the probe", async () => {
     const { t, probe, d } = make();
     const c = makeCtx();
-    await d.read(["bond.bin"], c);
+    await d.writeData([{ file: "bond.bin", data: pattern(0x4000, 5) }], c);
     expect(t.halted).toBe(true);
     await d.reset(c);
     expect(t.halted).toBe(false);
-    expect(t.log.dhcsrWrites).toEqual([0xa05f_0003, 0xa05f_0000]);
+    // The old image must not run between the RRAM writes and the reset.
+    expect(t.log.debugEvents).toEqual(["dhcsr:a05f0003", "sysreset", "dhcsr:a05f0000"]);
     expect(t.log.sysResets).toBe(1);
     expect(probe.opened).toBe(false);
+  });
+
+  it("resets a running core without halting it first", async () => {
+    const { t, d } = make();
+    await d.reset(makeCtx());
+    expect(t.log.debugEvents).toEqual(["sysreset", "dhcsr:a05f0000"]);
+  });
+
+  it("times out when the core never shows a reset", async () => {
+    const t = new FakeTarget();
+    const probe = new FakeProbe(t);
+    const d = new Nrf54(board, {
+      getDevice: () => Promise.resolve(probe),
+      timing: { pollMs: 1, eraseAllTimeoutMs: 50, busPolls: 5 },
+      sleep: () => Promise.resolve(),
+    });
+    // AIRCR writes that do nothing: S_RESET_ST never sets.
+    const writeMem = t.writeMem.bind(t);
+    t.writeMem = (a, v) => {
+      if (a !== 0xe000_ed0c) writeMem(a, v);
+    };
+    const e = await rejects(d.reset(makeCtx()));
+    expect(e.code).toBe("NRF54_TIMEOUT");
+    expect(t.log.dhcsrWrites).toEqual([]);
   });
 
   it("tolerates an unacknowledged reset write when the debug port still answers", async () => {
@@ -457,5 +482,18 @@ describe("reset", () => {
     const { d } = make(t);
     await d.reset(makeCtx());
     expect(t.log.ctrlResets).toEqual([2, 0]);
+  });
+});
+
+describe("SWD errors", () => {
+  it("names a FAULT as a refused debug access", async () => {
+    const { t, d } = make();
+    const c = makeCtx();
+    await d.identify(c);
+    t.locked = true;
+    const e = await rejects(d.read(["bond.bin"], c));
+    expect(e.code).toBe("NRF54_READ_FAILED");
+    expect(e.message).toMatch(/SWD FAULT/);
+    expect(e.message).not.toMatch(/Clearing/);
   });
 });

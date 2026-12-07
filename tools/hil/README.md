@@ -45,6 +45,21 @@ the run, which the runner pins in its own Vite SSR loader in place of the site's
 instead (UF2 only, as in the site). Every chooser the user would see is logged as `PICKER` (port,
 drive, save, open) and counted at the end.
 
+## nRF54L15
+
+```sh
+EM_HIL_PASSPHRASE='at least 10 chars' \
+node tools/hil/run.mjs <op> --probe <probe USB serial> --board xiao-nrf54l15 [options]
+```
+
+`--probe` replaces `--port`: `navigator.usb` (`usb.mjs`, on node-usb) lists and opens only the
+CMSIS-DAP probe with this serial, so no other probe on the bench can be touched. `flash` takes the
+Intel HEX (served as a bench release; `--backup-first` takes the session backup the op requires).
+`backup-open --archive <file> --out <dir>` decrypts an `.embackup` with the site's code, for
+comparing with `cargo xtask backup`. `ctrl-ap` only reads the CTRL-AP. The node's log is on the
+probe's CDC port (`...CMSIS-DAP_<serial>-if02`); it can show a reset's boot lines several seconds
+after the run ends.
+
 ## Files
 
 - `shim.mjs`: `ShimPort` (Web Serial semantics: `open({baudRate})`, `readable`/`writable`,
@@ -52,6 +67,8 @@ drive, save, open) and counted at the end.
   `getPorts()`/`requestPort()` return only the by-id path given. It replaces the port object when
   the device node re-enumerates (disconnect on the old, connect for the new), as Chrome does.
   `BoardSerial` is the nRF52840 `navigator.serial` (one board by USB serial, Chrome-like grants).
+- `usb.mjs`: `ProbeUsb`, the nRF54L15 `navigator.usb` (one probe by USB serial, Chrome-like
+  grants; `EM_HIL_USBTRACE` keeps the last transfers' sizes and command bytes, no payload).
 - `drive.mjs`: the bootloader drive reader behind `pickDrive`.
 - `bench-release.mjs`: the bench-signed release for the maint tool and flash images.
 - `userport.mjs`: the prompt answerer. `run.mjs`: the runner.
