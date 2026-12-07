@@ -97,6 +97,18 @@ describe("journalNotice", () => {
       code: "E_OTAFIX_PAUSED",
     });
   });
+  it("a SoftDevice mismatch is refused in plain words, without the code", () => {
+    const d = describeError(
+      new OpError(
+        "E_BOOTLOADER",
+        "This board's SoftDevice (S140 version 6.1.1) doesn't match the OTAFIX build (S140 7.3.0); updating would leave it unbootable. (E_OTAFIX_SD)",
+      ),
+    );
+    expect(d.kind).toBe("failed");
+    expect(d.text).toBe(
+      "This board's SoftDevice (S140 version 6.1.1) doesn't match the OTAFIX build (S140 7.3.0); updating would leave it unbootable.",
+    );
+  });
   it("says a backup changed nothing", () => {
     const n = journalNotice({ op: "backup", board: "x", step: "read" });
     expect(n.body).toMatch(/nothing on it was changed/);

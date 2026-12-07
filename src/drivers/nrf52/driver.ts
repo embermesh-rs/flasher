@@ -1020,6 +1020,9 @@ export class Nrf52 implements DeviceDriver {
         { label: "Bootloader", value: info.version },
       ];
       if (info.model !== "") facts.push({ label: "Model", value: info.model });
+      if (info.softdevice != null && info.softdevice !== "") {
+        facts.push({ label: "SoftDevice", value: info.softdevice });
+      }
       facts.push({
         label: "Board-ID",
         value: known === "match" ? info.boardId : `${info.boardId} (not one known for this board)`,
