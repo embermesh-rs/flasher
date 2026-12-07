@@ -4,7 +4,8 @@
 // re-enumerates (disconnect on the old one, connect on navigator.serial for the new one), as in
 // Chrome.
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { SerialPort as NodeSerialPort } from "serialport";
@@ -75,10 +76,18 @@ export class ShimPort extends EventTarget {
   /** Bytes moved, for the run summary. */
   stats = { rx: 0, tx: 0, opens: 0 };
 
-  constructor(path, id) {
+  #info;
+
+  /** `info`: the USB ids getInfo() reports (default: Espressif USB-Serial/JTAG). */
+  constructor(path, id, info = { usbVendorId: 0x303a, usbProductId: 0x1001 }) {
     super();
     this.#path = path;
     this.#id = id;
+    this.#info = info;
+  }
+
+  get path() {
+    return this.#path;
   }
 
   get nodeId() {
@@ -94,8 +103,8 @@ export class ShimPort extends EventTarget {
     return !this.#gone;
   }
   getInfo() {
-    // Only Espressif USB-Serial/JTAG is ever offered (checked in FakeSerial).
-    return { usbVendorId: 0x303a, usbProductId: 0x1001 };
+    // As in Chrome: vendor and product id only (no serial number).
+    return { ...this.#info };
   }
 
   /** Called by FakeSerial when the device node vanished. */
@@ -281,4 +290,173 @@ export function installFakeSerial(path) {
   const serial = new FakeSerial(path);
   Object.defineProperty(globalThis.navigator, "serial", { value: serial, configurable: true });
   return serial;
+}
+
+// ---------------------------------------------------------------------------------------------
+// One board by its USB serial number (nRF52: app, bootloader and maint ports in turn).
+
+const SERIAL_DIR = "/dev/serial/by-id";
+const USB_SERIAL = /^[0-9A-F]{16}$/;
+
+/** The serial in a by-id name `usb-<vendor>_<product>_<S>-ifNN` (xtask's port_serial rule). */
+export function portSerial(name) {
+  const cut = name.lastIndexOf("-if");
+  if (!name.startsWith("usb-") || cut < 0) return null;
+  const head = name.slice(4, cut);
+  const s = head.slice(head.lastIndexOf("_") + 1);
+  return USB_SERIAL.test(s) ? s : null;
+}
+
+/** USB vendor, product and serial of a tty, from sysfs (the interface's parent is the device). */
+export function usbOfTty(path) {
+  const tty = basename(realpathSync(path));
+  // path.join would fold "device/.." away before the link is followed: resolve, then go up.
+  const dev = dirname(realpathSync(join("/sys/class/tty", tty, "device")));
+  const rd = (f) => readFileSync(join(dev, f), "utf8").trim();
+  return {
+    usbVendorId: Number.parseInt(rd("idVendor"), 16),
+    usbProductId: Number.parseInt(rd("idProduct"), 16),
+    serialNumber: rd("serial"),
+  };
+}
+
+/**
+ * navigator.serial for one board, chosen by its USB serial number. Only by-id entries whose
+ * serial is that number (and whose sysfs serial agrees) are ever seen, so no other board's port
+ * can be returned. Permissions work as in Chrome: getPorts() lists only ports granted through
+ * requestPort(); a grant is per USB device (vendor, product, serial), so it survives a
+ * re-enumeration of the same device but not a change of product id (app, bootloader, maint);
+ * "connect" fires only for granted ports.
+ */
+export class BoardSerial extends EventTarget {
+  #serial;
+  #log;
+  /** by-id name -> { id, port, key } */
+  #ports = new Map();
+  #timer = null;
+  /** Granted USB devices, "vid:pid:serial". */
+  grants;
+  /** Log of enumeration events: {t, event, name, usb}. */
+  events = [];
+
+  /**
+   * @param {string} serial the board's USB serial (16 upper-case hex digits)
+   * @param {{ log: (l: string) => void, grants?: string[] }} o
+   */
+  constructor(serial, { log, grants = [] }) {
+    super();
+    if (!USB_SERIAL.test(serial)) {
+      throw new Error("shim: the USB serial must be 16 upper-case hex digits");
+    }
+    this.#serial = serial;
+    this.#log = log;
+    this.grants = new Set(grants);
+    this.#poll();
+    this.#timer = setInterval(() => this.#poll(), POLL_MS);
+    this.#timer.unref();
+  }
+
+  #names() {
+    let all;
+    try {
+      all = readdirSync(SERIAL_DIR);
+    } catch {
+      return [];
+    }
+    return all.filter((n) => portSerial(n) === this.#serial).sort();
+  }
+
+  #poll() {
+    const seen = new Set();
+    for (const name of this.#names()) {
+      const path = join(SERIAL_DIR, name);
+      const id = existsSync(path) ? nodeId(path) : null;
+      if (id === null) continue;
+      seen.add(name);
+      const cur = this.#ports.get(name);
+      if (cur && cur.id === id) continue;
+      if (cur) this.#gone(name, cur);
+      let usb;
+      try {
+        usb = usbOfTty(path);
+      } catch {
+        seen.delete(name);
+        continue; // half-enumerated; next poll
+      }
+      // A by-id name that claims this serial while sysfs disagrees is never offered.
+      if (usb.serialNumber !== this.#serial) continue;
+      const key = `${usb.usbVendorId.toString(16)}:${usb.usbProductId.toString(16)}:${usb.serialNumber}`;
+      const port = new ShimPort(path, id, {
+        usbVendorId: usb.usbVendorId,
+        usbProductId: usb.usbProductId,
+      });
+      this.#ports.set(name, { id, port, key });
+      this.events.push({ t: Date.now(), event: "connect", name, usb: key });
+      const granted = this.grants.has(key);
+      this.#log(`usb: connect ${name} (${key})${granted ? " [granted]" : ""}`);
+      if (granted) {
+        queueMicrotask(() => {
+          this.dispatchEvent(new PortConnectEvent(port));
+        });
+      }
+    }
+    for (const [name, cur] of this.#ports) if (!seen.has(name)) this.#gone(name, cur);
+  }
+
+  #gone(name, cur) {
+    this.#ports.delete(name);
+    this.events.push({ t: Date.now(), event: "disconnect", name, usb: cur.key });
+    this.#log(`usb: disconnect ${name}`);
+    cur.port._markGone();
+  }
+
+  async getPorts() {
+    this.#poll();
+    return [...this.#ports.values()].filter((p) => this.grants.has(p.key)).map((p) => p.port);
+  }
+
+  /**
+   * The Chrome port chooser, answered by the bench: this board's port matching the filters (the
+   * -if00 interface first), waited for up to 30 s. Picking grants the device.
+   */
+  async requestPort(options) {
+    const filters = options?.filters ?? [];
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      this.#poll();
+      const c = [...this.#ports.entries()]
+        .filter(([, p]) => {
+          const i = p.port.getInfo();
+          return (
+            filters.length === 0 ||
+            filters.some(
+              (f) =>
+                (f.usbVendorId === undefined || f.usbVendorId === i.usbVendorId) &&
+                (f.usbProductId === undefined || f.usbProductId === i.usbProductId),
+            )
+          );
+        })
+        .sort(([a], [b]) => Number(b.endsWith("-if00")) - Number(a.endsWith("-if00")));
+      const pick = c[0];
+      if (pick) {
+        const [name, p] = pick;
+        this.grants.add(p.key);
+        this.#log(`usb: chooser -> ${name} (${p.key}) granted`);
+        return p.port;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw domError("NotFoundError", "No port selected by the user.");
+  }
+
+  dispose() {
+    clearInterval(this.#timer);
+  }
+}
+
+/** Install `navigator.serial` for the board with this USB serial. */
+export function installBoardSerial(serial, o) {
+  const s = new BoardSerial(serial, o);
+  Object.defineProperty(globalThis.navigator, "serial", { value: s, configurable: true });
+  return s;
 }

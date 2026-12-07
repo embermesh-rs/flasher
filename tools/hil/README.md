@@ -3,7 +3,7 @@
 This is a bench tool, not part of the site. It has its own `package.json` so that `serialport`
 never enters the site's dependencies. Nothing under `src/` imports it.
 
-It runs the flasher's own TypeScript (the ESP32-S3 driver `src/drivers/esp32s3.ts`, the ops in
+It runs the flasher's own TypeScript (the ESP32-S3 and nRF52840 drivers in `src/drivers/`, the ops in
 `src/ops/`, and the vendored em-web wasm) in Node, through Vite's SSR loader, against a real board
 over a Web Serial shim. Chrome's port pickers cannot be automated, so this covers everything below
 the Web Serial API.
@@ -20,12 +20,40 @@ Ops: `identify`, `read --files bond,lfs [--out dir]`, `backup --out dir`,
 a confirm whose title contains it (`--yes '*'` accepts all); every prompt is logged with its answer,
 and an unlisted prompt is declined. Use `--no-passphrase` for a plaintext backup.
 
+## nRF52840
+
+```sh
+EM_HIL_PASSPHRASE='at least 10 chars' \
+node tools/hil/run.mjs <op> --serial <USB serial> --board heltec-t1 \
+  --maint <fw-nrf/out/<board>_maint-ota.zip> [options]
+```
+
+`--serial` replaces `--port`: the shim only ever sees `/dev/serial/by-id` entries whose serial is
+this number (and whose sysfs serial agrees), so the app, bootloader and maint ports of that board
+are offered in turn and no other board's port can be returned. Port permissions behave as in
+Chrome: `getPorts()` lists only granted devices, a grant is per (vendor, product, serial), so the
+app (2fe3:0006), bootloader and maint (2fe3:0008) each need one chooser. Each run starts with no
+grants (a first visit); `--grants <file>` keeps them across runs (a returning user).
+`pickDrive` reads `INFO_UF2.TXT` and `CURRENT.UF2` from the board's drive, found in
+`/dev/disk/by-id` by the same serial, checked to be FAT and mounted read-only with `udisksctl`
+when nothing has mounted it. Nothing is written to it.
+
+The driver takes the maint tool only as a manifest-verified image, so `--maint` (and, for `flash`,
+`--image` as a DFU zip or UF2) is served as a bench release: a manifest signed with a key made for
+the run, which the runner pins in its own Vite SSR loader in place of the site's keys
+(`bench-release.mjs`; `src/` is untouched). `flash --local` hands `--image` over as a local file
+instead (UF2 only, as in the site). Every chooser the user would see is logged as `PICKER` (port,
+drive, save, open) and counted at the end.
+
 ## Files
 
 - `shim.mjs`: `ShimPort` (Web Serial semantics: `open({baudRate})`, `readable`/`writable`,
   `setSignals`, `getInfo`, `close`; no `setBaudRate`) and `FakeSerial`, a `navigator.serial` whose
   `getPorts()`/`requestPort()` return only the by-id path given. It replaces the port object when
   the device node re-enumerates (disconnect on the old, connect for the new), as Chrome does.
+  `BoardSerial` is the nRF52840 `navigator.serial` (one board by USB serial, Chrome-like grants).
+- `drive.mjs`: the bootloader drive reader behind `pickDrive`.
+- `bench-release.mjs`: the bench-signed release for the maint tool and flash images.
 - `userport.mjs`: the prompt answerer. `run.mjs`: the runner.
 - `signals.py`: DTR/RTS coprocess (see caveats).
 

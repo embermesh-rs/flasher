@@ -1,31 +1,41 @@
-// Bench runner: runs the flasher's own ESP32-S3 driver and ops (TypeScript, loaded through Vite's
-// SSR loader) against one real board through the Web Serial shim.
+// Bench runner: runs the flasher's own drivers (ESP32-S3, nRF52840) and ops (TypeScript, loaded
+// through Vite's SSR loader) against one real board through the Web Serial shim.
 //
-//   node tools/hil/run.mjs <op> --port <by-id path> --board <em board> [options]
+//   node tools/hil/run.mjs <op> --port <by-id path> --board <em board> [options]       (ESP32-S3)
+//   node tools/hil/run.mjs <op> --serial <USB serial> --board <em board> --maint <zip>  (nRF52840)
 //
 // ops:  identify | read | backup | flash | restore | erase | reset
 // See tools/hil/README.md.
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
-import { installFakeSerial } from "./shim.mjs";
+import { BENCH_TAG, benchKey, benchPath, serveBenchRelease } from "./bench-release.mjs";
+import { readBootDrive } from "./drive.mjs";
+import { installBoardSerial, installFakeSerial } from "./shim.mjs";
 import { makeUserPort } from "./userport.mjs";
 
 const FLASHER = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const OPS = ["identify", "read", "backup", "flash", "restore", "erase", "reset"];
+const ROLE_IN_NAME = /_(companion|repeater|room_server|sensor|kiss|observer)(-ota)?\.(zip|uf2)$/;
 
 const { values: a, positionals } = parseArgs({
   allowPositionals: true,
   options: {
-    port: { type: "string" },
+    port: { type: "string" }, // ESP32-S3: the by-id path
+    serial: { type: "string" }, // nRF52840: the board's USB serial (only its ports and drive are used)
+    maint: { type: "string" }, // nRF52840: the maint DFU zip, served as a bench-signed release entry
+    // nRF52840 flash: hand --image over as a local (unverified) file, not a bench release entry
+    local: { type: "boolean", default: false },
+    role: { type: "string" }, // nRF52840 flash: role of the bench release entry (default: from the name)
+    grants: { type: "string" }, // nRF52840: JSON file of Chrome port grants kept across runs
     board: { type: "string" },
     yes: { type: "string", multiple: true, default: [] },
     out: { type: "string" }, // backup: directory for the .embackup; read: dump directory
     archive: { type: "string" }, // restore: the .embackup
-    image: { type: "string" }, // flash: local merged image
+    image: { type: "string" }, // flash: local merged image (ESP32-S3), DFU zip or UF2 (nRF52840)
     "keep-data": { type: "boolean", default: false },
     mode: { type: "string", default: "data-only" }, // restore: data-only | full
     app: { type: "string", default: "keep" }, // restore full: backup | keep
@@ -40,8 +50,10 @@ const { values: a, positionals } = parseArgs({
   },
 });
 const op = positionals[0];
-if (!OPS.includes(op) || !a.port || !a.board) {
-  console.error(`usage: node tools/hil/run.mjs <${OPS.join("|")}> --port <by-id path> --board <name> [...]`);
+if (!OPS.includes(op) || !a.board || !(a.port || a.serial) || (a.port && a.serial)) {
+  console.error(
+    `usage: node tools/hil/run.mjs <${OPS.join("|")}> (--port <by-id path> | --serial <USB serial>) --board <name> [...]`,
+  );
   process.exit(2);
 }
 
@@ -60,13 +72,17 @@ function passphrase() {
 }
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 
-const serial = installFakeSerial(a.port);
+const grants = a.grants && existsSync(a.grants) ? JSON.parse(readFileSync(a.grants, "utf8")) : [];
+const serial = a.serial ? installBoardSerial(a.serial, { log, grants }) : installFakeSerial(a.port);
+// nRF52840: a one-run manifest key, pinned in this process's SSR loader only (bench-release.mjs).
+const key = a.serial ? benchKey(FLASHER) : null;
 const server = await createServer({
   root: FLASHER,
   configFile: join(FLASHER, "vite.config.ts"),
+  plugins: key ? [key.plugin] : [],
   logLevel: "error",
   appType: "custom",
-  server: { middlewareMode: true, hmr: false, watch: null },
+  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 });
 let code = 0;
@@ -77,6 +93,9 @@ try {
   rawEm.initSync({ module: readFileSync(join(FLASHER, "vendor/em-web/em_web_bg.wasm")) });
   const em = await load("/src/wasm/em.ts");
   const { Esp32s3 } = await load("/src/drivers/esp32s3.ts");
+  const { Nrf52 } = await load("/src/drivers/nrf52/driver.ts");
+  const { releaseTools } = await load("/src/drivers/index.ts");
+  const { readDfuZip } = await load("/src/drivers/nrf52/dfupkg.ts");
   const { newSession } = await load("/src/ops/session.ts");
   const ops = {
     backup: (await load("/src/ops/backup.ts")).backup,
@@ -84,7 +103,7 @@ try {
     restore: (await load("/src/ops/restore.ts")).restore,
     erase: (await load("/src/ops/erase.ts")).erase,
   };
-  const { localImage } = await load("/src/catalog/manifest.ts");
+  const { localImage, loadRelease } = await load("/src/catalog/manifest.ts");
   // Node has no Worker: run the same hash-wasm Argon2id (same parameters) on the main thread.
   const { setOpsDeps } = await load("/src/ops/deps.ts");
   const { argon2idRaw } = await load("/src/backup/kdf-core.ts");
@@ -94,9 +113,59 @@ try {
   if (!board) {
     throw new Error(`unknown board ${a.board}; em-web has: ${em.boards().map((b) => b.name).join(", ")}`);
   }
-  if (board.chip !== "ESP32-S3") throw new Error("the bench harness drives ESP32-S3 boards only");
+  const nrf = board.chip === "nRF52840";
+  if (board.chip !== "ESP32-S3" && !nrf) throw new Error(`the bench harness does not drive ${board.chip}`);
+  if (nrf !== Boolean(a.serial)) throw new Error("use --serial for nRF52840 boards, --port for ESP32-S3");
 
-  const user = makeUserPort({ yes: a.yes, log, serial });
+  // nRF52840: the maint tool (and the flash image, unless --local) as a bench-signed release, so
+  // they take the site's path: loadRelease -> fetchVerified -> VerifiedImage.
+  let release = null;
+  let releaseImage = null;
+  if (nrf) {
+    const files = [];
+    const sdReq = (bytes) => readDfuZip(bytes).manifest.application.initPacket.softdeviceReq;
+    if (a.maint) {
+      const bytes = new Uint8Array(readFileSync(a.maint));
+      files.push({
+        path: benchPath(a.maint, true),
+        bytes,
+        kind: "maint-dfu",
+        board: board.name,
+        role: null,
+        sdReq: sdReq(bytes),
+        maintProtocol: 1,
+      });
+    }
+    const imagePath = op === "flash" && a.image && !a.local ? benchPath(a.image, false) : null;
+    if (imagePath !== null) {
+      const bytes = new Uint8Array(readFileSync(a.image));
+      const zip = a.image.endsWith(".zip");
+      files.push({
+        path: imagePath,
+        bytes,
+        kind: zip ? "nrf-dfu" : "nrf-uf2",
+        board: board.name,
+        role: a.role ?? ROLE_IN_NAME.exec(a.image)?.[1] ?? null,
+        ...(zip ? { sdReq: sdReq(bytes) } : {}),
+      });
+    }
+    serveBenchRelease(key, files);
+    release = await loadRelease(BENCH_TAG);
+    log(
+      `bench release: ${release.manifest.files.map((f) => `${f.path} (${f.kind}, sha256 ${f.sha256.slice(0, 12)})`).join(", ") || "empty"}`,
+    );
+    if (imagePath !== null) {
+      const entry = release.manifest.files.find((f) => f.path === imagePath);
+      releaseImage = await release.fetchVerified(entry);
+    }
+  }
+
+  const user = makeUserPort({
+    yes: a.yes,
+    log,
+    serial,
+    drive: nrf ? () => readBootDrive(a.serial, log) : null,
+  });
   const ctrl = new AbortController();
   process.on("SIGINT", () => ctrl.abort());
   const lastPct = new Map();
@@ -112,9 +181,9 @@ try {
       }
     },
   };
-  driver = new Esp32s3(board, em, {});
+  driver = nrf ? new Nrf52(board, em, releaseTools(() => release), {}) : new Esp32s3(board, em, {});
   const session = newSession();
-  log(`op=${op} board=${board.name} port=${a.port}`);
+  log(`op=${op} board=${board.name} ${nrf ? `serial=${a.serial}` : `port=${a.port}`}`);
 
   const fileList = (def) =>
     (a.files ?? def).split(",").map((f) => (f.endsWith(".bin") ? f : `${f}.bin`));
@@ -122,7 +191,9 @@ try {
   if (op === "identify") {
     const id = await driver.identify(ctx);
     log(`identity: board=${id.board} device=${id.deviceId} firmware=${id.firmware} source=${id.source}`);
+    for (const f of id.facts) log(`  ${f.label}: ${f.value}`);
   } else if (op === "read") {
+    if (nrf) await driver.identify(ctx);
     const files = await driver.read(fileList("bond.bin,lfs.bin"), ctx);
     for (const [name, bytes] of files) {
       const blank = bytes.every((x) => x === 0xff);
@@ -141,6 +212,8 @@ try {
         passphrase: passphrase(),
         save: async (name, bytes) => {
           const p = join(a.out, basename(name));
+          log(`PICKER save "${basename(name)}" (showSaveFilePicker)`);
+          user.prompts.push({ kind: "save", title: basename(name), answer: true });
           writeFileSync(p, bytes, { mode: 0o600 });
           log(`saved ${p} (${bytes.length} bytes)`);
         },
@@ -150,8 +223,12 @@ try {
     );
     log(`backup ok: device=${b.deviceId} files=${[...b.files.keys()].join(",")}`);
   } else if (op === "flash") {
-    if (!a.image) throw new Error("flash needs --image <merged .bin>");
+    if (!a.image) throw new Error("flash needs --image <file>");
     const bytes = new Uint8Array(readFileSync(a.image));
+    if (releaseImage === null) {
+      log(`PICKER open "${basename(a.image)}" (file chooser for a local image)`);
+      user.prompts.push({ kind: "open", title: basename(a.image), answer: true });
+    }
     if (a["backup-first"]) {
       // The session backup the flash op demands for an unverified image; not written anywhere.
       const b = await ops.backup(
@@ -164,13 +241,19 @@ try {
     }
     await ops.flash(
       driver,
-      { image: localImage(basename(a.image), bytes, true), role: null, keepData: a["keep-data"] },
+      {
+        image: releaseImage ?? localImage(basename(a.image), bytes, true),
+        role: null,
+        keepData: a["keep-data"],
+      },
       session,
       ctx,
     );
     log("flash ok");
   } else if (op === "restore") {
     if (!a.archive) throw new Error("restore needs --archive <.embackup>");
+    log(`PICKER open "${basename(a.archive)}" (showOpenFilePicker)`);
+    user.prompts.push({ kind: "open", title: basename(a.archive), answer: true });
     await ops.restore(
       driver,
       {
@@ -188,11 +271,21 @@ try {
     await ops.erase(driver, { files: fileList("bond.bin,lfs.bin") }, session, ctx);
     log("erase ok");
   }
-  if (op === "reset" || (["identify", "read", "backup"].includes(op) && !a["no-reset"])) {
+  // ESP32-S3: identify/read/backup leave the chip in the ROM loader. nRF52840: backup, flash,
+  // restore and erase put the app back themselves; after identify/read the driver's reset does
+  // (or asks for a reset button press when nothing was written).
+  const resetAfter = nrf ? ["identify", "read"] : ["identify", "read", "backup"];
+  if (op === "reset" || (resetAfter.includes(op) && !a["no-reset"])) {
+    if (nrf && op === "reset") await driver.identify(ctx);
     await driver.reset(ctx);
-    log("reset: the node was hard-reset and the port came back");
+    log("reset: done");
   }
-  log(`prompts: ${user.prompts.length}; enumeration events: ${serial.events.map((e) => e.event).join(",") || "none"}`);
+  const pickers = user.prompts.filter((p) => ["pickPort", "pickDrive", "save", "open"].includes(p.kind));
+  log(`pickers: ${pickers.length} [${pickers.map((p) => p.kind).join(", ")}]`);
+  log(`prompts: ${user.prompts.length} [${user.prompts.map((p) => p.kind).join(", ")}]`);
+  log(
+    `enumeration events: ${serial.events.map((e) => (e.usb ? `${e.event}:${e.usb}` : e.event)).join(", ") || "none"}`,
+  );
 } catch (e) {
   code = 1;
   const err = e instanceof Error ? e : new Error(String(e));
@@ -207,6 +300,9 @@ try {
     log(`close failed: ${e instanceof Error ? e.message : String(e)}`);
   }
   serial.dispose();
+  if (a.grants && serial.grants) {
+    writeFileSync(a.grants, JSON.stringify([...serial.grants]), { mode: 0o600 });
+  }
   await server.close();
 }
 process.exit(code);
