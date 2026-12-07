@@ -71,6 +71,8 @@ export function isEsp(d: DeviceDriver): boolean {
 export interface NrfDriver extends DeviceDriver {
   /** The FICR device id, known once maint has run. */
   readonly deviceId: string | null;
+  /** What the last identify said (with the device id once maint ran), or null before one. */
+  readonly identity: Identity | null;
   /** The bond store as CURRENT.UF2 showed it at identify (a copy), or null. */
   readonly bondFromDrive: Uint8Array | null;
   /** INFO_UF2.TXT as parsed at identify. */

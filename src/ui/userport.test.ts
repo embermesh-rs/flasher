@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flush, installFakeDom, type FakeDocument, type FakeElement } from "../../test/ui/fake-dom";
-import { createUserPort, portStep, stepTitle, UserCancelledError } from "./userport";
+import {
+  ACTION_STEPS,
+  CONNECT_STEPS,
+  INSTALL_STEPS,
+  createUserPort,
+  portStep,
+  stepTitle,
+  UserCancelledError,
+} from "./userport";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -112,26 +120,44 @@ describe("step counter", () => {
     expect(portStep("Choose the maintenance tool's port in the list, then press Connect.")).toBe(4);
   });
   it("words the title with the step and the total, or plainly without", () => {
-    expect(stepTitle(2, 4)).toBe("Step 2 of 4: choose the bootloader port");
-    expect(stepTitle(3, 3)).toBe("Step 3 of 3: choose the bootloader drive");
-    expect(stepTitle(4, 3)).toBe("Step 4 of 4: choose the maintenance tool's port");
+    expect(stepTitle(2, ACTION_STEPS)).toBe("Step 1 of 3: choose the bootloader port");
+    expect(stepTitle(3, INSTALL_STEPS)).toBe("Step 2 of 2: choose the bootloader drive");
+    expect(stepTitle(4, ACTION_STEPS)).toBe("Step 3 of 3: choose the maintenance tool's port");
     expect(stepTitle(3, null)).toBe("Choose the bootloader drive");
+    // Connect has one choice: no counting. A step outside the run's list is plain too.
+    expect(stepTitle(1, CONNECT_STEPS)).toBe("Choose the node's port");
+    expect(stepTitle(1, ACTION_STEPS)).toBe("Choose the node's port");
   });
   it("counts in the dialog title and lists the steps before the first pick", async () => {
     const doc = installFakeDom({ serial: { requestPort: vi.fn() } });
     const ui = createUserPort();
-    ui.setSteps(4);
+    ui.setSteps(ACTION_STEPS);
     const first = ui.pickPort({
-      purpose: "Choose the board's serial port.",
+      purpose: "The board restarted. Choose its bootloader port.",
       filters: [{ usbVendorId: 1 }],
     });
     const dlg = await dialogOf(doc);
-    expect(dlg.textContent).toContain("Step 1 of 4: choose the node's port");
-    expect(dlg.textContent).toContain("You'll be asked to choose up to 4 things:");
+    expect(dlg.textContent).toContain("Step 1 of 3: choose the bootloader port");
+    expect(dlg.textContent).toContain("You'll be asked to choose up to 3 things:");
     expect(dlg.textContent).toContain("the maintenance tool's port");
     expect(dlg.textContent).toContain("Nothing is written until you confirm.");
     dlg.byText("BUTTON", "Cancel")?.click();
     await expect(first).rejects.toBeInstanceOf(UserCancelledError);
+  });
+  it("asks Connect for one thing, with no counting", async () => {
+    const doc = installFakeDom({ serial: { requestPort: vi.fn() } });
+    const ui = createUserPort();
+    ui.setSteps(CONNECT_STEPS);
+    const p = ui.pickPort({
+      purpose: "Choose the board's serial port.",
+      filters: [{ usbVendorId: 1 }],
+    });
+    const dlg = await dialogOf(doc);
+    expect(dlg.textContent).toContain("Choose the node's port");
+    expect(dlg.textContent).not.toContain("Step 1");
+    expect(dlg.textContent).toContain("You'll be asked to choose 1 thing:");
+    dlg.byText("BUTTON", "Cancel")?.click();
+    await expect(p).rejects.toBeInstanceOf(UserCancelledError);
   });
   it("keeps the plain title and no list for a board that does not count steps", async () => {
     const doc = installFakeDom({ serial: { requestPort: vi.fn() } });

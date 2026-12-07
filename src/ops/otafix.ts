@@ -90,6 +90,23 @@ export function otafixResumable(
   );
 }
 
+/**
+ * Whether Connect (which reads no drive) offers "Finish bootloader update": the board showed up
+ * in its bootloader (or maint) and the journal holds a stopped OTAFIX run for it. Only an offer:
+ * `otafixFinish`'s own identify refuses a node that runs an app or is another device.
+ */
+export function otafixFinishOffered(
+  e: JournalEntry | null,
+  board: string,
+  firmware: string,
+  driveRead: boolean,
+  deviceId: string | null = null,
+): boolean {
+  return !driveRead && (firmware === "unknown" || firmware === "maint")
+    ? otafixResumable(e, board, deviceId)
+    : false;
+}
+
 function updaterOf(
   d: NrfDriver,
   r: OtafixRequestNrf,

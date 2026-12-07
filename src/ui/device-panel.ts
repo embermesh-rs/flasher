@@ -2,7 +2,7 @@
 import { fill, h } from "./dom";
 import type { FlashMap } from "./flashmap";
 import { boardTag, type Picker } from "./picker";
-import { pickStepList } from "./userport";
+import { CONNECT_STEPS, pickStepList } from "./userport";
 import type { UiBoard } from "./state";
 
 /** One line of the facts list. */
@@ -34,9 +34,6 @@ export interface DevicePanelDeps {
   onConnect(): void;
   onDisconnect(): void;
 }
-
-/** What Connect may ask an nRF52840 user to choose: the two ports and the drive. */
-export const CONNECT_STEPS = 3;
 
 export function renderDevicePanel(
   host: HTMLElement,
@@ -119,7 +116,9 @@ export function renderDevicePanel(
       ? h(
           "p",
           { class: "small-note" },
-          "Connect reads the node and shows what it is running. Nothing is written until you choose an action and confirm it.",
+          board.chip === "nRF52840"
+            ? "Connect only reads which port the node is on and leaves it running. An action then checks the board properly (and restarts it into its bootloader). Nothing is written until you choose an action and confirm it."
+            : "Connect reads the node and shows what it is running. Nothing is written until you choose an action and confirm it.",
         )
       : null,
     c.stale

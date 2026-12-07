@@ -224,6 +224,20 @@ describe("identify", () => {
   });
 });
 
+describe("connect", () => {
+  it("reads like identify, then hard-resets so the node runs its app again", async () => {
+    const { hw, drv, ctx } = setup();
+    const id = await drv.connect(ctx);
+    expect(id.firmware).toBe("embermesh");
+    expect(id.deviceId).not.toBeNull();
+    expect(hw.resets).toBe(1);
+    expect(hw.disconnects).toBe(1);
+    // The next action connects again (and checks the MAC).
+    await drv.identify(ctx);
+    expect(hw.sessions).toBe(2);
+  });
+});
+
 describe("read", () => {
   it("returns exact bytes in 1 MiB windows with progress", async () => {
     const { hw, drv, ctx, progress } = setup();

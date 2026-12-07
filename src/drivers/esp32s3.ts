@@ -411,6 +411,16 @@ export class Esp32s3 implements DeviceDriver {
     });
   }
 
+  /**
+   * Connect: the identify reads (chip, MAC, flash size, partition table), then a hard reset puts
+   * the node back to running its app (esptool's connect had reset it into the ROM loader).
+   */
+  async connect(ctx: RunCtx): Promise<Identity> {
+    const id = await this.identify(ctx);
+    await this.reset(ctx);
+    return id;
+  }
+
   async read(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, Uint8Array>> {
     return this.#guard("ESP_READ_FAILED", "Read", async () => {
       const list = files.map((n) => this.#file(n));

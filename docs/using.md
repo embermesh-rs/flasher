@@ -21,7 +21,8 @@ Read [Before you start](#before-you-start) once. Then go to the section for what
 
 1. In **Connect a node**, search for your board (by name, maker or chip) and pick it.
 2. Choose **Connect**. The page reads the node and shows what it found: the node's ID, what firmware
-   it runs, the flash size. Nothing is written yet.
+   it runs, the flash size. Nothing is written yet, and the node keeps running its app. (An nRF52840
+   shows only what its USB port says; the action's first dialog shows the rest.)
 3. Choose a tab: **Install**, **Back up**, **Restore**, **Erase**, and **Recover** (ESP32-S3 and
    nRF54L15) or **Bootloader** (nRF52840).
 
@@ -33,19 +34,24 @@ What the browser asks you to choose depends on the chip.
 ### ESP32-S3 (XIAO ESP32-S3)
 
 One picker: **Choose port**. Choose the USB Serial/JTAG device. The page may ask once more after the
-node restarts.
+node restarts. Connect reads the chip, then restarts the node so it runs its app again.
 
 If the page cannot connect, hold the BOOT button while you plug the board in, then connect again.
 This is also what to do when the node runs other firmware that does not show this port.
 
 ### nRF52840 (XIAO nRF52840, Heltec T1, LilyGo T-Echo, RAK3401)
 
-These boards have a bootloader that shows a USB drive. The page uses several pickers, one after the
-other. Each has a different job:
+These boards have a bootloader that shows a USB drive. **Connect** asks for one thing: the node's
+port (the App port below). It reads only which USB device that is (EmberMesh app, maint tool, other
+firmware, or a bootloader), does not restart the node, and does not read the drive. Every action
+then starts by restarting the node into its bootloader and reading the drive, to check the board
+(its Board-ID, bootloader and device ID). An install asks for the bootloader port and the drive (2
+pickers); every other action also asks for the maint port (3 pickers). The pickers have different
+jobs:
 
 | Picker                                                | What to choose                                                                                                                                                                                                                                                                                                                     | Why                                                                                                                                                     |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| App port                                              | The node's serial port (EmberMesh, or its bootloader).                                                                                                                                                                                                                                                                             | The page sends the node a signal that restarts it into its bootloader.                                                                                  |
+| App port (Connect)                                    | The node's serial port (EmberMesh, or its bootloader).                                                                                                                                                                                                                                                                             | The page reads its USB ID. When an action starts, it sends the node a signal that restarts it into its bootloader.                                      |
 | Bootloader port                                       | The port of the bootloader, after the node restarted.                                                                                                                                                                                                                                                                              | The page sends firmware over this port.                                                                                                                 |
 | Drive (**Choose folder** or **Choose the two files**) | The UF2 drive that appeared: either its folder (the browser asks you to allow read access) or its two files `INFO_UF2.TXT` and `CURRENT.UF2`, chosen together. On Linux use the two files: Chrome refuses the drive folder there with "This folder contains system files", because Linux mounts drives under a path Chrome blocks. | The page reads the bootloader's name and the node's app from it, and checks it is the board you picked. It only reads; nothing is written to the drive. |
 | Maint port                                            | The port of the "EmberMesh maint tool".                                                                                                                                                                                                                                                                                            | To read or write data, the page puts a small tool called maint in place of the app for a minute. It then puts your app back.                            |
@@ -271,8 +277,9 @@ from step 2 stays in the tab.
 To finish:
 
 1. Double-press reset so the UF2 drive appears.
-2. Choose **Connect**. The device panel shows the new bootloader and no app.
-3. Open the **Bootloader** tab. It now offers **Finish bootloader update**. It checks the drive
+2. Choose **Connect**. With the bootloader port, the device panel says the board is in its
+   bootloader; it reads the drive only when an action starts.
+3. It now offers **Finish bootloader update**. It checks the drive
    reports the new version and backs up the node again. Then it sends the wipe tool, checks the
    data areas are blank, writes your data back and installs the app you choose. If the backup from
    before the update is still in the tab and the node's data is already gone, your data comes from it. Finish is offered only when the node runs no app.
@@ -316,7 +323,8 @@ browser tab session that was running (a reload keeps it; a new browser session d
 
 What to do:
 
-1. Plug the node in and choose **Connect**. The page reads what state it is in.
+1. Plug the node in and choose **Connect**. The page reads what state it is in (an nRF52840 shows
+   its USB port; the action's first dialog shows the rest).
 2. If it did not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840:
    double-tap reset).
 3. Use **Recover** (ESP32-S3) or **Restore** (nRF52840) with your backup file, or **Install** to put

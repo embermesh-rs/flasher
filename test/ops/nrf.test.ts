@@ -8,6 +8,7 @@ import { erase } from "../../src/ops/erase";
 import { flash } from "../../src/ops/flash";
 import {
   otafixFinish,
+  otafixFinishOffered,
   otafixResumable,
   otafixUpdate,
   type OtafixFinishRequestNrf,
@@ -122,6 +123,24 @@ describe("nRF52 flash", () => {
     expect(r.regions()).toEqual(before);
     expect(r.fb.now).toBe("app");
     expect(journal()).toBeNull();
+  });
+
+  it("installs after a light Connect on an EmberMesh node with no backup needed", async () => {
+    const r = await rig();
+    const d = r.driver();
+    await d.connect(r.ctx().ctx);
+    expect(r.fb.touches).toBe(0);
+    expect(r.fb.drives).toBe(0);
+    await flash(
+      d,
+      { image: r.images.app, role: "companion", keepData: true },
+      r.session,
+      r.ctx().ctx,
+    );
+    expect(r.session.backups).toHaveLength(0);
+    expect(r.dfuNames()).toEqual(["release-app"]);
+    expect(r.fb.touches).toBe(1);
+    expect(r.fb.requests).toEqual([]);
   });
 
   it("refuses a role mismatch before writing", async () => {
@@ -799,6 +818,45 @@ describe("nRF52 OTAFIX: safety of the update and of Finish", () => {
       expect(e.code).toBe("E_BAD_REQUEST");
     }
     expect(r.fb.touches).toBe(0);
+  });
+
+  it("Connect on the bootloader port with a paused run offers Finish; the op's identify then proceeds", async () => {
+    const r = await rig();
+    const before = r.regions();
+    r.closeTap = true;
+    await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    r.closeTap = false;
+    r.inBle = false;
+    r.fb.doubleTap();
+    const d = r.driver();
+    const drives = r.fb.drives;
+    const id = await d.connect(r.ctx().ctx);
+    expect(r.fb.drives).toBe(drives);
+    expect(otafixFinishOffered(journalRead(), "rak3401-1w", id.firmware, false, d.deviceId)).toBe(
+      true,
+    );
+    // No journal for this board: not offered.
+    expect(otafixFinishOffered(null, "rak3401-1w", id.firmware, false, null)).toBe(false);
+    await otafixFinish(d, otafixReq(r), r.session, r.ctx().ctx);
+    expect(r.wipes).toBe(1);
+    expect(r.regions()).toEqual(before);
+    expect(r.fb.now).toBe("app");
+  });
+
+  it("Connect on the bootloader with a journal but an app on the node: offered, the op refuses", async () => {
+    const r = await rig({ bootVersion: PIN.version, bootBoardId: PIN.boardId });
+    sessionStorage.setItem(
+      "embermesh.journal",
+      JSON.stringify({ op: "otafix", board: "rak3401-1w", step: "updater" }),
+    );
+    r.fb.doubleTap();
+    const d = r.driver();
+    const id = await d.connect(r.ctx().ctx);
+    expect(otafixFinishOffered(journalRead(), "rak3401-1w", id.firmware, false, null)).toBe(true);
+    const e = await failure(otafixFinish(d, otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("E_REFUSED");
+    expect(r.fb.dfus).toEqual([]);
+    expect(r.wipes).toBe(0);
   });
 
   it("Finish refuses a node that runs an app (no stopped run): nothing is written", async () => {
