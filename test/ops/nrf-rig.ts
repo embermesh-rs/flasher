@@ -22,8 +22,8 @@ const RAK_BOOT = { bootVid: 0x239a, bootPid: 0x00b3 };
 /** Where the Adafruit bootloader's CURRENT.UF2 ends (its user flash end). */
 const DRIVE_END = 0xed000;
 
-export function infoText(version: string, boardId = "RAK4631-R"): string {
-  return `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: RAK4631\nBoard-ID: ${boardId}\n`;
+export function infoText(version: string, boardId = "RAK4631-R", model = "RAK4631"): string {
+  return `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: ${model}\nBoard-ID: ${boardId}\n`;
 }
 export const STOCK = "0.6.1";
 /** The Board-ID the stock RAK bootloader reports (OTAFIX reports PIN.boardId). */
@@ -77,6 +77,8 @@ export interface RigOptions {
   bootVersion?: string;
   /** INFO_UF2.TXT Board-ID before the update (default: the stock one). */
   bootBoardId?: string;
+  /** INFO_UF2.TXT Model (default: the RAK4631's). */
+  model?: string;
 }
 
 export class NrfRig {
@@ -95,6 +97,7 @@ export class NrfRig {
   updaterWrites: string | null;
   /** The Board-ID the updated bootloader reports. */
   updaterBoardId = PIN.boardId;
+  readonly #model: string;
   /** The wipe tool erases the data (false: a broken wipe that leaves it). */
   wipeErases = true;
   /** CURRENT.UF2 covers the bond store (false: only the app area, like a short drive). */
@@ -108,6 +111,8 @@ export class NrfRig {
   bleAfterUpdate = true;
   /** The wipe tool lands in Bluetooth DFU mode too (as if GPREGRET 0x57 were not honoured). */
   wipeLandsInBle = false;
+  /** How long the wipe tool runs (off USB) before it drops to the bootloader (an external flash erase). */
+  wipeTakesMs = 0;
   /** The board is in Bluetooth DFU mode (no port, no drive). */
   inBle = false;
   /** "Double-press reset" acknowledgements that do not bring the board back (presses too slow). */
@@ -124,7 +129,8 @@ export class NrfRig {
     const b = info ?? em.boards().find((x) => x.name === RAK);
     if (b === undefined) throw new Error("no board");
     this.fb = new FakeBoard(b, { ...RAK_BOOT, ...o.board });
-    this.fb.infoText = infoText(o.bootVersion ?? STOCK, o.bootBoardId ?? STOCK_ID);
+    this.#model = o.model ?? "RAK4631";
+    this.fb.infoText = infoText(o.bootVersion ?? STOCK, o.bootBoardId ?? STOCK_ID, this.#model);
     this.updaterWrites = PIN.version;
     const fb = this.fb;
     const become = fb.become.bind(fb);
@@ -132,7 +138,7 @@ export class NrfRig {
       if (p === "app" && startsWith(fb.appArea, this.updaterBin)) {
         this.updates++;
         if (this.updaterWrites !== null) {
-          fb.infoText = infoText(this.updaterWrites, this.updaterBoardId);
+          fb.infoText = infoText(this.updaterWrites, this.updaterBoardId, this.#model);
         }
         // The bootloader self-update leaves the app area erased.
         fb.appArea.fill(0xff);
@@ -144,7 +150,14 @@ export class NrfRig {
         this.wipes++;
         if (this.wipeErases) for (const r of fb.regions.values()) r.fill(0xff);
         this.inBle = this.wipeLandsInBle;
-        become(this.inBle ? "off" : "boot");
+        if (this.inBle || this.wipeTakesMs === 0) {
+          become(this.inBle ? "off" : "boot");
+          return;
+        }
+        become("off");
+        setTimeout(() => {
+          if (fb.now === "off") become("boot");
+        }, this.wipeTakesMs);
         return;
       }
       become(p);
@@ -238,9 +251,14 @@ export class NrfRig {
   }
 
   /** A fresh driver for the board (a new connection). */
-  driver(): Nrf52 {
+  driver(o: Partial<Nrf52Options> = {}): Nrf52 {
     const maint = this.images.maint;
-    return new Nrf52(this.fb.board, em, { maint: () => Promise.resolve(maint) }, OPTS(this.fb));
+    return new Nrf52(
+      this.fb.board,
+      em,
+      { maint: () => Promise.resolve(maint) },
+      { ...OPTS(this.fb), ...o },
+    );
   }
 
   ctx(signal?: AbortSignal): {

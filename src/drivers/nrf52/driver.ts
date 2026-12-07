@@ -99,7 +99,16 @@ export interface Nrf52Options {
   bootloaderCopyMs?: number;
   /** After the user double-pressed reset: how long to wait for the bootloader port before the chooser. Default 8000 ms. */
   doubleTapMs?: number;
+  /**
+   * After the wipe tool on a board with external flash: how long to wait for the bootloader port
+   * while it erases that flash (about 15 s for 2 MiB) before asking for a double-press. Default
+   * 30000 ms. Boards without external flash use `portGraceMs`.
+   */
+  wipeWaitMs?: number;
 }
+
+/** Said while the wipe tool erases a board's external flash (a press then would spoil it). */
+export const WIPE_EXT_TEXT = "Wiping the external flash, about 15 s. Don't press anything.";
 
 type Mode = "unknown" | "app" | "bootloader" | "maint";
 type DfuLabel = Extract<InstallImage, { kind: "nrf-dfu" }>["label"];
@@ -138,6 +147,7 @@ export class Nrf52 implements DeviceDriver {
   readonly #goneMs: number;
   readonly #copyMs: number;
   readonly #tapMs: number;
+  readonly #wipeMs: number;
 
   #mode: Mode = "unknown";
   /** A DFU failed after START; cleared by the next DFU that completes. */
@@ -153,6 +163,11 @@ export class Nrf52 implements DeviceDriver {
   #bootTrusted = false;
   /** The last #getPort / waitBootloader went through the port chooser. */
   #picked = false;
+  /**
+   * The wipe tool was sent and is erasing the external flash: the next wait for the bootloader
+   * port gives it `wipeWaitMs`. Cleared once that wait has run or a bootloader port is in hand.
+   */
+  #wiping = false;
   #maintPort: SerialPort | null = null;
   #bootInfo: BootInfo | null = null;
   /** INFO_UF2.TXT as read at the last identify. */
@@ -193,6 +208,7 @@ export class Nrf52 implements DeviceDriver {
     this.#goneMs = o.goneMs ?? 3000;
     this.#copyMs = o.bootloaderCopyMs ?? 5000;
     this.#tapMs = o.doubleTapMs ?? 8000;
+    this.#wipeMs = o.wipeWaitMs ?? 30000;
   }
 
   /** The FICR device id (16 upper hex), known once maint has answered INFO. */
@@ -260,7 +276,7 @@ export class Nrf52 implements DeviceDriver {
               `Choose the ${this.board.name}'s bootloader port in the list, then press Connect.`,
             this.#tapMs,
           )
-        : await waitBack(this.#usb.bootloader, this.#grace, {
+        : await waitBack(this.#usb.bootloader, this.#autoWaitMs(ctx), {
             serial: this.#serial(),
             signal: ctx.signal,
             state: this.#state,
@@ -276,6 +292,19 @@ export class Nrf52 implements DeviceDriver {
     this.#checkAbort(ctx);
     this.#atBootloader(port, this.#picked);
     return true;
+  }
+
+  /**
+   * How long to wait for the bootloader port to come back by itself: the usual grace period, or
+   * (once, right after the wipe tool went to a board with external flash) long enough for its
+   * erase, said in the log and the progress so the user leaves the board alone.
+   */
+  #autoWaitMs(ctx: RunCtx): number {
+    if (!this.#wiping) return this.#grace;
+    this.#wiping = false;
+    ctx.log("info", WIPE_EXT_TEXT);
+    ctx.progress({ step: WIPE_EXT_TEXT, done: 0, total: 1 });
+    return Math.max(this.#grace, this.#wipeMs);
   }
 
   get #state(): DeviceState {
@@ -404,6 +433,7 @@ export class Nrf52 implements DeviceDriver {
   #atBootloader(port: SerialPort | null, picked = false): void {
     this.#mode = "bootloader";
     this.#bootPort = port;
+    if (port !== null) this.#wiping = false;
     this.#identity = null;
     this.#bootTrusted = port !== null && this.#isTheDevice(port, picked);
   }
@@ -536,7 +566,7 @@ export class Nrf52 implements DeviceDriver {
   async #bootPortOrDoubleTap(ctx: RunCtx): Promise<SerialPort> {
     this.#picked = false;
     try {
-      return await waitBack(this.#usb.bootloader, this.#grace, {
+      return await waitBack(this.#usb.bootloader, this.#autoWaitMs(ctx), {
         serial: this.#serial(),
         signal: ctx.signal,
         state: this.#state,
@@ -607,6 +637,7 @@ export class Nrf52 implements DeviceDriver {
     this.#broken = false;
     this.#appAreaChanged = true;
     this.#bootPort = null;
+    this.#wiping = false;
     await this.#waitGone(port, ctx);
     switch (label) {
       case "app":
@@ -617,8 +648,10 @@ export class Nrf52 implements DeviceDriver {
         this.#maintPort = null;
         break;
       case "wipe":
-        // The wipe image erases the data and returns to the bootloader by itself.
+        // The wipe image erases the data and returns to the bootloader by itself; with external
+        // flash that erase takes longer than the usual grace period (about 15 s for 2 MiB).
         this.#mode = "bootloader";
+        this.#wiping = this.board.ext !== null;
         this.#forgetDriveBond();
         break;
       case "otafix":

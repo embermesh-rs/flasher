@@ -1,6 +1,11 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { VerifiedImage } from "../../../src/catalog/manifest";
-import { Nrf52, type Nrf52Options, type Nrf52Tools } from "../../../src/drivers/nrf52/driver";
+import {
+  Nrf52,
+  WIPE_EXT_TEXT,
+  type Nrf52Options,
+  type Nrf52Tools,
+} from "../../../src/drivers/nrf52/driver";
 import { parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
 import { DeviceError, type DeviceState, type RunCtx } from "../../../src/drivers/types";
 import { boardUsb } from "../../../src/transport/usb-ids";
@@ -691,5 +696,84 @@ describe("install and reset", () => {
     expect(fb.now).toBe("maint");
     await d.read(["bond.bin"], ctx);
     expect(fb.dfus).toHaveLength(1);
+  });
+});
+
+describe("after the wipe tool", () => {
+  const WIPE_BIN = Uint8Array.from({ length: 12_000 }, (_, i) => (i * 29 + 11) & 0xff);
+  const DAT = Uint8Array.of(0x52, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0, 0xb6, 0, 0, 0);
+
+  /**
+   * The board with the browser's default waits, after the wipe went on: the wipe runs off USB
+   * (its erase) and drops to the bootloader only when the test says so.
+   */
+  async function wiped(name: string): Promise<{
+    fb: FakeBoard;
+    d: Nrf52;
+    ctx: RunCtx;
+    t: ReturnType<FakeBoard["ctx"]>;
+  }> {
+    const fb = new FakeBoard(boardInfo(name), name === XIAO ? XIAO_BOOT : RAK_BOOT);
+    if (name === XIAO) {
+      fb.infoText = XIAO_INFO;
+      fb.maintBoard = "xiao";
+    }
+    const become = fb.become.bind(fb);
+    fb.become = (p) => {
+      become(p === "app" && WIPE_BIN.every((b, i) => fb.appArea[i] === b) ? "off" : p);
+    };
+    const o = OPTS(fb);
+    delete o.portGraceMs;
+    const d = new Nrf52(fb.board, em, await maintTool(fb), o);
+    const t = fb.ctx();
+    await d.identify(t.ctx);
+    await d.install({ kind: "nrf-dfu", bin: WIPE_BIN, dat: DAT, label: "wipe" }, t.ctx);
+    expect(fb.now).toBe("off");
+    return { fb, d, ctx: t.ctx, t };
+  }
+
+  /** Wait for the bootloader with the clock run forward by `ms`; the board is back at `backAt`. */
+  async function waitWith(
+    fb: FakeBoard,
+    d: Nrf52,
+    ctx: RunCtx,
+    backAt: number,
+    ms: number,
+  ): Promise<boolean> {
+    vi.useFakeTimers();
+    try {
+      const back = setTimeout(() => {
+        fb.become("boot");
+      }, backAt);
+      const got = d.waitBootloader(ctx, { pick: false });
+      await vi.advanceTimersByTimeAsync(ms);
+      clearTimeout(back);
+      return await got;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("waits out a 13 s external flash erase (past the 4 s grace) and says not to press anything", async () => {
+    const { fb, d, ctx, t } = await wiped(XIAO);
+    const instructions = fb.instructions.length;
+    expect(await waitWith(fb, d, ctx, 13_000, 13_500)).toBe(true);
+    expect(fb.now).toBe("boot");
+    expect(fb.instructions).toHaveLength(instructions);
+    expect(t.logs.filter((l) => l.text === WIPE_EXT_TEXT)).toHaveLength(1);
+    expect(t.progress.some((p) => p.step === WIPE_EXT_TEXT)).toBe(true);
+  });
+
+  it("gives up after 30 s, and the next wait is the usual grace again", async () => {
+    const { fb, d, ctx, t } = await wiped(XIAO);
+    expect(await waitWith(fb, d, ctx, 60_000, 30_100)).toBe(false);
+    expect(await waitWith(fb, d, ctx, 5_000, 4_100)).toBe(false);
+    expect(t.logs.filter((l) => l.text === WIPE_EXT_TEXT)).toHaveLength(1);
+  });
+
+  it("keeps the 4 s grace on a board without external flash", async () => {
+    const { fb, d, ctx, t } = await wiped(RAK);
+    expect(await waitWith(fb, d, ctx, 13_000, 4_100)).toBe(false);
+    expect(t.logs.some((l) => l.text === WIPE_EXT_TEXT)).toBe(false);
   });
 });
