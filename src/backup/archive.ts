@@ -1,7 +1,14 @@
 // Backup archive build/parse through the injected em-web module (FLASHER-DESIGN.md, "Backup archive").
 import type { BackupFileName, BackupMeta } from "../wasm/types";
 import type { EmError } from "../wasm/types";
-import { BackupError, hasMagic, open, seal, type EnvelopeCodec } from "./envelope";
+import {
+  BackupError,
+  hasMagic,
+  open,
+  seal,
+  type EnvelopeCodec,
+  type EnvelopeOptions,
+} from "./envelope";
 
 /** The slice of em-web used here; tests inject a fake. */
 export interface ArchiveCodec extends EnvelopeCodec {
@@ -81,6 +88,7 @@ export async function buildBackup(
     passphrase: string | null;
     when?: Date;
   },
+  opts: EnvelopeOptions = {},
 ): Promise<BuiltBackup> {
   const tar = em.packArchive(r.board, toRecord(r.files));
   const when = r.when ?? new Date();
@@ -91,9 +99,12 @@ export async function buildBackup(
       unencrypted: true,
     };
   }
-  const bytes = await seal(em, tar, r.passphrase);
-  tar.fill(0);
-  return { name: backupFileName(r.board, r.deviceId, when, true), bytes, unencrypted: false };
+  try {
+    const bytes = await seal(em, tar, r.passphrase, opts);
+    return { name: backupFileName(r.board, r.deviceId, when, true), bytes, unencrypted: false };
+  } finally {
+    tar.fill(0);
+  }
 }
 
 /**
@@ -105,6 +116,7 @@ export async function parseBackup(
   board: string,
   file: Uint8Array,
   passphrase: string | null,
+  opts: EnvelopeOptions = {},
 ): Promise<ParsedBackup> {
   const encrypted = hasMagic(file);
   let tar: Uint8Array;
@@ -115,12 +127,15 @@ export async function parseBackup(
         "This backup is encrypted; enter its passphrase.",
       );
     }
-    tar = await open(em, file, passphrase);
+    tar = await open(em, file, passphrase, opts);
   } else {
     tar = file;
   }
+  let unpacked: Record<string, Uint8Array> | null = null;
+  let ok = false;
   try {
     const { meta, files } = em.unpackArchive(board, tar);
+    unpacked = files;
     const map = new Map<BackupFileName, Uint8Array>();
     for (const name of meta.files) {
       const data = files[name];
@@ -129,6 +144,7 @@ export async function parseBackup(
       }
       map.set(name, data);
     }
+    ok = true;
     return {
       meta,
       files: map,
@@ -141,5 +157,6 @@ export async function parseBackup(
     throw e;
   } finally {
     if (encrypted) tar.fill(0);
+    if (!ok && unpacked !== null) for (const f of Object.values(unpacked)) f.fill(0);
   }
 }

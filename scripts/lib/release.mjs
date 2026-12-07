@@ -31,6 +31,15 @@ export const KNOWN_KINDS = new Set([
 ]);
 
 /**
+ * Kinds that end up under public/firmware/<tag>/. em-web is for update-em-web.mjs, not the site;
+ * unknown kinds are skipped so a newer release does not break an older flasher.
+ * @param {string} kind
+ */
+export function isShippedKind(kind) {
+  return KNOWN_KINDS.has(kind) && kind !== "em-web";
+}
+
+/**
  * @typedef {{ path: string, size: number, sha256: string, kind: string }} Entry
  * @typedef {{ format: 1, tag: string, files: Entry[] }} ParsedManifest
  * @typedef {{ getAsset(name: string): Promise<Uint8Array>, isPrerelease(): Promise<boolean> }} AssetSource

@@ -1,7 +1,8 @@
 // EMBK envelope (FLASHER-DESIGN.md, "Backup archive"). Header bytes 0..48 are the AES-GCM AAD.
 // Key = Argon2id(NFC UTF-8 passphrase, salt, 32 bytes). Rules mirror em-backup's decoder.
-import { argon2id } from "hash-wasm";
 import type { EnvelopeParams } from "../wasm/types";
+import type { Kdf } from "./kdf-core";
+import { defaultKdf } from "./kdf";
 
 /** The slice of the injected em-web module this file needs. */
 export interface EnvelopeCodec {
@@ -34,6 +35,7 @@ export type BackupErrorCode =
   | "E_ENV_RESERVED"
   | "E_ENV_PARAMS"
   | "E_KDF_FAILED"
+  | "E_KDF_DECLINED"
   | "E_DECRYPT"
   | "E_ARCHIVE";
 
@@ -74,7 +76,25 @@ function own(b: Uint8Array): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-/** Argon2id -> AES-256-GCM CryptoKey. Key bytes and password bytes are zeroed before return. */
+/** Asked before a KDF run whose parameters exceed the v1 defaults. Resolve true to go ahead. */
+export type ConfirmParams = (p: { mKib: number; t: number; p: number }) => Promise<boolean>;
+
+export interface EnvelopeOptions {
+  /** Argon2id runner. Default: a module Worker that is terminated after each run. */
+  kdf?: Kdf;
+  /** Asked when an opened file's header is costlier than v1. Without it such files are refused. */
+  confirmParams?: ConfirmParams;
+}
+
+/** True when the parameters cost more than the v1 defaults (seal always writes the defaults). */
+export function aboveDefaults(mKib: number, t: number, p: number): boolean {
+  return mKib > V1_M_KIB || t > V1_T || p > V1_P;
+}
+
+/**
+ * Argon2id -> AES-256-GCM CryptoKey. Argon2id runs in a worker, so the page stays responsive and
+ * the worker's memory is released afterwards. Key bytes and password bytes are zeroed before return.
+ */
 export async function deriveKey(
   passphrase: string,
   salt: Uint8Array,
@@ -82,29 +102,25 @@ export async function deriveKey(
   t: number,
   p: number,
   usage: "encrypt" | "decrypt",
+  kdf: Kdf = defaultKdf,
 ): Promise<CryptoKey> {
   const password = new TextEncoder().encode(normalizePassphrase(passphrase));
   let raw: Uint8Array | null = null;
+  let copy: Uint8Array<ArrayBuffer> | null = null;
   try {
     try {
-      raw = await argon2id({
-        password,
-        salt,
-        parallelism: p,
-        iterations: t,
-        memorySize: mKib,
-        hashLength: 32,
-        outputType: "binary",
-      });
+      raw = await kdf({ password, salt, mKib, t, p });
     } catch (e) {
       throw new BackupError("E_KDF_FAILED", "Key derivation failed (not enough memory?).", {
         cause: e,
       });
     }
-    return await crypto.subtle.importKey("raw", own(raw), { name: "AES-GCM" }, false, [usage]);
+    copy = own(raw);
+    return await crypto.subtle.importKey("raw", copy, { name: "AES-GCM" }, false, [usage]);
   } finally {
     password.fill(0);
     raw?.fill(0);
+    copy?.fill(0);
   }
 }
 
@@ -128,6 +144,7 @@ export async function seal(
   codec: EnvelopeCodec,
   plaintext: Uint8Array,
   passphrase: string,
+  opts: EnvelopeOptions = {},
 ): Promise<Uint8Array> {
   if (passphraseLength(passphrase) < MIN_PASSPHRASE_CODE_POINTS) {
     throw new BackupError("E_PASSPHRASE_SHORT", "The passphrase is too short.");
@@ -137,14 +154,20 @@ export async function seal(
   const iv = crypto.getRandomValues(new Uint8Array(IV_LEN));
   const header = codec.envelopeHeader({ kdf: 1, mKib: V1_M_KIB, t: V1_T, p: V1_P, salt, iv });
   if (header.length !== HEADER_LEN) throw new Error("envelopeHeader returned a bad length");
-  const key = await deriveKey(passphrase, salt, V1_M_KIB, V1_T, V1_P, "encrypt");
-  const ct = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv, additionalData: own(header), tagLength: 128 },
-      key,
-      own(plaintext),
-    ),
-  );
+  const key = await deriveKey(passphrase, salt, V1_M_KIB, V1_T, V1_P, "encrypt", opts.kdf);
+  const input = own(plaintext); // WebCrypto wants its own buffer; zeroed below
+  let ct: Uint8Array;
+  try {
+    ct = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: own(header), tagLength: 128 },
+        key,
+        input,
+      ),
+    );
+  } finally {
+    input.fill(0);
+  }
   const out = new Uint8Array(HEADER_LEN + ct.length);
   out.set(header, 0);
   out.set(ct, HEADER_LEN);
@@ -185,9 +208,29 @@ export async function open(
   codec: EnvelopeCodec,
   file: Uint8Array,
   passphrase: string,
+  opts: EnvelopeOptions = {},
 ): Promise<Uint8Array> {
   const params = parseEnvelope(codec, file);
-  const key = await deriveKey(passphrase, params.salt, params.mKib, params.t, params.p, "decrypt");
+  if (aboveDefaults(params.mKib, params.t, params.p)) {
+    // The header is untrusted until the tag verifies, and can ask for 256 MiB and many passes.
+    const ok =
+      (await opts.confirmParams?.({ mKib: params.mKib, t: params.t, p: params.p })) ?? false;
+    if (!ok) {
+      throw new BackupError(
+        "E_KDF_DECLINED",
+        "This backup asks for more key-derivation work than usual, and it was not approved.",
+      );
+    }
+  }
+  const key = await deriveKey(
+    passphrase,
+    params.salt,
+    params.mKib,
+    params.t,
+    params.p,
+    "decrypt",
+    opts.kdf,
+  );
   try {
     const pt = await crypto.subtle.decrypt(
       {

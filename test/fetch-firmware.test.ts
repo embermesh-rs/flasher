@@ -159,11 +159,20 @@ describe("fetch-firmware CLI", () => {
         "--ota-key-hex",
         OTA_KEY,
       ],
-      { encoding: "utf8" },
+      { encoding: "utf8", env: { ...process.env, CI: "", EMBERMESH_DOCKER_BUILD: "" } },
     );
     expect(r.stderr).toBe("");
     expect(r.status).toBe(0);
     expect(r.stdout).toMatch(/manifest verified/);
+    expect(r.stdout).toContain(key.hex); // the key used is printed
+  });
+  it("refuses the override flags when CI is set", () => {
+    const r = spawnSync(process.execPath, [script, "--dry-run", "--allow-placeholder"], {
+      encoding: "utf8",
+      env: { ...process.env, CI: "true" },
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/refused in CI/);
   });
 });
 

@@ -6,6 +6,7 @@
 // A native <dialog> opened with showModal() also gives us the focus trap, an inert page behind it
 // and Escape handling; focus returns to the control that was focused before.
 import type { UserPort } from "../drivers/types";
+import { FsaError, pickDrive } from "../transport/fsa";
 import { h, snapshotFocus } from "./dom";
 import { typedMatches } from "./rules";
 
@@ -15,17 +16,6 @@ export class UserCancelledError extends Error {
     super(message);
     this.name = "UserCancelledError";
   }
-}
-
-const MAX_CURRENT_UF2 = 16 * 1024 * 1024;
-
-interface DirectoryPickerHost {
-  showDirectoryPicker(options?: {
-    mode?: "read" | "readwrite";
-  }): Promise<FileSystemDirectoryHandle>;
-}
-function hasDirectoryPicker(w: Window): w is Window & DirectoryPickerHost {
-  return "showDirectoryPicker" in w && typeof w.showDirectoryPicker === "function";
 }
 
 interface Api<T> {
@@ -115,6 +105,10 @@ export function createUserPort(): UserPort {
 
   return {
     pickPort(req) {
+      if (req.filters.length === 0) {
+        // An empty filter list would offer every serial port on the machine.
+        return Promise.reject(new Error("pickPort needs at least one device filter"));
+      }
       return show<SerialPort>(
         "Choose the node's port",
         (api) => {
@@ -132,22 +126,20 @@ export function createUserPort(): UserPort {
             }
             choose.disabled = true;
             api.setError("");
-            navigator.serial
-              .requestPort(req.filters.length > 0 ? { filters: req.filters } : {})
-              .then(
-                (port) => {
-                  api.resolve(port);
-                },
-                (e: unknown) => {
-                  choose.disabled = false;
-                  if (e instanceof DOMException && e.name === "NotFoundError") {
-                    api.setError("No port was chosen. Choose again, or cancel.");
-                  } else {
-                    api.setError(e instanceof Error ? e.message : "The port could not be opened.");
-                  }
-                  choose.focus();
-                },
-              );
+            navigator.serial.requestPort({ filters: req.filters }).then(
+              (port) => {
+                api.resolve(port);
+              },
+              (e: unknown) => {
+                choose.disabled = false;
+                if (e instanceof DOMException && e.name === "NotFoundError") {
+                  api.setError("No port was chosen. Choose again, or cancel.");
+                } else {
+                  api.setError(e instanceof Error ? e.message : "The port could not be opened.");
+                }
+                choose.focus();
+              },
+            );
           });
           api.footer.append(cancel, choose);
           return choose;
@@ -172,15 +164,11 @@ export function createUserPort(): UserPort {
             cancelByRejecting(api);
           });
           choose.addEventListener("click", () => {
-            if (!hasDirectoryPicker(window)) {
-              api.setError("This browser cannot open a folder. Use Chrome or Edge on desktop.");
-              return;
-            }
             choose.disabled = true;
             api.setError("");
-            // showDirectoryPicker() is called here, synchronously, inside the click.
-            const picked = window.showDirectoryPicker({ mode: "read" });
-            void readDrive(picked).then(
+            // fsa.pickDrive() opens the picker synchronously (before its first await), so it
+            // runs inside this click's user gesture. It also owns the size caps.
+            void pickDrive().then(
               (files) => {
                 api.resolve(files);
               },
@@ -277,22 +265,14 @@ export function createUserPort(): UserPort {
   };
 }
 
-async function readDrive(
-  picking: Promise<FileSystemDirectoryHandle>,
-): Promise<{ infoUf2: string; currentUf2: Uint8Array }> {
-  const dir = await picking;
-  const info = await (await dir.getFileHandle("INFO_UF2.TXT")).getFile();
-  const current = await (await dir.getFileHandle("CURRENT.UF2")).getFile();
-  if (current.size > MAX_CURRENT_UF2) {
-    throw new Error("CURRENT.UF2 is larger than expected, so this is not the bootloader drive.");
-  }
-  return {
-    infoUf2: await info.text(),
-    currentUf2: new Uint8Array(await current.arrayBuffer()),
-  };
-}
-
 function driveMessage(e: unknown): string {
+  if (e instanceof FsaError) {
+    if (e.code === "E_CANCELLED") return "No folder was chosen. Choose again, or cancel.";
+    if (e.code === "E_FILE_TOO_BIG") {
+      return `${e.message} This is not the bootloader drive.`;
+    }
+    return "That folder is not the bootloader drive: INFO_UF2.TXT or CURRENT.UF2 is missing.";
+  }
   if (e instanceof DOMException) {
     if (e.name === "AbortError") return "No folder was chosen. Choose again, or cancel.";
     if (e.name === "NotFoundError") {

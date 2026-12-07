@@ -4,3 +4,5 @@ public/firmware/
 *.log
 .env
 .DS_Store
+*.embackup
+*-PLAINTEXT.tar

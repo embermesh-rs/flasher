@@ -4,6 +4,9 @@
 .env.*
 node_modules
 dist
+public/firmware
+**/*.embackup
+**/*-PLAINTEXT.tar
 coverage
 *.log
 .DS_Store

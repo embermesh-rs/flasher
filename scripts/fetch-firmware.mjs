@@ -3,19 +3,20 @@
 // signed manifest and every file. Anything that does not match aborts the build.
 // Usage: node scripts/fetch-firmware.mjs [--dry-run] [--fixture-dir DIR] [--allow-placeholder]
 //          [--pubkey-hex HEX[,HEX] --ota-key-hex HEX (only with --allow-placeholder)]
+// The override flags are for local tests; they are refused when CI is set or in a Docker build.
 // Env: EM_RELEASE_REPO (default embermesh-rs/embermesh), GITHUB_TOKEN.
 // Revoking a release = remove its tag from firmware.json.
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertKeysPinned, readPinnedKeys } from "./lib/keys.mjs";
+import { resolveKeys } from "./lib/keys.mjs";
 import {
   assertTag,
   dirSource,
   githubSource,
   isRecord,
-  KNOWN_KINDS,
+  isShippedKind,
   loadVerifiedTag,
 } from "./lib/release.mjs";
 
@@ -57,8 +58,8 @@ export async function runFetch(o) {
       source: o.makeSource(tag),
       pubkeysHex: o.keys.pubkeysHex,
       otaKeyHex: o.keys.otaKeyHex,
-      // em-web is for update-em-web.mjs, not the site.
-      wantKinds: (k) => KNOWN_KINDS.has(k) && k !== "em-web",
+      // em-web is for update-em-web.mjs, not the site (see isShippedKind).
+      wantKinds: isShippedKind,
     });
     log(`${tag}: manifest verified, ${String(v.files.size)} files checked`);
     verified.push({ tag, v });
@@ -100,12 +101,7 @@ async function main() {
       "ota-key-hex": { type: "string" },
     },
   });
-  const allow = values["allow-placeholder"] === true;
-  let keys = await readPinnedKeys(root);
-  assertKeysPinned(keys, allow);
-  if (allow && values["pubkey-hex"] !== undefined && values["ota-key-hex"] !== undefined) {
-    keys = { pubkeysHex: values["pubkey-hex"].split(","), otaKeyHex: values["ota-key-hex"] };
-  }
+  const keys = await resolveKeys(root, values, "fetch-firmware");
   const fixture = values["fixture-dir"];
   const repo = process.env["EM_RELEASE_REPO"] ?? "embermesh-rs/embermesh";
   const token = process.env["GITHUB_TOKEN"];

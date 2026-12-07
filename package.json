@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "vite",
     "fetch": "node scripts/fetch-firmware.mjs",
+    "verify-firmware": "node scripts/verify-firmware.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "lint": "eslint . && prettier --check .",

@@ -52,6 +52,8 @@ export interface RestoreFile {
   same: boolean;
   full: boolean;
   content: string;
+  /** What parseBackup reported; absent until the file has been parsed (demo samples). */
+  parsed?: { unencrypted: boolean; warning: string | null };
 }
 
 export interface SavedBackup {

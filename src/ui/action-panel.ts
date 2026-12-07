@@ -3,6 +3,7 @@
 import { fill, h, svgIcon, type Child } from "./dom";
 import { MIN_PASSPHRASE_CODE_POINTS } from "../backup/envelope";
 import { canStart, confirmCode } from "./rules";
+import { verifyLines } from "./restore-text";
 import {
   ROLE_BLURBS,
   ROLE_NAMES,
@@ -465,11 +466,13 @@ export function renderActionPanel(
         ? h(
             "div",
             { class: "verify" },
-            h(
-              "div",
-              {},
-              h("span", { class: "k", "aria-hidden": "true" }, "✓"),
-              h("span", {}, "Backup decrypted, manifest and SHA-256 of every file verified"),
+            ...verifyLines(bk).map((l) =>
+              h(
+                "div",
+                l.ok ? {} : { class: "warn danger", role: "alert" },
+                h("span", { class: "k", "aria-hidden": "true" }, l.ok ? "✓" : "!"),
+                h("span", {}, l.text),
+              ),
             ),
             h(
               "div",

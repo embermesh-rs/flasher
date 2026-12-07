@@ -9,7 +9,7 @@ import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertKeysPinned, readPinnedKeys } from "./lib/keys.mjs";
+import { resolveKeys } from "./lib/keys.mjs";
 import {
   dirSource,
   extractFromTarGz,
@@ -104,12 +104,7 @@ async function main() {
   const tag = positionals[0];
   if (tag === undefined || positionals.length !== 1)
     throw new Error("usage: update-em-web.mjs <tag>");
-  const allow = values["allow-placeholder"] === true;
-  let keys = await readPinnedKeys(root);
-  assertKeysPinned(keys, allow);
-  if (allow && values["pubkey-hex"] !== undefined && values["ota-key-hex"] !== undefined) {
-    keys = { pubkeysHex: values["pubkey-hex"].split(","), otaKeyHex: values["ota-key-hex"] };
-  }
+  const keys = await resolveKeys(root, values, "update-em-web");
   const fixture = values["fixture-dir"];
   const repo = process.env["EM_RELEASE_REPO"] ?? "embermesh-rs/embermesh";
   const token = process.env["GITHUB_TOKEN"];
