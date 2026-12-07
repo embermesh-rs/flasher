@@ -9,23 +9,35 @@
  *   `yes`: case-insensitive substrings of prompt titles to accept; "*" accepts every prompt.
  *   `drive`: reads the board's bootloader drive (nRF52); absent for ESP32-S3.
  *   `usb`: the bench navigator.usb (usb.mjs, nRF54L15); its chooser offers only the one probe.
+ *   `stopAt`: title substrings of instructions the bench stops at (they need a button press).
  */
-export function makeUserPort({ yes, log, serial, drive = null, usb = null }) {
+export function makeUserPort({ yes, log, serial, drive = null, usb = null, stopAt = [] }) {
   const prompts = [];
   const accepts = (title) => yes.some((y) => y === "*" || title.toLowerCase().includes(y.toLowerCase()));
-  return {
+  const port = {
     prompts,
-    async confirm({ title, body, typed }) {
+    /** The title of the instruction the bench stopped at (`stopAt`), or null. */
+    stoppedAt: null,
+    async confirm({ title, body, typed, action }) {
       const ok = accepts(title);
       prompts.push({ kind: "confirm", title, typed: typed ?? null, answer: ok });
       // The body can carry the device's MAC and flash facts, never keys; print its first line only.
       log(
-        `PROMPT confirm "${title}"${typed ? ` (typed: ${typed})` : ""} -> ${ok ? "YES" : "NO (not in --yes)"}` +
+        `PROMPT confirm "${title}"${typed ? ` (typed: ${typed})` : ""}${action ? ` [${action}]` : ""} -> ${ok ? "YES" : "NO (not in --yes)"}` +
           `\n         ${String(body).split("\n")[0]}`,
       );
       return ok;
     },
     async instruct({ title, body, action }) {
+      // The bench cannot press a button: an instruction listed in `stopAt` (title substring) is
+      // shown in full and then closed, as a user closing the dialog would.
+      if (stopAt.some((s) => title.toLowerCase().includes(s.toLowerCase()))) {
+        prompts.push({ kind: "instruct", title, answer: false });
+        port.stoppedAt = title;
+        log(`PROMPT instruct "${title}" [${action}] -> BENCH STOP (closed; the bench cannot press buttons)`);
+        for (const line of String(body).split("\n")) if (line.trim() !== "") log(`         ${line}`);
+        throw new Error(`bench stop at instruction "${title}"`);
+      }
       prompts.push({ kind: "instruct", title, answer: true });
       log(`PROMPT instruct "${title}" [${action}] ${String(body).split("\n")[0]} -> continuing`);
     },
@@ -49,4 +61,5 @@ export function makeUserPort({ yes, log, serial, drive = null, usb = null }) {
       return drive();
     },
   };
+  return port;
 }

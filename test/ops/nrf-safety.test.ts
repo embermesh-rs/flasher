@@ -220,6 +220,8 @@ describe("S3: the OTAFIX updater goes over DFU as a bootloader image", () => {
         wipe: r.images.wipe,
         install: r.images.app,
         after: "restore",
+        passphrase: null,
+        save: () => Promise.resolve(),
       } satisfies OtafixRequestNrf,
       r.session,
       r.ctx().ctx,
@@ -245,7 +247,14 @@ describe("S3: the OTAFIX updater goes over DFU as a bootloader image", () => {
     const e = await failure(
       otafixUpdate(
         r.driver(),
-        { updater: r.images.updater, wipe: r.images.wipe, install: r.images.app, after: "restore" },
+        {
+          updater: r.images.updater,
+          wipe: r.images.wipe,
+          install: r.images.app,
+          after: "restore",
+          passphrase: null,
+          save: () => Promise.resolve(),
+        },
         r.session,
         r.ctx().ctx,
       ),
@@ -276,7 +285,14 @@ describe("S3: the OTAFIX updater goes over DFU as a bootloader image", () => {
     const e = await failure(
       otafixUpdate(
         r.driver(),
-        { updater: bad, wipe: r.images.wipe, install: r.images.app, after: "restore" },
+        {
+          updater: bad,
+          wipe: r.images.wipe,
+          install: r.images.app,
+          after: "restore",
+          passphrase: null,
+          save: () => Promise.resolve(),
+        },
         r.session,
         r.ctx().ctx,
       ),

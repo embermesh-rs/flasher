@@ -6,8 +6,14 @@ import { DeviceError } from "../../src/drivers/types";
 import { OpError } from "../../src/ops/common";
 import { erase } from "../../src/ops/erase";
 import { flash } from "../../src/ops/flash";
-import { otafixUpdate, type OtafixRequestNrf } from "../../src/ops/otafix";
+import {
+  otafixFinish,
+  otafixResumable,
+  otafixUpdate,
+  type OtafixFinishRequestNrf,
+} from "../../src/ops/otafix";
 import { restore } from "../../src/ops/restore";
+import { journalRead, type JournalEntry } from "../../src/ops/session";
 import { currentUf2 } from "../drivers/nrf52/fake-nrf";
 import { NrfRig, PIN, STOCK_ID, startsWith } from "./nrf-rig";
 import { PASS, journal, useOps } from "./setup";
@@ -357,12 +363,15 @@ describe("nRF52 erase", () => {
   });
 });
 
-function otafixReq(r: NrfRig, o: Partial<OtafixRequestNrf> = {}): OtafixRequestNrf {
+function otafixReq(r: NrfRig, o: Partial<OtafixFinishRequestNrf> = {}): OtafixFinishRequestNrf {
   return {
     updater: r.images.updater,
     wipe: r.images.wipe,
     install: r.images.app,
     after: "restore",
+    // Every OTAFIX run saves its backup as a file first.
+    passphrase: PASS,
+    save: () => Promise.resolve(),
     ...o,
   };
 }
@@ -512,6 +521,7 @@ describe("nRF52 OTAFIX update", () => {
       op: "otafix",
       board: "rak3401-1w",
       step: "check bootloader",
+      device: "0123456789ABCDEF",
     });
     // The backup is still in the session for a restore.
     expect(r.session.backups).toHaveLength(1);
@@ -532,6 +542,337 @@ describe("nRF52 OTAFIX update", () => {
     expect(e.code).toBe("E_NOT_BLANK");
     expect(JSON.parse(journal() ?? "null")).toMatchObject({ op: "otafix", step: "check blank" });
     expect(r.dfuNames()).toEqual(["maint", "updater", "maint", "wipe", "maint"]);
+  });
+});
+
+describe("nRF52 OTAFIX update: the board comes back only after a double-press", () => {
+  it("asks for a double-press once the updater is in; the board is off USB until then", async () => {
+    const r = await rig();
+    const seenOff: boolean[] = [];
+    const instruct = r.fb.ui.instruct.bind(r.fb.ui);
+    r.fb.ui.instruct = (q) => {
+      seenOff.push(r.inBle && r.fb.now === "off");
+      return instruct(q);
+    };
+    await otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+    expect(seenOff).toEqual([true]);
+    expect(r.taps).toHaveLength(1);
+    const body = r.taps[0]?.body ?? "";
+    expect(body).toContain("The new bootloader is installed.");
+    expect(body).toContain("double-press the reset button on the WisBlock base board quickly");
+    expect(body).toContain("two presses within half a second");
+    expect(body).toContain("The board's USB drive will appear.");
+    expect(body).toContain("3401_DFU");
+    expect(r.dfuNames()).toEqual(["maint", "updater", "maint", "wipe", "maint", "release-app"]);
+    expect(r.fb.now).toBe("app");
+    expect(journal()).toBeNull();
+  });
+
+  it("didn't work: offers the chooser, then 'Try again', and instructs again", async () => {
+    const r = await rig();
+    const before = r.regions();
+    r.missedTaps = 2;
+    await otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+    expect(r.taps).toHaveLength(3);
+    expect(r.confirms.filter((c) => c.title === "Didn't work? Try again")).toHaveLength(2);
+    // Each failed try fell back to the port chooser, which had nothing to offer.
+    expect(r.fb.picks.filter((p) => p.got === null).length).toBeGreaterThanOrEqual(2);
+    expect(r.regions()).toEqual(before);
+    expect(r.fb.now).toBe("app");
+  });
+
+  it("declining another try stops safely in Bluetooth DFU mode; the journal can be finished", async () => {
+    const r = await rig();
+    r.missedTaps = 1;
+    r.decline = ["Didn't work"];
+    const e = await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("E_OTAFIX_PAUSED");
+    expect(e.message).toContain("Bluetooth update mode");
+    expect(e.message).toContain("Finish bootloader update");
+    expect(r.inBle).toBe(true);
+    expect(r.wipes).toBe(0);
+    const entry = journalRead();
+    expect(entry).toEqual({
+      op: "otafix",
+      board: "rak3401-1w",
+      step: "double-press reset",
+      device: "0123456789ABCDEF",
+    });
+    expect(otafixResumable(entry, "rak3401-1w")).toBe(true);
+  });
+
+  it("closing the instruction stops safely; Finish later wipes, puts the data back and installs", async () => {
+    const r = await rig();
+    const before = r.regions();
+    r.closeTap = true;
+    const e = await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("E_OTAFIX_PAUSED");
+    expect(e.message).toContain("3401_DFU");
+    expect(e.message).toContain("in the file you saved");
+    expect(r.wipes).toBe(0);
+    expect(r.regions()).toEqual(before);
+    expect(otafixResumable(journalRead(), "rak3401-1w")).toBe(true);
+
+    // Later: the user double-presses reset and connects again (a new driver, the same tab).
+    r.closeTap = false;
+    r.inBle = false;
+    r.fb.doubleTap();
+    await otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+    expect(r.wipes).toBe(1);
+    expect(r.updates).toBe(1);
+    expect(r.regions()).toEqual(before);
+    expect(r.fb.now).toBe("app");
+    expect(startsWith(r.fb.appArea, r.appBin)).toBe(true);
+    expect(journal()).toBeNull();
+  });
+
+  it("Finish after the tab closed puts the data back from the saved file", async () => {
+    const r = await rig();
+    const before = r.regions();
+    const files: Uint8Array[] = [];
+    r.closeTap = true;
+    const e = await failure(
+      otafixUpdate(
+        r.driver(),
+        otafixReq(r, {
+          passphrase: PASS,
+          save: (_n, b) => {
+            files.push(b.slice());
+            return Promise.resolve();
+          },
+        }),
+        r.session,
+        r.ctx().ctx,
+      ),
+    );
+    expect(e.code).toBe("E_OTAFIX_PAUSED");
+    expect(e.message).toContain("in the file you saved");
+    const file = files[0];
+    if (file === undefined) throw new Error("nothing saved");
+    // The tab closed: the session backup is gone.
+    r.session.clear();
+    r.closeTap = false;
+    r.inBle = false;
+    r.fb.doubleTap();
+    const t = r.ctx();
+    await otafixFinish(
+      r.driver(),
+      otafixReq(r, { archive: { bytes: file, passphrase: PASS } }),
+      r.session,
+      t.ctx,
+    );
+    expect(t.logs.some((l) => l.text.includes("backup file you opened"))).toBe(true);
+    expect(r.regions()).toEqual(before);
+    expect(r.fb.now).toBe("app");
+    expect(journal()).toBeNull();
+  });
+
+  it("Finish uses the backup taken earlier in the tab when the data was already wiped", async () => {
+    const r = await rig();
+    const before = r.regions();
+    // The run breaks after the wipe: maint (for the blank check) answers with a protocol the
+    // flasher refuses, so the node is left running maint with its data wiped.
+    const become = r.fb.become.bind(r.fb);
+    r.fb.become = (p) => {
+      become(p);
+      if (r.wipes > 0) r.fb.protocol = 99;
+    };
+    const e = await failure(
+      otafixUpdate(
+        r.driver(),
+        // Saved, so the next backup of this node replaces (and zeroes) it in the session.
+        otafixReq(r, { passphrase: PASS, save: () => Promise.resolve() }),
+        r.session,
+        r.ctx().ctx,
+      ),
+    );
+    expect(e).toBeInstanceOf(DeviceError);
+    expect(r.wipes).toBe(1);
+    expect(r.fb.runsMaint()).toBe(true);
+    for (const reg of r.fb.regions.values()) expect(blank(reg)).toBe(true);
+    expect(otafixResumable(journalRead(), "rak3401-1w", "0123456789abcdef")).toBe(true);
+    expect(otafixResumable(journalRead(), "rak3401-1w", "FFFFFFFFFFFFFFFF")).toBe(false);
+
+    r.fb.become = become;
+    r.fb.protocol = 1;
+    // The node still runs maint: Connect finds it there.
+    expect(r.fb.now).toBe("maint");
+    const t = r.ctx();
+    await otafixFinish(r.driver(), otafixReq(r), r.session, t.ctx);
+    expect(t.logs.some((l) => l.text.includes("taken earlier in this tab"))).toBe(true);
+    expect(r.regions()).toEqual(before);
+    expect(r.fb.now).toBe("app");
+    expect(journal()).toBeNull();
+  });
+
+  it("Finish refuses a node that does not have the new bootloader; nothing is written", async () => {
+    const r = await rig();
+    const e = await failure(otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("E_BOOTLOADER");
+    expect(e.message).toContain("Update the bootloader");
+    expect(r.fb.dfus).toEqual([]);
+    expect(journal()).toBeNull();
+  });
+
+  it("the wipe tool landing in Bluetooth DFU mode is handled with the same double-press", async () => {
+    const r = await rig();
+    const before = r.regions();
+    r.wipeLandsInBle = true;
+    await otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+    expect(r.taps.map((x) => x.body.split(" To continue")[0])).toEqual([
+      "The new bootloader is installed.",
+      "The wipe tool has run.",
+    ]);
+    expect(r.regions()).toEqual(before);
+    expect(r.fb.now).toBe("app");
+  });
+
+  it("no app, and the final wipe left the board in Bluetooth DFU mode: says it is safe", async () => {
+    const r = await rig();
+    r.wipeLandsInBle = true;
+    const t = r.ctx();
+    await otafixUpdate(
+      r.driver(),
+      otafixReq(r, {
+        after: "fresh",
+        install: null,
+        passphrase: PASS,
+        save: () => Promise.resolve(),
+      }),
+      r.session,
+      t.ctx,
+    );
+    expect(r.inBle).toBe(true);
+    const last = t.logs.at(-1);
+    expect(last?.level).toBe("warn");
+    expect(last?.text).toContain("Bluetooth update mode");
+    expect(last?.text).toContain("3401_DFU");
+    expect(last?.text).toContain("not broken");
+  });
+
+  it("otafixResumable: only an OTAFIX run of this board that got to the updater", () => {
+    const at = (step: string, op: JournalEntry["op"] = "otafix", board = "rak3401-1w") => ({
+      op,
+      board,
+      step,
+    });
+    expect(otafixResumable(null, "rak3401-1w")).toBe(false);
+    expect(otafixResumable(at("backup"), "rak3401-1w")).toBe(false);
+    expect(otafixResumable(at("save backup"), "rak3401-1w")).toBe(false);
+    for (const s of [
+      "updater",
+      "double-press reset",
+      "check bootloader",
+      "wipe",
+      "finish",
+      "install",
+    ]) {
+      expect(otafixResumable(at(s), "rak3401-1w")).toBe(true);
+    }
+    expect(otafixResumable(at("wipe", "flash"), "rak3401-1w")).toBe(false);
+    expect(otafixResumable(at("wipe", "otafix", "heltec-t1"), "rak3401-1w")).toBe(false);
+  });
+});
+
+describe("nRF52 OTAFIX: safety of the update and of Finish", () => {
+  /** Pause a run at the double-press (data intact), then let the board come back on USB. */
+  async function paused(r: NrfRig): Promise<void> {
+    r.closeTap = true;
+    const e = await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("E_OTAFIX_PAUSED");
+    r.closeTap = false;
+    r.inBle = false;
+    r.fb.doubleTap();
+  }
+
+  it("refuses an update whose backup is not saved as a file, whatever comes after", async () => {
+    const r = await rig();
+    for (const after of ["restore", "fresh"] as const) {
+      const e = await failure(
+        otafixUpdate(
+          r.driver(),
+          { updater: r.images.updater, wipe: r.images.wipe, install: r.images.app, after },
+          r.session,
+          r.ctx().ctx,
+        ),
+      );
+      expect(e.code).toBe("E_BAD_REQUEST");
+    }
+    expect(r.fb.touches).toBe(0);
+  });
+
+  it("Finish refuses a node that runs an app (no stopped run): nothing is written", async () => {
+    const r = await rig({ bootVersion: PIN.version, bootBoardId: PIN.boardId });
+    const e = await failure(otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("E_REFUSED");
+    expect(r.fb.dfus).toEqual([]);
+  });
+
+  it("Finish puts back the node's data as it is now while it is there, not an older tab backup", async () => {
+    const r = await rig();
+    await paused(r);
+    // The data changed since the earlier backup (or this is another node's newer state).
+    const lfs = r.fb.regions.get(2);
+    if (lfs === undefined) throw new Error("no lfs");
+    lfs[100] = (lfs[100] ?? 0) ^ 0x5a;
+    const now = r.regions();
+    const t = r.ctx();
+    await otafixFinish(r.driver(), otafixReq(r), r.session, t.ctx);
+    expect(t.logs.some((l) => l.text.includes("backup just taken"))).toBe(true);
+    expect(r.regions()).toEqual(now);
+  });
+
+  it("Finish refuses another device than the one the journal names; nothing is wiped", async () => {
+    const r = await rig();
+    await paused(r);
+    expect(journalRead()?.device).toBe("0123456789ABCDEF");
+    r.fb.deviceId = Uint8Array.from(Buffer.from("FEDCBA9876543210", "hex"));
+    const before = r.regions();
+    const e = await failure(otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("E_DEVICE_MISMATCH");
+    expect(r.wipes).toBe(0);
+    expect(r.regions()).toEqual(before);
+    expect(journalRead()?.device).toBe("0123456789ABCDEF");
+  });
+
+  /** After the backup's maint run, the bootloader port is no longer granted: the chooser is used. */
+  function revokeBootGrantAfterMaint(r: NrfRig): void {
+    const become = r.fb.become.bind(r.fb);
+    let done = false;
+    r.fb.become = (p) => {
+      if (p === "maint" && !done) {
+        done = true;
+        r.fb.serial.granted.delete(r.fb.bootPort);
+      }
+      become(p);
+    };
+  }
+
+  it("refuses the updater on a bootloader port chosen by hand after maint proved the device", async () => {
+    const r = await rig();
+    revokeBootGrantAfterMaint(r);
+    const e = await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("DEVICE_UNVERIFIED");
+    expect(r.updates).toBe(0);
+    expect(r.wipes).toBe(0);
+  });
+
+  it("accepts a hand-chosen port whose USB serial number is the device id", async () => {
+    const r = await rig();
+    r.fb.bootPort.serialNumber = "0123456789ABCDEF";
+    revokeBootGrantAfterMaint(r);
+    await otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+    expect(r.updates).toBe(1);
+    expect(r.wipes).toBe(1);
+  });
+
+  it("refuses a bootloader port whose USB serial number names another device", async () => {
+    const r = await rig();
+    r.fb.bootPort.serialNumber = "FEDCBA9876543210";
+    revokeBootGrantAfterMaint(r);
+    const e = await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("DEVICE_CHANGED");
+    expect(r.updates).toBe(0);
   });
 });
 

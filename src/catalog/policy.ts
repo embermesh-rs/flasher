@@ -71,20 +71,22 @@ export function rolesFor(
 }
 
 /**
- * OTAFIX bootloader updates are switched off until the 2026-12-07 bench failure is understood: a
- * Heltec T1 on its stock 0.9.0 bootloader did not come back on USB after the serial-DFU update.
- * Set to true only after a bench update succeeds on every listed board.
+ * Boards whose OTAFIX update has passed on the bench (updater, double-press back to USB, wipe,
+ * data restore, app install). Only these are offered the update. Heltec T1: 2026-12-07. Add a board
+ * only after the same bench run passes on it.
  */
-let otafixOn = false;
+export const OTAFIX_BENCH_TESTED: readonly string[] = ["heltec-t1"];
 
-/** Whether the site offers OTAFIX updates. */
-export function otafixEnabled(): boolean {
-  return otafixOn;
+let otafixAll = false;
+
+/** Whether the site offers the OTAFIX update for this board. */
+export function otafixEnabled(board: string): boolean {
+  return otafixAll || OTAFIX_BENCH_TESTED.includes(board);
 }
 
-/** Tests only: switch OTAFIX updates on or off. */
+/** Tests only: offer OTAFIX for every board (true) or only the bench-tested ones (false). */
 export function setOtafixEnabled(on: boolean): void {
-  otafixOn = on;
+  otafixAll = on;
 }
 
 /**
@@ -97,7 +99,7 @@ export function otafixFor(
   board: string,
   driveBoardId?: string,
 ): ManifestFile | null {
-  if (!otafixOn) return null;
+  if (!otafixEnabled(board)) return null;
   const all = files.filter((f) => f.kind === "otafix-dfu" && f.board === board);
   if (driveBoardId === undefined) return all[0] ?? null;
   return all.find((f) => otafixAccepts(f, driveBoardId)) ?? null;

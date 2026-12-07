@@ -247,21 +247,57 @@ Steps the page runs:
 1. Checks the bootloader's Board-ID, the installed version and the SoftDevice against the package.
 2. Backs up the whole node (kept in the tab, saved as a file if you ask).
 3. Asks you to confirm the node is on USB power.
-4. Sends the updater. The new bootloader starts.
-5. Asks you to choose the bootloader drive again. It must report the new version.
-6. Checks it is still the same board, sends the wipe tool and checks every data area is blank.
-7. Writes your identity and contacts back, if you chose that.
-8. Installs the app, or, with **No firmware**, sends the wipe tool again.
+4. Sends the updater. The node restarts and copies the new bootloader into place; the page waits a
+   few seconds for that.
+5. Asks you to **double-press reset**: two presses within half a second (on the Heltec T1,
+   double-click the power button). Until you do, the node shows nothing on USB. This is expected:
+   the update erased the app, and with no app OTAFIX waits in Bluetooth update mode. It advertises
+   as `<BOARD>_DFU` (`T1_DFU`, `3401_DFU`, `XIAO_DFU`, `LGTE_DFU`). The double-press brings the UF2
+   drive and the bootloader port back. If the drive does not appear, the page offers the port
+   chooser and then **Try again**.
+6. Asks you to choose the bootloader drive again. It must report the new version.
+7. Checks it is still the same board, sends the wipe tool and checks every data area is blank. The
+   wipe tool restarts the node into its UF2 drive by itself; if it does not come back, the page asks
+   for the double-press again.
+8. Writes your identity and contacts back, if you chose that.
+9. Installs the app, or, with **No firmware**, sends the wipe tool again.
+
+### Stopping at the double-press, and finishing later
+
+You can stop at step 5: close the instruction, or answer **Stop** to **Try again**. The node is safe.
+It waits in Bluetooth update mode with the new bootloader, and its data is still there. The backup
+from step 2 stays in the tab.
+
+To finish:
+
+1. Double-press reset so the UF2 drive appears.
+2. Choose **Connect**. The device panel shows the new bootloader and no app.
+3. Open the **Bootloader** tab. It now offers **Finish bootloader update**. It checks the drive
+   reports the new version and backs up the node again. Then it sends the wipe tool, checks the
+   data areas are blank, writes your data back and installs the app you choose. If the backup from
+   before the update is still in the tab and the node's data is already gone, your data comes from it. Finish is offered only when the node runs no app.
+
+If the page was closed after the updater went on, the banner at the top says the bootloader update
+did not finish and offers **Finish bootloader update**. It opens the Bootloader tab for that board;
+then connect and start it. If the node had already been wiped when the page closed, finish, then use
+**Restore** with the backup file you saved.
+
+A node with OTAFIX and no working app (for example after an install that was cut short) also waits in
+Bluetooth update mode. You can update it over Bluetooth with a DFU app, or double-press reset to
+bring its USB drive back.
 
 Your choices:
 
-- **Also download the backup as a file**: on by default. It is the only way back if you close the
-  tab. It is required when you start fresh.
+- **Also download the backup as a file**: required. The update can stop part way (at the
+  double-press, or after the wipe), and the file is the way back if you close the tab. To finish a
+  stopped update you may open that file on the Restore tab instead.
 - **After the wipe**: **Put my identity and contacts back** (from the backup in step 2) or **Start
   fresh**.
 - **Then install**: a role, or **No firmware**. With **No firmware** the node ends blank in its
   bootloader: the drive shows and it runs nothing until you install firmware. Use it to hand a board
-  on or to start clean with another firmware.
+  on or to start clean with another firmware. The wipe tool stays in place of the app, so the node
+  keeps coming back to its UF2 drive rather than Bluetooth update mode. If it ever shows nothing on
+  USB, the page says so: double-press reset to bring the drive back.
 
 ### The wipe .uf2
 
@@ -306,9 +342,13 @@ it when you ask for help.
 data lines. On an ESP32-S3, hold BOOT while you plug it in. On an nRF52840, double-tap reset so the
 bootloader drive appears.
 
-**Double-tap reset.** Press the reset button twice quickly. The Heltec T1 uses a double-click of the
-power button. The bootloader drive appears. This is how you reach a board that runs other firmware or
-does not start.
+**Double-tap reset.** Press the reset button twice quickly, within half a second. The Heltec T1 uses
+a double-click of the power button. The bootloader drive appears. This is how you reach a board that
+runs other firmware or does not start.
+
+**An nRF52840 with OTAFIX shows nothing on USB.** With no working app, OTAFIX waits in Bluetooth
+update mode and advertises as `<BOARD>_DFU` (for example `T1_DFU`). That is safe. Double-tap reset to
+bring its drive back, or update it over Bluetooth with a DFU app.
 
 **"Could not open the serial port" / port busy.** Another tab or program holds the port. Close serial
 monitors, other tabs of this site, other flasher pages and any tool such as `cargo xtask` or

@@ -49,6 +49,11 @@ export interface UiBoard {
   otafixPin?: OtafixBootloader | null;
   /** Why the connected node cannot take that update (wrong Board-ID, not older, SoftDevice). */
   otafixBlock?: string | null;
+  /**
+   * The new bootloader is on the node but the update did not finish (the journal says so, or the
+   * app area is blank): the Bootloader tab offers "Finish bootloader update".
+   */
+  otafixFinish?: boolean;
   /** Manifest path of the board's wipe .uf2 (a plain download), if the release has one. */
   wipeUf2?: string | null;
 }

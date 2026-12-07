@@ -3,7 +3,9 @@ import { BackupError } from "../backup/envelope";
 import { ManifestError } from "../catalog/manifest";
 import { DriverUnavailableError } from "../drivers";
 import { DeviceError, type DeviceState } from "../drivers/types";
+import { bluetoothDfuText, doublePressText } from "../drivers/nrf52/hints";
 import { OpError } from "../ops/common";
+import { otafixResumable } from "../ops/otafix";
 import type { JournalEntry, JournalOp } from "../ops/session";
 import { FsaError } from "../transport/fsa";
 import { UserCancelledError } from "./userport";
@@ -65,6 +67,8 @@ export function describeError(e: unknown, advise = false): Described {
   if (e instanceof OpError) {
     if (e.code === "E_CANCELLED") return { kind: "cancelled", text: "Cancelled.", code: e.code };
     if (e.code === "E_ABORTED") return { kind: "stopped", text: e.message, code: e.code };
+    // The user stopped a bootloader update at the double-press step: safe, and finished later.
+    if (e.code === "E_OTAFIX_PAUSED") return { kind: "stopped", text: e.message, code: e.code };
     return { kind: "failed", text: plain(e.message), code: e.code };
   }
   if (e instanceof DeviceError) {
@@ -104,12 +108,18 @@ const JOURNAL_OP_NAMES: Record<JournalOp, string> = {
 /** The prompt shown on load when the journal says a run did not finish. */
 export function journalNotice(e: JournalEntry): { title: string; body: string } {
   const what = JOURNAL_OP_NAMES[e.op];
+  if (otafixResumable(e, e.board)) {
+    return {
+      title: "Your bootloader update didn't finish",
+      body: `The page was closed or reloaded during the bootloader update on ${e.board}, at the step "${e.step}", after the new bootloader may have gone on. ${bluetoothDfuText(e.board)} ${doublePressText(e.board)} so its USB drive appears. Then choose Finish bootloader update below, press Connect, and start it on the Bootloader tab: it wipes the node, puts your data back and installs the app. A backup held in a tab is gone once the tab closes; if the node's data was already wiped, use Restore with the backup file you saved afterwards.`,
+    };
+  }
   // An nRF52 backup puts the app back through the bootloader: that step writes.
   const writes = e.op !== "backup" || e.step === "put app back";
   return {
     title: `Your last run (${what}) didn't finish`,
     body: writes
-      ? `This page was closed or reloaded during the ${what} on ${e.board}, at the step "${e.step}", after the node may have been changed. Plug the node in and choose Connect: the flasher reads what state it is in. If it does not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840: double-tap reset), then use Recover (ESP32-S3) or Restore (nRF52840) with your backup file, or Install to put firmware back. A backup held in a tab is gone once the tab closes, so keep your saved backup file.`
+      ? `This page was closed or reloaded during the ${what} on ${e.board}, at the step "${e.step}", after the node may have been changed. Plug the node in and choose Connect: the flasher reads what state it is in. If it does not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840: double-press reset quickly, two presses within half a second), then use Recover (ESP32-S3) or Restore (nRF52840) with your backup file, or Install to put firmware back. A backup held in a tab is gone once the tab closes, so keep your saved backup file.`
       : `This page was closed or reloaded during the ${what} on ${e.board}, at the step "${e.step}". A backup only reads the node, so nothing on it was changed. Connect and run it again.`,
   };
 }

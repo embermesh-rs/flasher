@@ -110,7 +110,8 @@ export function matchesFilters(port: SerialPort, filters: readonly SerialPortFil
   );
 }
 
-function serialNumberOf(port: SerialPort): string | null {
+/** The USB serial number getInfo() offers (not every browser does), or null. */
+export function serialNumberOf(port: SerialPort): string | null {
   const info: object = port.getInfo();
   return "serialNumber" in info && typeof info.serialNumber === "string" ? info.serialNumber : null;
 }

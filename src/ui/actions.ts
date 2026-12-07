@@ -9,7 +9,12 @@ import { OpError, isNrf } from "../ops/common";
 import { backup } from "../ops/backup";
 import { erase, type EraseRequestWithSave } from "../ops/erase";
 import { flash, type FlashRequestEsp } from "../ops/flash";
-import { otafixUpdate, type OtafixRequestNrf } from "../ops/otafix";
+import {
+  otafixFinish,
+  otafixUpdate,
+  type OtafixFinishRequestNrf,
+  type OtafixRequestNrf,
+} from "../ops/otafix";
 import { recover } from "../ops/recover";
 import { restore } from "../ops/restore";
 import type {
@@ -32,9 +37,19 @@ export interface Ops {
   erase(d: DeviceDriver, r: EraseRequestWithSave, s: Session, ctx: RunCtx): Promise<void>;
   recover(d: DeviceDriver, r: RecoverRequest, s: Session, ctx: RunCtx): Promise<void>;
   otafix(d: DeviceDriver, r: OtafixRequestNrf, s: Session, ctx: RunCtx): Promise<void>;
+  /** Finish an update that stopped after the new bootloader went on. */
+  otafixFinish(d: DeviceDriver, r: OtafixFinishRequestNrf, s: Session, ctx: RunCtx): Promise<void>;
 }
 
-export const realOps: Ops = { flash, backup, restore, erase, recover, otafix: otafixUpdate };
+export const realOps: Ops = {
+  flash,
+  backup,
+  restore,
+  erase,
+  recover,
+  otafix: otafixUpdate,
+  otafixFinish,
+};
 
 export interface ActionInput {
   board: UiBoard;
@@ -225,7 +240,13 @@ export async function runAction(
     case "bootloader": {
       const saved: { name?: string; size?: number } = {};
       const req = await otafixRequest(i, saved);
-      await ops.otafix(driver, req, session, ctx);
+      if (board.otafixFinish === true) {
+        // A backup file opened on the Restore tab is where the data comes back from.
+        const bytes = s.bk?.bytes;
+        const fin: OtafixFinishRequestNrf =
+          bytes === undefined ? req : { ...req, archive: { bytes, passphrase: passOf(s) } };
+        await ops.otafixFinish(driver, fin, session, ctx);
+      } else await ops.otafix(driver, req, session, ctx);
       const b = session.current(board.id, null);
       const backup: SavedBackup | null =
         saved.name !== undefined && saved.size !== undefined && typeof b?.savedSha256 === "string"

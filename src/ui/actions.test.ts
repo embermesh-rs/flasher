@@ -85,6 +85,7 @@ function fakeOps(calls: Call[]): Ops {
     erase: rec("erase"),
     recover: rec("recover"),
     otafix: rec("otafix"),
+    otafixFinish: rec("otafixFinish"),
     backup: async (_d, req) => {
       calls.push({ op: "backup", req });
       await req.save("b.embackup", new Uint8Array(5));
@@ -364,6 +365,48 @@ describe("bootloader", () => {
     expect(req["after"]).toBe("fresh");
     expect(req["passphrase"]).toBe("pw");
     expect(typeof req["save"]).toBe("function");
+  });
+
+  it("finishes a stopped update instead when the board says so", async () => {
+    const calls: Call[] = [];
+    const { release, fetched } = fakeRelease(files);
+    await runAction(
+      "bootloader",
+      {
+        ...nrfInput({ blFw: "companion", blAfter: "restore", blSave: false }, release),
+        board: { ...nrfBoard(), otafix: "current", otafixFinish: true },
+      },
+      fakeOps(calls),
+    );
+    expect(calls.map((c) => c.op)).toEqual(["otafixFinish"]);
+    expect(fetched).toEqual([files[0]?.path, "tools/wipe.zip", `${NRF}-companion.nrf-dfu`]);
+    expect((calls[0]?.req as Record<string, unknown>)["after"]).toBe("restore");
+  });
+
+  it("finishing passes the backup file opened on the Restore tab, with its passphrase", async () => {
+    const calls: Call[] = [];
+    const { release } = fakeRelease(files);
+    const bytes = new Uint8Array([1, 2, 3]);
+    const bk = {
+      name: "b",
+      from: "",
+      same: true,
+      full: false,
+      content: "",
+      bytes,
+      encrypted: true,
+    };
+    await runAction(
+      "bootloader",
+      {
+        ...nrfInput({ blFw: "companion", blSave: false, bk, rpass: "secret pass" }, release),
+        board: { ...nrfBoard(), otafix: "current", otafixFinish: true },
+      },
+      fakeOps(calls),
+    );
+    const req = calls[0]?.req as Record<string, unknown>;
+    expect(calls[0]?.op).toBe("otafixFinish");
+    expect(req["archive"]).toEqual({ bytes, passphrase: "secret pass" });
   });
 
   it("refuses when the release has no OTAFIX or wipe package for the board", async () => {

@@ -25,6 +25,8 @@ export interface LightingBoard {
   regions: { id: RegionId; kind: RegionKind }[];
   hasExt: boolean;
   otafix: boolean;
+  /** The bootloader is in; only the wipe, data and app of the update are left. */
+  otafixFinish?: boolean;
 }
 
 export interface LightingOptions {
@@ -79,8 +81,8 @@ export function regionOps(
     if (o.wipe.lfs) ops["lfs"] = "erase";
     if (board.hasExt && o.wipe.ext) ops[EXT_KEY] = "erase";
   }
-  if (tab === "bootloader" && !board.otafix) {
-    ops["boot"] = "write";
+  if (tab === "bootloader" && (!board.otafix || board.otafixFinish === true)) {
+    if (board.otafixFinish !== true) ops["boot"] = "write";
     ops["app"] = o.blNone ? "erase" : "write";
     ops["bonds"] = "erase";
     ops["lfs"] = "erase";
@@ -96,6 +98,7 @@ export function lightingFor(board: UiBoard, tab: TabId, s: UiState): Record<stri
       regions: board.regions,
       hasExt: board.ext !== null,
       otafix: board.otafix === "current",
+      otafixFinish: board.otafixFinish === true,
     },
     tab,
     { keep: s.keep, wipe: s.wipe, restore: s.bk, blNone: s.blFw === "none" },
@@ -159,10 +162,15 @@ export function canStart(board: UiBoard, s: UiState): boolean {
       return any && saved && typedMatches(s.confirm, confirmCode(board.deviceId));
     }
     case "bootloader": {
-      // Start fresh keeps nothing on the node, so the backup must be saved as a file.
-      const fresh = s.blFw === "none" || s.blAfter === "fresh";
-      if (fresh && !s.blSave) return false;
-      return board.otafix !== "current" && (!s.blSave || !s.enc || passphraseOk(s.pw1, s.pw2));
+      // The update can stop part way (at the double-press, or after the wipe), so the backup is
+      // always saved as a file; finishing may use a backup file opened on the Restore tab instead.
+      const finishing = board.otafixFinish === true;
+      const fileOpened = finishing && s.bk?.parsed !== undefined && s.bk.bytes !== undefined;
+      if (!s.blSave && !fileOpened) return false;
+      return (
+        (board.otafix !== "current" || finishing) &&
+        (!s.blSave || !s.enc || passphraseOk(s.pw1, s.pw2))
+      );
     }
   }
 }

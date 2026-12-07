@@ -45,6 +45,22 @@ the run, which the runner pins in its own Vite SSR loader in place of the site's
 instead (UF2 only, as in the site). Every chooser the user would see is logged as `PICKER` (port,
 drive, save, open) and counted at the end.
 
+### OTAFIX
+
+`otafix --updater <update-otafix zip> --wipe <wipe zip> --lock <otafix.lock> (--image <app zip> |
+--no-app) [--after restore|fresh] [--out dir]` runs the whole bootloader update. After the updater,
+OTAFIX waits in Bluetooth DFU mode (no USB) until reset is double-pressed, which the bench cannot do:
+`--stop-at-instruct Double-press` closes that instruction (printed in full), the op stops with
+`E_OTAFIX_PAUSED`, and the runner reports `BENCH STOP` with exit 0. The node is then advertising
+`<BOARD>_DFU`.
+
+`otafix-finish` (same package flags, plus `--archive <.embackup>` for the data to put back) runs the
+rest: the drive must already show the pinned bootloader; backup, wipe, blank check, data back, app.
+
+`--bench-allow-same-version` (bench only) wraps this process's em so `otafixCheck` accepts an
+installed bootloader equal to the pin (never a newer one), to re-run the update on a board that
+already has it. The site's rule is unchanged.
+
 ## nRF54L15
 
 ```sh

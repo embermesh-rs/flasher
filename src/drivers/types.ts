@@ -21,7 +21,8 @@ export interface UserPort {
   pickPort(r: { purpose: string; filters: SerialPortFilter[] }): Promise<SerialPort>;
   pickDrive(r: { purpose: string }): Promise<{ infoUf2: string; currentUf2: Uint8Array }>;
   instruct(r: { title: string; body: string; action: string }): Promise<void>;
-  confirm(r: { title: string; body: string; typed?: string }): Promise<boolean>;
+  /** `action`: the label of the yes button (default: Confirm, or the typed word's action). */
+  confirm(r: { title: string; body: string; typed?: string; action?: string }): Promise<boolean>;
   /** WebUSB requestDevice() inside a user gesture (the nRF54L15's on-board CMSIS-DAP probe). */
   pickUsbDevice?(r: { purpose: string; filters: USBDeviceFilter[] }): Promise<USBDevice>;
 }

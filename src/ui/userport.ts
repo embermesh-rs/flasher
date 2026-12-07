@@ -325,7 +325,8 @@ export function createUserPort(): UserPortUi {
           const typed = req.typed;
           const cancel = button("Cancel");
           const ok = button(
-            (typed !== undefined && CONFIRM_LABEL[typed.toUpperCase()]) || "Confirm",
+            req.action ??
+              ((typed !== undefined && CONFIRM_LABEL[typed.toUpperCase()]) || "Confirm"),
             typed === undefined ? "btn primary" : "btn red",
           );
           cancel.addEventListener("click", () => {
