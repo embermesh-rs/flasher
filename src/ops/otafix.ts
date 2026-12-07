@@ -16,7 +16,7 @@
 import { PLAINTEXT_WARNING } from "../backup/archive";
 import { VerifiedImage } from "../catalog/manifest";
 import type { OtafixBootloader } from "../catalog/types";
-import type { DeviceDriver, InstallImage, RunCtx } from "../drivers/types";
+import { DeviceError, type DeviceDriver, type InstallImage, type RunCtx } from "../drivers/types";
 import type { BackupFileName } from "../wasm/types";
 import {
   DATA_ORDER,
@@ -164,9 +164,26 @@ export async function otafixUpdate(
         `${notApplied} The node is in its bootloader; your backup is in this tab.`,
       );
     }
-    // The drive was read again, so the device id is unknown; maint must report the backup's.
-    d.expectDevice(b.deviceId);
     ctx.log("info", `Bootloader is now ${d.bootInfo?.version ?? pinned.version}.`);
+
+    // 5b. The drive (and maybe the port) was picked again: before the wipe, maint must report the
+    // backup's device id, or a board picked by mistake would be wiped.
+    run.step("check device", true);
+    d.expectDevice(b.deviceId);
+    let now: string;
+    try {
+      now = await d.learnDeviceId(ctx);
+    } catch (e) {
+      if (!(e instanceof DeviceError && e.code === "DEVICE_CHANGED")) throw e;
+      now = "";
+    }
+    if (now.toUpperCase() !== b.deviceId.toUpperCase()) {
+      await leaveNrf(d, ctx);
+      throw new OpError(
+        "E_DEVICE_MISMATCH",
+        `The board in the bootloader now is not the one backed up (${b.deviceId}). Nothing was wiped; only the bootloader update was written, to the board backed up. Connect that board again and finish with Restore.`,
+      );
+    }
 
     // 6. Wipe.
     run.step("wipe", true);

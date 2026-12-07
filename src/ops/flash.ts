@@ -698,7 +698,7 @@ export async function flash(
       try {
         if (needed && backup !== null) {
           run.step("check device", true);
-          await confirmBackupDevice(d, id, backup, ctx);
+          await confirmBackupDevice(d, id, s, backup, ctx);
         }
         if (!r.keepData) {
           // nRF52 erases through maint, which takes the app area: erase first, then the app.

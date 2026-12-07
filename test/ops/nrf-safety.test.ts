@@ -131,6 +131,47 @@ describe("S1: a backup of node A does not authorise writes on node B", () => {
     appRunsAgain(r, app);
   });
 
+  it("with backups of A and B sharing one app, picks the backup of the node maint reports", async () => {
+    const r = await rig();
+    const original = r.fb.appArea.slice();
+    await r.backup(r.driver()); // A
+    r.fb.deviceId = B_ID;
+    await r.backup(r.driver()); // B, newest; same app.bin
+    expect(r.session.backups.map((b) => b.deviceId)).toEqual([
+      "0123456789ABCDEF",
+      "FEDCBA9876543210",
+    ]);
+    // A is plugged back in: the newest app match is B's, but maint reports A.
+    r.fb.deviceId = Uint8Array.from(Buffer.from("0123456789ABCDEF", "hex"));
+    r.fb.dfus = [];
+    const d = r.driver();
+    await flash(
+      d,
+      { image: r.images.app, role: "companion", keepData: false },
+      r.session,
+      r.ctx().ctx,
+    );
+    expect(d.deviceId).toBe("0123456789ABCDEF");
+    expect(r.dfuNames()).toEqual(["maint", "release-app"]);
+
+    // A third node C with the same app as A and B has no backup: refused, app back, nothing erased.
+    r.fb.appArea.fill(0xff);
+    r.fb.appArea.set(original, 0);
+    r.fb.deviceId = Uint8Array.of(3, 3, 3, 3, 3, 3, 3, 3);
+    r.fb.requests = [];
+    const e = await failure(
+      flash(
+        r.driver(),
+        { image: r.images.app, role: "companion", keepData: false },
+        r.session,
+        r.ctx().ctx,
+      ),
+    );
+    expect(e.code).toBe("E_NO_BACKUP");
+    expect(r.fb.requests.map((q) => q.cmd)).toEqual([1, 5]); // maint was asked, nothing written
+    appRunsAgain(r, original);
+  });
+
   it("the same node is accepted once maint confirms its id", async () => {
     const r = await rig();
     await r.backup(r.driver());
@@ -190,6 +231,31 @@ describe("S3: the OTAFIX updater goes over DFU as a bootloader image", () => {
     for (const [i, x] of r.fb.dfus.entries()) {
       if (i !== 1) expect([x.mode, x.sizes[0], x.sizes[1]]).toEqual([4, 0, 0]);
     }
+  });
+
+  it("refuses before the wipe when another board is picked after the update", async () => {
+    const r = await rig();
+    const before = r.regions();
+    // At step 5 the user picks another board's drive and port (same bootloader version shown).
+    const become = r.fb.become.bind(r.fb);
+    r.fb.become = (p) => {
+      if (r.updates > 0) r.fb.deviceId = B_ID;
+      become(p);
+    };
+    const e = await failure(
+      otafixUpdate(
+        r.driver(),
+        { updater: r.images.updater, wipe: r.images.wipe, install: r.images.app, after: "restore" },
+        r.session,
+        r.ctx().ctx,
+      ),
+    );
+    expect(e.code).toBe("E_DEVICE_MISMATCH");
+    expect(r.wipes).toBe(0);
+    expect(r.dfuNames()).not.toContain("wipe");
+    expect(writes(r)).toBe(0);
+    expect(r.regions()).toEqual(before);
+    expect(JSON.parse(journal() ?? "null")).toMatchObject({ op: "otafix", step: "check device" });
   });
 
   it("refuses an updater package that holds an application image", async () => {

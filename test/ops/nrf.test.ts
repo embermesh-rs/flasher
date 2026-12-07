@@ -384,7 +384,7 @@ describe("nRF52 OTAFIX update", () => {
       r.session,
       r.ctx().ctx,
     );
-    expect(r.dfuNames()).toEqual(["maint", "updater", "wipe", "maint", "release-app"]);
+    expect(r.dfuNames()).toEqual(["maint", "updater", "maint", "wipe", "maint", "release-app"]);
     expect(r.updates).toBe(1);
     expect(r.wipes).toBe(1);
     expect(r.fb.infoText).toContain(PIN.version);
@@ -413,7 +413,7 @@ describe("nRF52 OTAFIX update", () => {
       r.ctx().ctx,
     );
     expect(saved).toHaveLength(1);
-    expect(r.dfuNames()).toEqual(["maint", "updater", "wipe", "maint", "release-app"]);
+    expect(r.dfuNames()).toEqual(["maint", "updater", "maint", "wipe", "maint", "release-app"]);
     for (const reg of r.fb.regions.values()) expect(blank(reg)).toBe(true);
     expect(writes(r)).toEqual([]);
     expect(r.fb.now).toBe("app");
@@ -432,7 +432,7 @@ describe("nRF52 OTAFIX update", () => {
       r.session,
       r.ctx().ctx,
     );
-    expect(r.dfuNames()).toEqual(["maint", "updater", "wipe", "maint", "wipe"]);
+    expect(r.dfuNames()).toEqual(["maint", "updater", "maint", "wipe", "maint", "wipe"]);
     for (const reg of r.fb.regions.values()) expect(blank(reg)).toBe(true);
     expect(r.fb.now).toBe("boot");
   });
@@ -531,7 +531,7 @@ describe("nRF52 OTAFIX update", () => {
     const e = await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
     expect(e.code).toBe("E_NOT_BLANK");
     expect(JSON.parse(journal() ?? "null")).toMatchObject({ op: "otafix", step: "check blank" });
-    expect(r.dfuNames()).toEqual(["maint", "updater", "wipe", "maint"]);
+    expect(r.dfuNames()).toEqual(["maint", "updater", "maint", "wipe", "maint"]);
   });
 });
 
