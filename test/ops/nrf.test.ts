@@ -2,6 +2,7 @@
 // board (test/drivers/nrf52/fake-nrf.ts) with the tool images of test/ops/nrf-rig.ts.
 import { describe, expect, it, vi } from "vitest";
 import { localImage } from "../../src/catalog/manifest";
+import { WIPE_EXT_TEXT } from "../../src/drivers/nrf52/driver";
 import { DeviceError } from "../../src/drivers/types";
 import { OpError } from "../../src/ops/common";
 import { erase } from "../../src/ops/erase";
@@ -15,6 +16,7 @@ import {
 } from "../../src/ops/otafix";
 import { restore } from "../../src/ops/restore";
 import { journalRead, type JournalEntry } from "../../src/ops/session";
+import * as em from "../../vendor/em-web/em_web.js";
 import { currentUf2 } from "../drivers/nrf52/fake-nrf";
 import { NrfRig, PIN, STOCK_ID, startsWith } from "./nrf-rig";
 import { PASS, journal, useOps } from "./setup";
@@ -744,6 +746,51 @@ describe("nRF52 OTAFIX update: the board comes back only after a double-press", 
     ]);
     expect(r.regions()).toEqual(before);
     expect(r.fb.now).toBe("app");
+  });
+
+  it("waits out the wipe's external flash erase instead of asking for a double-press", async () => {
+    // A XIAO (2 MiB QSPI): its wipe is off USB longer than the port grace period (60 ms here,
+    // 4 s in the browser), as on the bench (about 13 s).
+    const info = em.boards().find((b) => b.name === "xiao-nrf52840");
+    if (info?.ext == null) throw new Error("the XIAO has external flash");
+    const stock = "Seeed_XIAO_nRF52840";
+    const otafix = "nRF52840-SeeedXiao-v1";
+    const r = new NrfRig(
+      {
+        board: { bootVid: 0x2886, bootPid: 0x0044 },
+        model: "Seeed XIAO nRF52840",
+        bootBoardId: stock,
+      },
+      info,
+    );
+    r.fb.maintBoard = "xiao";
+    r.updaterBoardId = otafix;
+    await r.sign({ boardId: otafix, replacesBoardIds: [stock], softdevice: "S140 7.3.0" });
+    const before = r.regions();
+    expect(before.has(3)).toBe(true);
+    r.wipeTakesMs = 400;
+    const t = r.ctx();
+    await otafixUpdate(r.driver({ wipeWaitMs: 3000 }), otafixReq(r), r.session, t.ctx);
+    expect(r.taps.map((x) => x.body.split(" To continue")[0])).toEqual([
+      "The new bootloader is installed.",
+    ]);
+    expect(t.logs.filter((l) => l.text === WIPE_EXT_TEXT)).toHaveLength(1);
+    expect(r.wipes).toBe(1);
+    expect(r.regions()).toEqual(before);
+    expect(r.fb.now).toBe("app");
+  });
+
+  it("the same slow wipe on a board without external flash still asks after the grace period", async () => {
+    const r = await rig();
+    r.wipeTakesMs = 400;
+    const t = r.ctx();
+    await otafixUpdate(r.driver({ wipeWaitMs: 3000 }), otafixReq(r), r.session, t.ctx);
+    // The board comes back by itself later, so the chooser after a press may already offer it.
+    expect(r.taps.map((x) => x.body.split(" To continue")[0]).slice(0, 2)).toEqual([
+      "The new bootloader is installed.",
+      "The wipe tool has run.",
+    ]);
+    expect(t.logs.some((l) => l.text === WIPE_EXT_TEXT)).toBe(false);
   });
 
   it("no app, and the final wipe left the board in Bluetooth DFU mode: says it is safe", async () => {
