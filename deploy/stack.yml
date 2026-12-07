@@ -1,0 +1,46 @@
+# Docker Swarm stack for the EmberMesh web flasher (static files, Caddy, :8080 plain HTTP).
+# Deploy:  docker stack deploy -c deploy/stack.yml flasher
+version: "3.8"
+
+services:
+  flasher:
+    # OWNER: replace REPLACE with the digest of the image pushed by CI.
+    image: ghcr.io/embermesh-rs/flasher@sha256:REPLACE
+    read_only: true
+    tmpfs:
+      - /tmp # Caddy runtime dirs (XDG_*), required with read_only
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      mode: replicated
+      replicas: 1
+      update_config:
+        order: start-first
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+        reservations:
+          cpus: "0.05"
+          memory: 32M
+      # OWNER: add labels for your ingress here. Commented example (Traefik):
+      # labels:
+      #   - traefik.enable=true
+      #   - traefik.http.routers.flasher.rule=Host(`flasher.example.org`)
+      #   - traefik.http.routers.flasher.entrypoints=websecure
+      #   - traefik.http.routers.flasher.tls=true
+      #   - traefik.http.services.flasher.loadbalancer.server.port=8080
+    networks:
+      - ingress_net
+    # No ports are published: the reverse proxy reaches the service over the overlay network.
+
+networks:
+  ingress_net:
+    # OWNER: set to the existing overlay network your reverse proxy is attached to.
+    external: true
+    name: REPLACE_WITH_PROXY_NETWORK
