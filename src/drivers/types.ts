@@ -1,4 +1,5 @@
 // Device driver contract (FLASHER-DESIGN.md, "Device drivers").
+/// <reference types="w3c-web-usb" />
 import type { BackupFileName, BoardInfo, Chip, Region } from "../wasm/types";
 
 export interface Identity {
@@ -21,6 +22,8 @@ export interface UserPort {
   pickDrive(r: { purpose: string }): Promise<{ infoUf2: string; currentUf2: Uint8Array }>;
   instruct(r: { title: string; body: string; action: string }): Promise<void>;
   confirm(r: { title: string; body: string; typed?: string }): Promise<boolean>;
+  /** WebUSB requestDevice() inside a user gesture (the nRF54L15's on-board CMSIS-DAP probe). */
+  pickUsbDevice?(r: { purpose: string; filters: USBDeviceFilter[] }): Promise<USBDevice>;
 }
 export type InstallImage =
   | { kind: "esp"; writes: { addr: number; data: Uint8Array }[]; blankOtadata: Region | null }
