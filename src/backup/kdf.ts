@@ -21,9 +21,11 @@ export function workerKdf(make: () => WorkerLike): Kdf {
   return (input: KdfInput) =>
     new Promise<Uint8Array>((resolve, reject) => {
       const worker = make();
-      // The password buffer is moved to the worker (detached here); the worker zeroes its copy.
+      // A copy of the password is moved to the worker (detached here) and zeroed there. The
+      // caller keeps its own buffer and zeroes it itself: moving the caller's buffer would detach
+      // it, and its zeroing would then throw.
       const message: KdfInput = {
-        password: input.password,
+        password: input.password.slice(),
         salt: input.salt.slice(),
         mKib: input.mKib,
         t: input.t,

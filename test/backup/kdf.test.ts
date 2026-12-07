@@ -20,9 +20,10 @@ function fakeWorker(mode: "ok" | "fail" | "error" | "garbage" | "throws"): {
     addEventListener(type: string, fn: Listener) {
       listeners.set(type, [...(listeners.get(type) ?? []), fn]);
     },
-    postMessage(message) {
+    postMessage(message, options) {
       if (mode === "throws") throw new Error("DataCloneError");
-      sent = message as KdfInput;
+      // Like a real Worker: the message is cloned and the transfer list is detached here.
+      sent = structuredClone(message, options) as KdfInput;
       queueMicrotask(() => {
         if (mode === "error") emit("error", new Event("error"));
         else if (mode === "garbage") emit("message", { data: "nope" });
@@ -53,12 +54,15 @@ describe("workerKdf", () => {
     expect(raw).toHaveLength(32);
     expect(f.terminate).toHaveBeenCalledOnce();
   });
-  it("hands the password buffer over rather than copying it", async () => {
+  it("moves a copy of the password, so the caller can still zero its own buffer", async () => {
+    // A real Worker detaches transferred buffers; zeroing a detached one throws (the bug that broke
+    // encrypted backups in Chrome, 2026-12-07).
     const f = fakeWorker("ok");
     const i = input();
-    const buf = i.password.buffer;
     await workerKdf(() => f.w)(i);
-    expect(f.sent()?.password.buffer).toBe(buf);
+    expect(i.password.byteLength).toBeGreaterThan(0);
+    expect(() => i.password.fill(0)).not.toThrow();
+    expect(f.sent()?.password.byteLength).toBeGreaterThan(0);
   });
   it.each(["fail", "error", "garbage", "throws"] as const)(
     "rejects and still terminates on %s",
