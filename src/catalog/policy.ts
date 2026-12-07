@@ -67,7 +67,24 @@ export function rolesFor(
   return ROLE_ORDER.filter((r) => images[r] !== undefined);
 }
 
-/** The OTAFIX updater package of a board, if the manifest has one. */
-export function otafixFor(files: readonly ManifestFile[], board: string): ManifestFile | null {
-  return files.find((f) => f.kind === "otafix-dfu" && f.board === board) ?? null;
+/**
+ * The OTAFIX updater package of a board, if the manifest has one. A board can have several (one
+ * per bootloader Board-ID, e.g. XIAO and XIAO Sense): with the drive's Board-ID, the one whose
+ * `boardId` or `replacesBoardIds` names it; without, the first.
+ */
+export function otafixFor(
+  files: readonly ManifestFile[],
+  board: string,
+  driveBoardId?: string,
+): ManifestFile | null {
+  const all = files.filter((f) => f.kind === "otafix-dfu" && f.board === board);
+  if (driveBoardId === undefined) return all[0] ?? null;
+  return all.find((f) => otafixAccepts(f, driveBoardId)) ?? null;
+}
+
+/** Whether an OTAFIX entry is for a bootloader reporting this Board-ID (its own or a stock one). */
+export function otafixAccepts(f: ManifestFile, driveBoardId: string): boolean {
+  const bl = f.bootloader;
+  if (bl === undefined) return false;
+  return bl.boardId === driveBoardId || (bl.replacesBoardIds ?? []).includes(driveBoardId);
 }

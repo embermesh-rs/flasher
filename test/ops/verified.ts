@@ -10,6 +10,8 @@ export interface Spec {
   kind: string;
   board: string | null;
   role: string | null;
+  /** More fields of the manifest entry (dfu, maintProtocol, bootloader). */
+  extra?: Record<string, unknown>;
 }
 
 export async function verified(specs: Spec[]): Promise<VerifiedImage[]> {
@@ -33,6 +35,7 @@ export async function verified(specs: Spec[]): Promise<VerifiedImage[]> {
       kind: s.kind,
       board: s.board,
       role: s.role,
+      ...s.extra,
     })),
   });
   const sig = sign(

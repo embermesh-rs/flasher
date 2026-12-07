@@ -1,10 +1,25 @@
 // Restore: write a backup file back to the device.
+// Order: safety backup, then ext, bond, lfs (identity last), SHA compare, then the app per r.app.
+// nRF52: the device id comes from maint, so with no id yet the device check follows the safety
+// backup; a node that will not start is restored the same way from a double-tapped bootloader.
 import { parseBackup, type ParsedBackup } from "../backup/archive";
-import type { DeviceDriver, Identity, RunCtx } from "../drivers/types";
+import type { DeviceDriver, Identity, InstallImage, RunCtx } from "../drivers/types";
 import type { BackupFileName } from "../wasm/types";
-import { OpError, Run, ask, begin, isEsp, takeBackup, verifyWritten } from "./common";
+import {
+  OpError,
+  Run,
+  ask,
+  begin,
+  deviceIdOf,
+  isEsp,
+  isNrf,
+  leaveNrf,
+  takeBackup,
+  verifyWritten,
+  type NrfDriver,
+} from "./common";
 import { opsDeps } from "./deps";
-import { prepareEspImage } from "./flash";
+import { prepareEspImage, prepareNrfImage } from "./flash";
 import type { Session } from "./types";
 import type { RestoreRequest } from "./types";
 
@@ -46,13 +61,13 @@ export async function openBackup(
 
 async function confirmDevice(
   parsed: ParsedBackup,
-  id: Identity,
+  deviceId: string | null,
   clone: boolean,
   ctx: RunCtx,
 ): Promise<void> {
-  if (sameDevice(parsed.meta.device, id.deviceId)) return;
+  if (sameDevice(parsed.meta.device, deviceId)) return;
   const from = parsed.meta.device ?? "unknown";
-  const here = id.deviceId ?? "unknown";
+  const here = deviceId ?? "unknown";
   if (!clone) {
     throw new OpError(
       "E_DEVICE_MISMATCH",
@@ -64,6 +79,32 @@ async function confirmDevice(
     body: `This backup is from device ${from}. Restoring it onto ${here} makes two nodes with the same identity; run only one of them. Type CLONE to continue.`,
     typed: "CLONE",
   });
+}
+
+/**
+ * nRF52: what to install after the data, checked before any write. "keep" puts back the app the
+ * drive showed (the driver's reset does that), unless there is none (blank, or a tool image) and
+ * the backup has one; "backup" is the backup's app.bin; an image is checked as for flash.
+ */
+async function nrfApp(
+  d: NrfDriver,
+  app: RestoreRequest["app"],
+  parsed: ParsedBackup,
+  id: Identity,
+  ctx: RunCtx,
+): Promise<InstallImage | null> {
+  if (typeof app !== "string") return prepareNrfImage(d, app, null, true, ctx);
+  const saved = parsed.files.get("app.bin");
+  if (app === "keep") {
+    const none = id.firmware === "blank" || id.firmware === "wipe" || id.firmware === "maint";
+    if (!none || saved === undefined) return null;
+    ctx.log("info", "The node has no app of its own, so the app in the backup is put back.");
+  }
+  if (saved === undefined) {
+    throw new OpError("E_BAD_BACKUP", "This backup has no app.bin, so its app cannot be put back.");
+  }
+  const pkg = await d.packageApp(saved);
+  return { kind: "nrf-dfu", bin: pkg.bin, dat: pkg.dat, label: "app" };
 }
 
 export async function restore(
@@ -79,6 +120,10 @@ export async function restore(
     ctx,
   );
   const esp = isEsp(d);
+  const nrf = isNrf(d);
+  if (!esp && !nrf) {
+    throw new OpError("E_UNSUPPORTED", `Restoring on ${d.board.chip} is not available yet.`);
+  }
   if (esp && r.mode === "data-only" && id.firmware !== "embermesh") {
     throw new OpError(
       "E_FOREIGN_TABLE",
@@ -91,19 +136,24 @@ export async function restore(
   if (esp && r.mode === "full" && r.app === "keep") {
     throw new OpError("E_BAD_REQUEST", "A full restore replaces the app; it cannot keep it.");
   }
-  if (!esp && r.app !== "keep") {
-    throw new OpError("E_UNSUPPORTED", `Restoring an app on ${d.board.chip} is not available yet.`);
-  }
   if (esp && r.mode === "data-only" && r.app === "backup") {
     throw new OpError("E_BAD_REQUEST", "A data-only restore has no app in it.");
+  }
+  if (nrf && r.mode === "full") {
+    throw new OpError(
+      "E_BAD_REQUEST",
+      "An nRF52840 restore writes the data, then the app you choose; there is no full image.",
+    );
   }
 
   const parsed = await openBackup(d, r.archive, r.passphrase, ctx);
   try {
-    await confirmDevice(parsed, id, r.cloneIdentity, ctx);
+    // nRF52 learns its id from maint, so before the safety backup it may not be known yet.
+    const known = deviceIdOf(d, id);
+    if (known !== null) await confirmDevice(parsed, known, r.cloneIdentity, ctx);
 
     const writes: { file: BackupFileName; data: Uint8Array }[] = [];
-    const known = d.board.backupFiles.map((f) => f.name);
+    const have = d.board.backupFiles.map((f) => f.name);
     if (esp && r.mode === "full") {
       const full = parsed.files.get("full.bin");
       if (full === undefined) {
@@ -116,7 +166,7 @@ export async function restore(
     } else {
       for (const f of DATA_ORDER) {
         const data = parsed.files.get(f);
-        if (data !== undefined && known.includes(f)) writes.push({ file: f, data });
+        if (data !== undefined && have.includes(f)) writes.push({ file: f, data });
       }
       if (writes.length === 0) {
         throw new OpError("E_BAD_BACKUP", "This backup has no data files to restore.");
@@ -131,11 +181,21 @@ export async function restore(
     await run.exec(async () => {
       run.step("safety backup", false);
       const safety = await takeBackup(d, id, s, ctx);
-      // An image to install afterwards: checked (and refused) before anything is written. The
+      // The image to install afterwards is checked (and refused) before anything is written. The
       // safety backup is this device's, so it also serves as the session backup a local file needs.
-      const app = r.app;
-      const image =
-        typeof app === "string" ? null : await prepareEspImage(d, app, null, null, safety, ctx);
+      let image: InstallImage | null;
+      try {
+        if (known === null) await confirmDevice(parsed, safety.deviceId, r.cloneIdentity, ctx);
+        const app = r.app;
+        image = nrf
+          ? await nrfApp(d, app, parsed, id, ctx)
+          : typeof app === "string"
+            ? null
+            : await prepareEspImage(d, app, null, null, safety, true, ctx);
+      } catch (e) {
+        if (nrf) await leaveNrf(d, ctx);
+        throw e;
+      }
       run.step("write", true);
       await d.writeData(writes, ctx);
       run.step("verify", true);

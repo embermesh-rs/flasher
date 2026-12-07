@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
+import type { Release, VerifiedImage } from "../catalog/manifest";
+import type { ManifestFile } from "../catalog/types";
+import * as em from "../wasm/em";
 import type { BoardInfo } from "../wasm/types";
-import { createDriver, DriverUnavailableError, NRF52_COMING } from "./index";
-import { Esp32s3, type EspEm } from "./esp32s3";
-
-const em: EspEm = { espTableKind: () => ({ kind: "blank" }) };
+import { createDriver, DriverUnavailableError, NRF52_COMING, releaseTools } from "./index";
+import { Esp32s3 } from "./esp32s3";
 
 function board(chip: BoardInfo["chip"], name = "test-board"): BoardInfo {
   return {
@@ -56,7 +57,7 @@ describe("createDriver", () => {
     ).rejects.toThrow(NRF52_COMING);
   });
 
-  it("builds the exported Nrf52 with (board, em, opts)", async () => {
+  it("builds the exported Nrf52 with (board, em, tools, opts)", async () => {
     const seen: unknown[] = [];
     class Nrf52 {
       readonly ready = true;
@@ -72,12 +73,49 @@ describe("createDriver", () => {
       loadNrf52: () => Promise.resolve({ Nrf52 }),
     });
     expect(d).toBeInstanceOf(Nrf52);
-    expect(seen).toEqual([b, em, opts]);
+    expect(seen[0]).toBe(b);
+    expect(seen[1]).toBe(em);
+    expect(typeof (seen[2] as { maint?: unknown }).maint).toBe("function");
+    expect(seen[3]).toBe(opts);
   });
 
   it("never makes a driver for nRF54L15", async () => {
     await expect(createDriver(board("nRF54L15", "xiao-nrf54l15"), { em })).rejects.toBeInstanceOf(
       DriverUnavailableError,
     );
+  });
+});
+
+describe("releaseTools", () => {
+  const maint: ManifestFile = {
+    path: "tools/rak3401-1w_maint-ota.zip",
+    size: 1,
+    sha256: "0".repeat(64),
+    kind: "maint-dfu",
+    board: "rak3401-1w",
+    role: null,
+  };
+  function release(files: ManifestFile[], fetched: string[]): Release {
+    return {
+      tag: "v9",
+      manifest: { files },
+      fetchVerified: (e: ManifestFile) => {
+        fetched.push(e.path);
+        return Promise.resolve({ entry: e } as unknown as VerifiedImage);
+      },
+    } as unknown as Release;
+  }
+
+  it("fetches the board's maint-dfu entry from the release loaded at the time", async () => {
+    const fetched: string[] = [];
+    let current: Release | null = null;
+    const tools = releaseTools(() => current);
+    await expect(tools.maint("rak3401-1w")).rejects.toThrow("No signed release");
+    current = release([{ ...maint, board: "heltec-t1" }], fetched);
+    await expect(tools.maint("rak3401-1w")).rejects.toThrow("no maint tool for rak3401-1w");
+    current = release([{ ...maint, kind: "wipe-dfu" }, maint], fetched);
+    const got = await tools.maint("rak3401-1w");
+    expect(got.entry).toBe(maint);
+    expect(fetched).toEqual([maint.path]);
   });
 });

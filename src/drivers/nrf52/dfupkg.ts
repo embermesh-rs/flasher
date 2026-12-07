@@ -344,3 +344,45 @@ export function uf2ToBin(uf2: Uint8Array, appBase: number, o: Uf2Options = {}): 
   }
   return out;
 }
+
+/**
+ * The bytes of `[addr, addr + len)` as a UF2 file holds them (the bootloader's CURRENT.UF2), or
+ * null when some byte of the window is in no block. Blocks for another family or not for main
+ * flash are skipped; a file that is not whole UF2 blocks gives null.
+ */
+export function uf2Window(
+  uf2: Uint8Array,
+  addr: number,
+  len: number,
+  family = UF2_FAMILY_NRF52840,
+): Uint8Array | null {
+  if (len <= 0 || uf2.length === 0 || uf2.length % UF2_BLOCK !== 0) return null;
+  const v = new DataView(uf2.buffer, uf2.byteOffset, uf2.byteLength);
+  const out = new Uint8Array(len).fill(0xff);
+  const covered = new Uint8Array(len);
+  for (let at = 0; at < uf2.length; at += UF2_BLOCK) {
+    if (
+      v.getUint32(at, true) !== UF2_MAGIC0 ||
+      v.getUint32(at + 4, true) !== UF2_MAGIC1 ||
+      v.getUint32(at + 508, true) !== UF2_MAGIC_END
+    ) {
+      continue;
+    }
+    const flags = v.getUint32(at + 8, true);
+    if ((flags & UF2_FLAG_NOT_MAIN) !== 0) continue;
+    if ((flags & UF2_FLAG_FAMILY) !== 0 && v.getUint32(at + 28, true) !== family) continue;
+    const blockAddr = v.getUint32(at + 12, true);
+    const blockLen = v.getUint32(at + 16, true);
+    if (blockLen === 0 || blockLen > UF2_MAX_PAYLOAD) continue;
+    const from = Math.max(blockAddr, addr);
+    const to = Math.min(blockAddr + blockLen, addr + len);
+    if (from >= to) continue;
+    out.set(uf2.subarray(at + 32 + (from - blockAddr), at + 32 + (to - blockAddr)), from - addr);
+    covered.fill(1, from - addr, to - addr);
+  }
+  if (covered.includes(0)) {
+    out.fill(0);
+    return null;
+  }
+  return out;
+}

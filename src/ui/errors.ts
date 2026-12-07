@@ -82,11 +82,12 @@ const JOURNAL_OP_NAMES: Record<JournalOp, string> = {
 /** The prompt shown on load when the journal says a run did not finish. */
 export function journalNotice(e: JournalEntry): { title: string; body: string } {
   const what = JOURNAL_OP_NAMES[e.op];
-  const writes = e.op !== "backup";
+  // An nRF52 backup puts the app back through the bootloader: that step writes.
+  const writes = e.op !== "backup" || e.step === "put app back";
   return {
     title: `A ${what} on ${e.board} did not finish`,
     body: writes
-      ? `This page was closed or reloaded during the step "${e.step}", after the node may have been changed. Plug the node in and choose Connect: the flasher reads what state it is in. If it does not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840: double-tap reset), then use Recover with your backup file, or Install to put firmware back. A backup held in a tab is gone once the tab closes, so keep your saved backup file.`
+      ? `This page was closed or reloaded during the step "${e.step}", after the node may have been changed. Plug the node in and choose Connect: the flasher reads what state it is in. If it does not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840: double-tap reset), then use Recover (ESP32-S3) or Restore (nRF52840) with your backup file, or Install to put firmware back. A backup held in a tab is gone once the tab closes, so keep your saved backup file.`
       : `This page was closed or reloaded during the step "${e.step}". A backup only reads the node, so nothing on it was changed. Connect and run it again.`,
   };
 }

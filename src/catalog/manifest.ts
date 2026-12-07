@@ -220,6 +220,13 @@ function entry(raw: unknown, index: number): ManifestFile {
       upstreamUrl: str(bl, "upstreamUrl"),
       upstreamSha256: str(bl, "upstreamSha256"),
     };
+    const rep = bl["replacesBoardIds"];
+    if (rep !== undefined) {
+      if (!Array.isArray(rep) || !rep.every((x) => typeof x === "string")) {
+        return bad(`${path}.bootloader.replacesBoardIds must be a list of strings`);
+      }
+      out.bootloader.replacesBoardIds = rep.map(String);
+    }
   }
   return out;
 }

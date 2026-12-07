@@ -1,7 +1,18 @@
 // Erase: take a safety backup (kept in the session), then blank the chosen data files.
+// nRF52: the erase runs through maint, and reset puts the app back afterwards.
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import type { BackupFileName } from "../wasm/types";
-import { OpError, Run, ask, begin, boardFileNames, saveBackup, takeBackup } from "./common";
+import {
+  OpError,
+  Run,
+  ask,
+  begin,
+  boardFileNames,
+  isNrf,
+  leaveNrf,
+  saveBackup,
+  takeBackup,
+} from "./common";
 import type { EraseRequest, Session } from "./types";
 
 /** Optional: a way to also save the safety backup (an encrypted copy, once the user agrees). */
@@ -35,23 +46,29 @@ export async function erase(
   await run.exec(async () => {
     run.step("safety backup", false);
     const b = await takeBackup(d, id, s, ctx);
-    if (r.save !== undefined && typeof r.passphrase === "string") {
-      let wanted = false;
-      try {
-        wanted = await ctx.ui.confirm({
-          title: "Save the safety backup?",
-          body: "A copy of this device is held in this tab only. Save an encrypted copy now?",
-        });
-      } catch (e) {
-        ctx.log("warn", `Could not ask about saving the backup: ${String(e)}`);
+    try {
+      if (r.save !== undefined && typeof r.passphrase === "string") {
+        let wanted = false;
+        try {
+          wanted = await ctx.ui.confirm({
+            title: "Save the safety backup?",
+            body: "A copy of this device is held in this tab only. Save an encrypted copy now?",
+          });
+        } catch (e) {
+          ctx.log("warn", `Could not ask about saving the backup: ${String(e)}`);
+        }
+        if (wanted) await saveBackup(b, r.passphrase, r.save, id.source, ctx);
       }
-      if (wanted) await saveBackup(b, r.passphrase, r.save, id.source, ctx);
+      await ask(ctx, {
+        title: "Erase now?",
+        body: `This permanently erases ${r.files.join(", ")} from the device. Only the backup held in this tab can bring it back.`,
+        typed: "ERASE",
+      });
+    } catch (e) {
+      // nRF52: maint holds the app area after the backup; put the app back before reporting.
+      if (isNrf(d)) await leaveNrf(d, ctx);
+      throw e;
     }
-    await ask(ctx, {
-      title: "Erase now?",
-      body: `This permanently erases ${r.files.join(", ")} from the device. Only the backup held in this tab can bring it back.`,
-      typed: "ERASE",
-    });
     run.step("erase", true);
     await d.eraseData(r.files, ctx);
     run.step("reset", false);

@@ -80,6 +80,7 @@ function fakeOps(calls: Call[]): Ops {
     restore: rec("restore"),
     erase: rec("erase"),
     recover: rec("recover"),
+    otafix: rec("otafix"),
     backup: async (_d, req) => {
       calls.push({ op: "backup", req });
       await req.save("b.embackup", new Uint8Array(5));
@@ -294,12 +295,86 @@ describe("erase", () => {
   });
 });
 
-describe("other", () => {
-  it("the bootloader update is refused as unavailable", async () => {
+describe("bootloader", () => {
+  const NRF = "rak3401-1w";
+  const pin = (boardId: string, replaces: string[]): ManifestFile => ({
+    ...entry("otafix-dfu", "", NRF),
+    path: `tools/${NRF}_update-${boardId}.zip`,
+    role: null,
+    bootloader: {
+      name: "OTAFIX",
+      version: "0.9.2-OTAFIX2.3-BP1.4",
+      boardId,
+      replacesBoardIds: replaces,
+      softdevice: "S140 6.1.1",
+      upstreamUrl: "https://example.invalid/u.uf2",
+      upstreamSha256: "a".repeat(64),
+    },
+  });
+  const files = [
+    pin("RAK4631-R", ["WisBlock-RAK4631-Board"]),
+    { ...entry("wipe-dfu", "", NRF), path: "tools/wipe.zip", role: null },
+    entry("nrf-dfu", "companion", NRF),
+    entry("nrf-dfu", "repeater", NRF),
+  ];
+  const nrfDriver = { board: { chip: "nRF52840" } } as unknown as DeviceDriver;
+  const nrfInput = (st: Partial<UiState>, rel: Release): ActionInput => ({
+    ...input(st, nrfBoard(), rel),
+    driver: nrfDriver,
+  });
+  const nrfBoard = (): UiBoard => ({ ...board("nRF52840", NRF), roles: ["companion", "repeater"] });
+
+  it("is for nRF52840 boards only", async () => {
     await expect(runAction("bootloader", input({}), fakeOps([]))).rejects.toMatchObject({
       code: "E_UNSUPPORTED",
     });
   });
+
+  it("fetches the updater, wipe tool and chosen app, and passes the after choice", async () => {
+    const calls: Call[] = [];
+    const { release, fetched } = fakeRelease(files);
+    const out = await runAction(
+      "bootloader",
+      nrfInput({ blFw: "repeater", blAfter: "restore", blSave: false }, release),
+      fakeOps(calls),
+    );
+    expect(fetched).toEqual([files[0]?.path, "tools/wipe.zip", `${NRF}-repeater.nrf-dfu`]);
+    const req = calls[0]?.req as Record<string, unknown>;
+    expect(calls[0]?.op).toBe("otafix");
+    expect(req["after"]).toBe("restore");
+    expect((req["install"] as { entry: ManifestFile }).entry.role).toBe("repeater");
+    expect(req["save"]).toBeUndefined();
+    expect(out.wrote).toBe(true);
+  });
+
+  it('"No firmware" installs nothing and starts fresh; a save carries the passphrase', async () => {
+    const calls: Call[] = [];
+    const { release } = fakeRelease(files);
+    await runAction(
+      "bootloader",
+      nrfInput({ blFw: "none", blAfter: "restore", blSave: true, enc: true, pw1: "pw" }, release),
+      fakeOps(calls),
+    );
+    const req = calls[0]?.req as Record<string, unknown>;
+    expect(req["install"]).toBeNull();
+    expect(req["after"]).toBe("fresh");
+    expect(req["passphrase"]).toBe("pw");
+    expect(typeof req["save"]).toBe("function");
+  });
+
+  it("refuses when the release has no OTAFIX or wipe package for the board", async () => {
+    const noUpd = fakeRelease(files.slice(1)).release;
+    await expect(runAction("bootloader", nrfInput({}, noUpd), fakeOps([]))).rejects.toMatchObject({
+      code: "E_BAD_IMAGE",
+    });
+    const noWipe = fakeRelease([files[0], files[2]].filter((f) => f !== undefined)).release;
+    await expect(runAction("bootloader", nrfInput({}, noWipe), fakeOps([]))).rejects.toMatchObject({
+      code: "E_BAD_IMAGE",
+    });
+  });
+});
+
+describe("other", () => {
   it("propagates what the op throws", async () => {
     const ops = { ...fakeOps([]), flash: () => Promise.reject(new OpError("E_REFUSED", "no")) };
     await expect(runAction("install", input({}), ops)).rejects.toMatchObject({ code: "E_REFUSED" });

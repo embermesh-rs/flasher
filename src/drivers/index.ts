@@ -1,6 +1,8 @@
 // Driver factory: the one place that knows which chip gets which driver.
+import type { Release, VerifiedImage } from "../catalog/manifest";
 import type { BoardInfo } from "../wasm/types";
 import { Esp32s3, type Esp32s3Options, type EspEm } from "./esp32s3";
+import type { Nrf52Em, Nrf52Tools } from "./nrf52/driver";
 import type { DeviceDriver } from "./types";
 
 /** The board has no usable driver in this build. The message is meant to be shown as is. */
@@ -14,12 +16,42 @@ export class DriverUnavailableError extends Error {
 
 export const NRF52_COMING = "nRF52 support is coming. This board cannot be connected yet.";
 
-/** What `./nrf52/driver` exports: `new Nrf52(board, em, opts)`. */
-export type Nrf52Constructor = new (board: BoardInfo, em: EspEm, opts: object) => DeviceDriver;
+/** What `./nrf52/driver` exports: `new Nrf52(board, em, tools, opts)`. */
+export type Nrf52Constructor = new (
+  board: BoardInfo,
+  em: DriverEm,
+  tools: Nrf52Tools,
+  opts: object,
+) => DeviceDriver;
+
+/** The em-web functions the drivers use (the em module has all of them). */
+export type DriverEm = EspEm & Nrf52Em;
+
+/**
+ * The nRF52 tool images, from whichever release is loaded when the driver needs one: the
+ * board's `maint-dfu` entry, fetched and checked by `Release.fetchVerified`.
+ */
+export function releaseTools(release: () => Release | null): Nrf52Tools {
+  return {
+    async maint(board: string): Promise<VerifiedImage> {
+      const rel = release();
+      if (rel === null) {
+        throw new Error("No signed release is loaded, so the maint tool is not available.");
+      }
+      const entry = rel.manifest.files.find((f) => f.kind === "maint-dfu" && f.board === board);
+      if (entry === undefined) {
+        throw new Error(`Release ${rel.tag} has no maint tool for ${board}.`);
+      }
+      return rel.fetchVerified(entry);
+    },
+  };
+}
 
 export interface DriverDeps {
   /** The em-web functions the drivers use. */
-  em: EspEm;
+  em: DriverEm;
+  /** The loaded release (it may change after connecting); the nRF52 maint tool comes from it. */
+  release?: () => Release | null;
   esp?: Esp32s3Options;
   /** Options handed to the nRF52 driver's constructor. */
   nrf?: object;
@@ -66,7 +98,7 @@ export async function createDriver(board: BoardInfo, deps: DriverDeps): Promise<
       }
       if (ctor === null) throw new DriverUnavailableError(NRF52_COMING);
       try {
-        return new ctor(board, deps.em, deps.nrf ?? {});
+        return new ctor(board, deps.em, releaseTools(deps.release ?? (() => null)), deps.nrf ?? {});
       } catch (e) {
         throw new DriverUnavailableError(NRF52_COMING, { cause: e });
       }
