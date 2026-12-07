@@ -1,13 +1,23 @@
 // Pure rules behind the panels: which regions an action lights, and when it may start.
+import { BackupError, checkNewPassphrase } from "../backup/envelope";
 import type { Chip } from "../wasm/types";
-import type { Op, RestoreFile, RegionKind, TabId, UiBoard, UiState, WipeChoice } from "./state";
+import type {
+  Op,
+  RegionId,
+  RestoreFile,
+  RegionKind,
+  TabId,
+  UiBoard,
+  UiState,
+  WipeChoice,
+} from "./state";
 
 /** Key under which the external-flash bar is lit (it is one bar, not per region). */
 export const EXT_KEY = "ext";
 
 export interface LightingBoard {
   chip: Chip;
-  regions: { name: string; kind: RegionKind }[];
+  regions: { id: RegionId; kind: RegionKind }[];
   hasExt: boolean;
   otafix: boolean;
 }
@@ -20,10 +30,11 @@ export interface LightingOptions {
 }
 
 /**
- * What each action does to each region: read, write or erase. Keyed by region name, plus
+ * What each action does to each region: read, write or erase. Keyed by region id, plus
  * `EXT_KEY` for the external flash. Regions not in the result are untouched.
  *
- * Region names below are the demo catalog's; the catalog task keys this by region role instead.
+ * ESP has one "app" region that holds the boot loader, partition table and app slots, so
+ * install lights it whole. On nRF52 the SoftDevice and bootloader are never part of a backup.
  */
 export function regionOps(
   board: LightingBoard,
@@ -32,46 +43,38 @@ export function regionOps(
 ): Record<string, Op> {
   const ops: Record<string, Op> = {};
   const esp = board.chip === "ESP32-S3";
-  const has = (n: string): boolean => board.regions.some((r) => r.name === n);
+  const has = (id: RegionId): boolean => board.regions.some((r) => r.id === id);
 
   if (tab === "install") {
-    if (esp) {
-      ops["Boot + table"] = "write";
-      ops["otadata"] = "erase";
-      ops["ota_0 (app)"] = "write";
-    } else {
-      ops["App"] = "write";
-    }
+    ops["app"] = "write";
     if (!o.keep) {
-      ops["Bonds"] = "erase";
-      ops["/lfs"] = "erase";
+      ops["bonds"] = "erase";
+      ops["lfs"] = "erase";
       if (!esp && board.hasExt) ops[EXT_KEY] = "erase";
     }
   }
   if (tab === "backup") {
     for (const r of board.regions) {
-      if (esp || (r.kind !== "free" && r.kind !== "boot")) ops[r.name] = "read";
+      if (esp || r.kind === "app" || r.kind === "data") ops[r.id] = "read";
     }
     if (board.hasExt) ops[EXT_KEY] = "read";
   }
   if (tab === "restore" && o.restore !== null) {
     for (const r of board.regions) {
-      if (r.kind === "data" || (o.restore.full && r.kind !== "free" && r.kind !== "boot")) {
-        ops[r.name] = "write";
-      }
+      if (r.kind === "data" || (o.restore.full && r.kind === "app")) ops[r.id] = "write";
     }
     if (board.hasExt) ops[EXT_KEY] = "write";
   }
   if (tab === "erase") {
-    if (o.wipe.bonds && has("Bonds")) ops["Bonds"] = "erase";
-    if (o.wipe.lfs) ops["/lfs"] = "erase";
+    if (o.wipe.bonds && has("bonds")) ops["bonds"] = "erase";
+    if (o.wipe.lfs) ops["lfs"] = "erase";
     if (board.hasExt && o.wipe.ext) ops[EXT_KEY] = "erase";
   }
   if (tab === "bootloader" && !board.otafix) {
-    ops["Bootloader"] = "write";
-    ops["App"] = o.blNone ? "erase" : "write";
-    ops["Bonds"] = "erase";
-    ops["/lfs"] = "erase";
+    ops["boot"] = "write";
+    ops["app"] = o.blNone ? "erase" : "write";
+    ops["bonds"] = "erase";
+    ops["lfs"] = "erase";
     if (board.hasExt) ops[EXT_KEY] = "erase";
   }
   return ops;
@@ -101,10 +104,15 @@ export function typedMatches(input: string, expected: string): boolean {
   return want !== "" && input.trim().toLowerCase() === want;
 }
 
-export const MIN_PASSPHRASE = 8;
-
+/** Whether the two passphrases pass the same check the backup envelope applies when sealing. */
 export function passphraseOk(pw1: string, pw2: string): boolean {
-  return pw1.length >= MIN_PASSPHRASE && pw1 === pw2;
+  try {
+    checkNewPassphrase(pw1, pw2);
+    return true;
+  } catch (e) {
+    if (e instanceof BackupError) return false;
+    throw e;
+  }
 }
 
 /** Whether the action button of the current tab is enabled. */
@@ -112,7 +120,7 @@ export function canStart(board: UiBoard, s: UiState): boolean {
   if (s.running) return false;
   switch (s.tab) {
     case "install":
-      return board.status !== "soon";
+      return board.status !== "soon" && board.roles.length > 0;
     case "backup":
       return !s.enc || passphraseOk(s.pw1, s.pw2);
     case "restore":

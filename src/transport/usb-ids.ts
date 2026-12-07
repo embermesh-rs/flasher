@@ -60,7 +60,7 @@ export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
     bootloader: [f(USB_IDS.xiaoBootloader), f(USB_IDS.xiaoSenseBootloader)],
     maint: NRF_MAINT,
   },
-  techo: { app: NRF_APP, bootloader: [f(USB_IDS.techoBootloader)], maint: NRF_MAINT },
+  "lilygo-techo": { app: NRF_APP, bootloader: [f(USB_IDS.techoBootloader)], maint: NRF_MAINT },
   "heltec-t1": { app: NRF_APP, bootloader: [ADAFRUIT_VENDOR], maint: NRF_MAINT },
   "rak3401-1w": { app: NRF_APP, bootloader: [ADAFRUIT_VENDOR], maint: NRF_MAINT },
 };

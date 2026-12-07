@@ -1,0 +1,73 @@
+// Which boards and roles the site lists (FLASHER-DESIGN.md, "Board catalog").
+import type { BoardInfo, Chip } from "../wasm/types";
+import type { RoleId } from "../ui/state";
+import type { ManifestFile } from "./types";
+
+/** Boards em-web knows that the site never lists, whatever the manifest holds. */
+export const HIDDEN_BOARDS: readonly string[] = ["rak3112"];
+
+/** Chips the site has a device driver for. nRF54L15 joins when its driver is built. */
+export const CHIPS_WITH_DRIVER: readonly Chip[] = ["ESP32-S3", "nRF52840"];
+
+/** Boards shown in the picker: `boards()` minus the hidden ones and the chips without a driver. */
+export function listedBoards(all: readonly BoardInfo[]): BoardInfo[] {
+  return all.filter((b) => !HIDDEN_BOARDS.includes(b.name) && CHIPS_WITH_DRIVER.includes(b.chip));
+}
+
+/** Roles in the order the UI shows them. */
+export const ROLE_ORDER: readonly RoleId[] = [
+  "companion",
+  "repeater",
+  "room_server",
+  "sensor",
+  "kiss",
+  "observer",
+];
+
+function asRole(role: string | null): RoleId | null {
+  return ROLE_ORDER.find((r) => r === role) ?? null;
+}
+
+/** The manifest kind of the file that installs a role, per chip. */
+export function installKind(chip: Chip): ManifestFile["kind"] {
+  switch (chip) {
+    case "ESP32-S3":
+      return "esp-ota";
+    case "nRF52840":
+      return "nrf-dfu";
+    case "nRF54L15":
+      return "nrf54-hex";
+  }
+}
+
+/**
+ * Install images of a board, by role: exactly the manifest entries bound to it (by `board` and
+ * `role`, never by file name). A role the manifest does not list is not offered, so dev and
+ * observer images appear only when the release workflow put them there.
+ */
+export function installImages(
+  files: readonly ManifestFile[],
+  board: Pick<BoardInfo, "name" | "chip">,
+): Partial<Record<RoleId, ManifestFile>> {
+  const kind = installKind(board.chip);
+  const out: Partial<Record<RoleId, ManifestFile>> = {};
+  for (const f of files) {
+    const role = asRole(f.role);
+    if (f.board === board.name && f.kind === kind && role !== null) out[role] ??= f;
+  }
+  return out;
+}
+
+/** The roles of a board, in UI order. */
+export function rolesFor(
+  files: readonly ManifestFile[],
+  board: Pick<BoardInfo, "name" | "chip">,
+): RoleId[] {
+  const images = installImages(files, board);
+  return ROLE_ORDER.filter((r) => images[r] !== undefined);
+}
+
+/** The OTAFIX updater package of a board, if the manifest has one. */
+export function otafixFor(files: readonly ManifestFile[], board: string): ManifestFile | null {
+  return files.find((f) => f.kind === "otafix-dfu" && f.board === board) ?? null;
+}

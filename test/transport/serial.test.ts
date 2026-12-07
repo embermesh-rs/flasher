@@ -394,7 +394,7 @@ describe("usb-ids", () => {
   it("has the verified ids", () => {
     expect(USB_IDS.nrfMaint).toEqual({ vid: 0x2fe3, pid: 0x0008 });
     expect(USB_IDS.esp32s3UsbJtag).toEqual({ vid: 0x303a, pid: 0x1001 });
-    expect(boardUsb("techo")?.bootloader).toEqual(BOOT);
+    expect(boardUsb("lilygo-techo")?.bootloader).toEqual(BOOT);
     expect(boardUsb("nope")).toBeNull();
     expect(boardUsb("toString")).toBeNull();
     expect(Object.keys(BOARD_USB).length).toBeGreaterThan(4);

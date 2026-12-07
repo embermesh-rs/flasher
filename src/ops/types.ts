@@ -1,11 +1,11 @@
 // Operations contract (FLASHER-DESIGN.md, "Operations"). Implementations live in src/ops/*.ts.
-import type { ManifestFile } from "../catalog/types";
+import type { VerifiedImage } from "../catalog/manifest";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import type { BackupFileName } from "../wasm/types";
 
+/** `VerifiedImage` instances are made only by catalog/manifest.ts; check with `instanceof`. */
 export type ImageSource =
-  | { verified: true; entry: ManifestFile; bytes: Uint8Array }
-  | { verified: false; name: string; bytes: Uint8Array; acknowledged: true };
+  VerifiedImage | { verified: false; name: string; bytes: Uint8Array; acknowledged: true };
 export interface SessionBackup {
   board: string;
   deviceId: string;

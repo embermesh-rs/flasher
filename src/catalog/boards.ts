@@ -1,0 +1,119 @@
+// The board catalog: layouts from em-web `boards()`, display data from boards-ui, filtered by
+// policy. Pure over its inputs so tests can feed it; `catalogBoards()` reads the loaded wasm.
+import { boards as emBoards } from "../wasm/em";
+import type { BoardInfo } from "../wasm/types";
+import type { RegionId, TabId, UiBoard, UiRegion } from "../ui/state";
+import { formatSize } from "../ui/format";
+import { boardUi } from "./boards-ui";
+import { installImages, listedBoards, otafixFor, ROLE_ORDER } from "./policy";
+import type { ManifestFile } from "./types";
+
+function region(id: RegionId, name: string, start: number, end: number): UiRegion {
+  const kind = id === "bonds" || id === "lfs" || id === "ext" ? "data" : id === "sys" ? "sys" : id;
+  return { id, name, start, end, kind };
+}
+
+/**
+ * The internal flash as a bar: SoftDevice (nRF52 only), app, bonds, /lfs, then whatever is left
+ * (the bootloader on nRF52, unused space elsewhere). On ESP the "app" region is everything below
+ * the data windows, because the partition layout inside it is only known from an image.
+ */
+export function internalRegions(b: BoardInfo): UiRegion[] {
+  const bondAddr = b.backupFiles.find((f) => f.name === "bond.bin")?.addr;
+  const lfsAddr = b.backupFiles.find((f) => f.name === "lfs.bin")?.addr;
+  const bonds = b.data.find((r) => r.addr === bondAddr);
+  const lfs = b.data.find((r) => r.addr === lfsAddr);
+  const out: UiRegion[] = [];
+  const dataStart = Math.min(...b.data.map((r) => r.addr), b.flashSize);
+  if (b.chip === "ESP32-S3") {
+    out.push(region("app", "Boot, table and app slots", 0, dataStart));
+  } else {
+    if (b.app.addr > 0) out.push(region("sys", "SoftDevice", 0, b.app.addr));
+    out.push(region("app", "App", b.app.addr, b.app.addr + b.app.len));
+  }
+  if (bonds) out.push(region("bonds", "Bonds", bonds.addr, bonds.addr + bonds.len));
+  if (lfs) out.push(region("lfs", "/lfs", lfs.addr, lfs.addr + lfs.len));
+  const sorted = out.sort((x, y) => x.start - y.start);
+  const end = sorted[sorted.length - 1]?.end ?? 0;
+  if (end < b.flashSize) {
+    sorted.push(
+      b.chip === "nRF52840"
+        ? region("boot", "Bootloader", end, b.flashSize)
+        : region("free", "Unused", end, b.flashSize),
+    );
+  }
+  return sorted;
+}
+
+function flashLabel(b: BoardInfo): string {
+  const main = b.chip === "nRF54L15" ? `${formatSize(b.flashSize)} RRAM` : formatSize(b.flashSize);
+  return b.ext ? `${main} + ${formatSize(b.ext.len)} QSPI` : main;
+}
+
+function viaLabel(b: BoardInfo): string {
+  return b.chip === "ESP32-S3"
+    ? "Web Serial, USB-Serial-JTAG (303A:1001)"
+    : b.chip === "nRF52840"
+      ? "Web Serial, app CDC then bootloader CDC"
+      : "WebUSB, on-board CMSIS-DAP probe";
+}
+
+/** One board as the UI sees it, with no release applied (no roles) and no device connected. */
+export function toUiBoard(b: BoardInfo): UiBoard | null {
+  const ui = boardUi(b.name);
+  if (ui === null) return null;
+  const tabs: TabId[] =
+    b.chip === "nRF52840"
+      ? ["install", "backup", "restore", "erase", "bootloader"]
+      : ["install", "backup", "restore", "erase"];
+  return {
+    id: b.name,
+    name: ui.name,
+    maker: ui.maker,
+    chip: b.chip,
+    status: "ok",
+    via: viaLabel(b),
+    idKind: b.chip === "ESP32-S3" ? "MAC" : b.chip === "nRF52840" ? "USB serial" : "Probe serial",
+    deviceId: "",
+    firmware: "Not read yet",
+    bootloader: "Not read yet",
+    flash: flashLabel(b),
+    otafix: "na",
+    regions: internalRegions(b),
+    ext: b.ext
+      ? [region("ext", "External QSPI: contacts, channels", b.ext.addr, b.ext.addr + b.ext.len)]
+      : null,
+    tabs,
+    roles: [],
+    defaultRole: "companion",
+    images: {},
+    otafixImage: null,
+  };
+}
+
+/** The listed boards from a `boards()` result. A board without display data is an error. */
+export function buildBoards(all: readonly BoardInfo[]): UiBoard[] {
+  return listedBoards(all).map((b) => {
+    const ui = toUiBoard(b);
+    if (ui === null) throw new Error(`board ${b.name} has no display data in boards-ui`);
+    return ui;
+  });
+}
+
+/** The listed boards, from the loaded wasm (call `initEm()` first). */
+export function catalogBoards(): UiBoard[] {
+  return buildBoards(emBoards());
+}
+
+/** The board with the roles and image names of a release: what its manifest lists for it. */
+export function withRelease(b: UiBoard, files: readonly ManifestFile[]): UiBoard {
+  const images = installImages(files, { name: b.id, chip: b.chip });
+  const roles = ROLE_ORDER.filter((r) => images[r] !== undefined);
+  return {
+    ...b,
+    roles,
+    defaultRole: roles.includes("companion") ? "companion" : (roles[0] ?? "companion"),
+    images: Object.fromEntries(roles.map((r) => [r, images[r]?.path ?? ""])),
+    otafixImage: otafixFor(files, b.id)?.path ?? null,
+  };
+}

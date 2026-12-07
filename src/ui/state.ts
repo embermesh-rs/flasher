@@ -7,14 +7,18 @@ export type RegionKind = "sys" | "app" | "data" | "boot" | "free";
 export type Op = "read" | "write" | "erase";
 export type BoardStatus = "ok" | "dev" | "soon" | "experimental";
 
+/** What a region is for. The lit-region rules key on this, never on the display name. */
+export type RegionId = "sys" | "app" | "bonds" | "lfs" | "boot" | "free" | "ext";
+
 export interface UiRegion {
+  id: RegionId;
   name: string;
   start: number;
   end: number;
   kind: RegionKind;
 }
 
-/** What the panels need to know about a board. The catalog task supplies the real ones. */
+/** What the panels need to know about a board. Layout and names are the catalog's; the device facts are not known until a driver connects. */
 export interface UiBoard {
   id: string;
   name: string;
@@ -36,8 +40,10 @@ export interface UiBoard {
   tabs: TabId[];
   roles: RoleId[];
   defaultRole: RoleId;
-  /** Release file stem, e.g. "xiao_esp32s3". */
-  stem: string;
+  /** Manifest path of the install image of each role, for display. */
+  images: Partial<Record<RoleId, string>>;
+  /** Manifest path of the OTAFIX updater package, if the release has one. */
+  otafixImage: string | null;
 }
 
 export interface RestoreFile {

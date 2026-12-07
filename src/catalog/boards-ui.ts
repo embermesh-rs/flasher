@@ -1,0 +1,83 @@
+// What em-web does not know about a board: its name, maker and USB identity.
+// Keyed by the em board name; a test requires exactly the set `boards()` returns.
+import { boardUsb, type BoardUsb } from "../transport/usb-ids";
+import type { Chip } from "../wasm/types";
+
+export interface BoardUi {
+  name: string;
+  maker: string;
+  chipLabel: string;
+  chip: Chip;
+  usb: BoardUsb;
+}
+
+const NO_USB: BoardUsb = { app: [], bootloader: [], maint: [] };
+
+function usb(key: string): BoardUsb {
+  return boardUsb(key) ?? NO_USB;
+}
+
+export const BOARD_UI: Readonly<Record<string, BoardUi>> = {
+  "xiao-nrf52840": {
+    name: "Seeed XIAO nRF52840",
+    maker: "Seeed",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("xiao-nrf52840"),
+  },
+  "heltec-t1": {
+    name: "Heltec Mesh Node T1",
+    maker: "Heltec",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("heltec-t1"),
+  },
+  "rak3401-1w": {
+    name: "RAK3401 + RAK13302 1 W",
+    maker: "RAKwireless",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("rak3401-1w"),
+  },
+  "lilygo-techo": {
+    name: "LilyGo T-Echo",
+    maker: "LilyGo",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("lilygo-techo"),
+  },
+  // nRF54L15 boards talk SWD over WebUSB, not Web Serial; no driver yet, so no serial filters.
+  "xiao-nrf54l15": {
+    name: "Seeed XIAO nRF54L15",
+    maker: "Seeed",
+    chip: "nRF54L15",
+    chipLabel: "nRF54L15",
+    usb: NO_USB,
+  },
+  "ablabs-xiao-nrf54l15-lr2021": {
+    name: "ABLabs LR2021 + XIAO nRF54L15",
+    maker: "ABLabs",
+    chip: "nRF54L15",
+    chipLabel: "nRF54L15",
+    usb: NO_USB,
+  },
+  "xiao-esp32s3": {
+    name: "Seeed XIAO ESP32-S3",
+    maker: "Seeed",
+    chip: "ESP32-S3",
+    chipLabel: "ESP32-S3",
+    usb: usb("xiao-esp32s3"),
+  },
+  rak3112: {
+    name: "RAK3112 (WisBlock)",
+    maker: "RAKwireless",
+    chip: "ESP32-S3",
+    chipLabel: "ESP32-S3",
+    usb: usb("rak3112"),
+  },
+};
+
+/** Display data of a board, or null for a name this table does not know. */
+export function boardUi(name: string): BoardUi | null {
+  return Object.hasOwn(BOARD_UI, name) ? (BOARD_UI[name] ?? null) : null;
+}

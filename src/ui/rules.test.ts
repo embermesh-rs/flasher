@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { DEMO_BOARDS } from "./demo";
+import { beforeAll, describe, expect, it } from "vitest";
+import { buildBoards, withRelease } from "../catalog/boards";
+import type { ManifestFile } from "../catalog/types";
+import { boards as emBoards } from "../wasm/em";
+import { loadEm } from "../../test/load-em";
+import { withDemoDevice } from "./demo";
 import {
   canStart,
   confirmCode,
@@ -11,10 +15,23 @@ import {
 } from "./rules";
 import { initialState, type UiBoard, type UiState } from "./state";
 
-function board(id: string): UiBoard {
-  const b = DEMO_BOARDS.find((x) => x.id === id);
-  if (!b) throw new Error(`no demo board ${id}`);
-  return b;
+beforeAll(loadEm);
+
+function file(board: string, kind: string, role: string): ManifestFile {
+  return { path: `${board}_${role}.${kind}`, size: 1, sha256: "0".repeat(64), kind, board, role };
+}
+const RELEASE = [
+  file("xiao-nrf52840", "nrf-dfu", "companion"),
+  file("heltec-t1", "nrf-dfu", "companion"),
+  file("lilygo-techo", "nrf-dfu", "companion"),
+  file("xiao-esp32s3", "esp-ota", "companion"),
+];
+
+/** A listed board of the real catalog, with the simulated node (demo ids) and a release. */
+function board(id: string, release: readonly ManifestFile[] = RELEASE): UiBoard {
+  const b = buildBoards(emBoards()).find((x) => x.id === id);
+  if (!b) throw new Error(`no board ${id}`);
+  return withDemoDevice(withRelease(b, release));
 }
 function state(patch: Partial<UiState> = {}): UiState {
   return { ...initialState(null), ...patch };
@@ -39,11 +56,16 @@ describe("confirmCode / typedMatches", () => {
 });
 
 describe("passphraseOk", () => {
-  it("needs eight characters and a match", () => {
-    expect(passphraseOk("12345678", "12345678")).toBe(true);
-    expect(passphraseOk("1234567", "1234567")).toBe(false);
-    expect(passphraseOk("12345678", "12345679")).toBe(false);
+  it("needs ten code points and a match", () => {
+    expect(passphraseOk("1234567890", "1234567890")).toBe(true);
+    expect(passphraseOk("12345678", "12345678")).toBe(false);
+    expect(passphraseOk("123456789", "123456789")).toBe(false);
+    expect(passphraseOk("1234567890", "1234567891")).toBe(false);
     expect(passphraseOk("", "")).toBe(false);
+  });
+  it("counts code points, not UTF-16 units", () => {
+    expect(passphraseOk("\u{1F600}".repeat(10), "\u{1F600}".repeat(10))).toBe(true);
+    expect(passphraseOk("\u{1F600}".repeat(9), "\u{1F600}".repeat(9))).toBe(false);
   });
 });
 
@@ -56,72 +78,66 @@ describe("regionOps", () => {
   };
 
   it("install on nRF52 writes only the app when data is kept", () => {
-    expect(lightingFor(board("xiao_nrf52840"), "install", state())).toEqual({ App: "write" });
+    expect(lightingFor(board("xiao-nrf52840"), "install", state())).toEqual({ app: "write" });
   });
   it("install on nRF52 with start fresh also erases data and external flash", () => {
-    const ops = lightingFor(board("xiao_nrf52840"), "install", state({ keep: false }));
-    expect(ops).toEqual({ App: "write", Bonds: "erase", "/lfs": "erase", [EXT_KEY]: "erase" });
+    const ops = lightingFor(board("xiao-nrf52840"), "install", state({ keep: false }));
+    expect(ops).toEqual({ app: "write", bonds: "erase", lfs: "erase", [EXT_KEY]: "erase" });
   });
-  it("install on ESP writes boot and app, erases otadata", () => {
-    expect(lightingFor(board("xiao_esp32s3"), "install", state())).toEqual({
-      "Boot + table": "write",
-      otadata: "erase",
-      "ota_0 (app)": "write",
-    });
+  it("install on ESP lights the one boot-and-app region", () => {
+    expect(lightingFor(board("xiao-esp32s3"), "install", state())).toEqual({ app: "write" });
   });
-  it("backup reads everything on ESP, but not free or bootloader space on nRF", () => {
-    const esp = lightingFor(board("xiao_esp32s3"), "backup", state());
-    expect(esp["Unused"]).toBe("read");
-    const nrf = lightingFor(board("xiao_nrf52840"), "backup", state());
-    expect(nrf["Bootloader"]).toBeUndefined();
-    expect(nrf["App"]).toBe("read");
+  it("backup reads all of an ESP's flash, but not SoftDevice or bootloader on nRF", () => {
+    const esp = lightingFor(board("xiao-esp32s3"), "backup", state());
+    expect(esp["free"]).toBe("read");
+    const nrf = lightingFor(board("xiao-nrf52840"), "backup", state());
+    expect(nrf["boot"]).toBeUndefined();
+    expect(nrf["sys"]).toBeUndefined();
+    expect(nrf["app"]).toBe("read");
     expect(nrf[EXT_KEY]).toBe("read");
-    const p54 = lightingFor(board("xiao_nrf54l15"), "backup", state());
-    expect(p54["Unused"]).toBeUndefined();
   });
   it("restore lights nothing until a file is chosen, then data, or data plus app", () => {
-    const b = board("xiao_nrf52840");
+    const b = board("xiao-nrf52840");
     expect(lightingFor(b, "restore", state())).toEqual({});
     const data = lightingFor(
       b,
       "restore",
       state({ bk: { name: "x", from: "x", same: true, full: false, content: "" } }),
     );
-    expect(data).toEqual({ Bonds: "write", "/lfs": "write", [EXT_KEY]: "write" });
+    expect(data).toEqual({ bonds: "write", lfs: "write", [EXT_KEY]: "write" });
     const full = lightingFor(
       b,
       "restore",
       state({ bk: { name: "x", from: "x", same: true, full: true, content: "" } }),
     );
-    expect(full["App"]).toBe("write");
-    expect(full["SoftDevice"]).toBe("write");
-    expect(full["Bootloader"]).toBeUndefined();
+    expect(full["app"]).toBe("write");
+    expect(full["boot"]).toBeUndefined();
   });
   it("erase follows the checkboxes", () => {
-    const b = board("xiao_nrf52840");
+    const b = board("xiao-nrf52840");
     expect(
       lightingFor(b, "erase", state({ wipe: { bonds: false, lfs: true, ext: false } })),
-    ).toEqual({ "/lfs": "erase" });
+    ).toEqual({ lfs: "erase" });
     expect(
       lightingFor(b, "erase", state({ wipe: { bonds: false, lfs: false, ext: false } })),
     ).toEqual({});
     // No external flash on this board: the ext box does nothing.
     expect(
       lightingFor(
-        board("heltec_t1"),
+        board("heltec-t1"),
         "erase",
         state({ wipe: { bonds: false, lfs: false, ext: true } }),
       ),
     ).toEqual({});
   });
   it("bootloader update lights nothing when OTAFIX is already there", () => {
-    expect(lightingFor(board("xiao_nrf52840"), "bootloader", state())).toEqual({});
+    expect(lightingFor(board("xiao-nrf52840"), "bootloader", state())).toEqual({});
   });
   it("bootloader update erases the app when ending with no firmware", () => {
-    const b = board("lilygo_techo");
-    expect(lightingFor(b, "bootloader", state())["App"]).toBe("write");
-    expect(lightingFor(b, "bootloader", state({ blFw: "none" }))["App"]).toBe("erase");
-    expect(lightingFor(b, "bootloader", state())["Bootloader"]).toBe("write");
+    const b = board("lilygo-techo");
+    expect(lightingFor(b, "bootloader", state())["app"]).toBe("write");
+    expect(lightingFor(b, "bootloader", state({ blFw: "none" }))["app"]).toBe("erase");
+    expect(lightingFor(b, "bootloader", state())["boot"]).toBe("write");
   });
   it("is pure on a minimal board", () => {
     expect(
@@ -131,23 +147,24 @@ describe("regionOps", () => {
 });
 
 describe("canStart", () => {
-  const good = "correct horse";
+  const good = "correct horse battery";
   it("is off while running", () => {
-    expect(canStart(board("xiao_nrf52840"), state({ running: true }))).toBe(false);
+    expect(canStart(board("xiao-nrf52840"), state({ running: true }))).toBe(false);
   });
-  it("install works unless the board has no release yet", () => {
-    expect(canStart(board("xiao_nrf52840"), state())).toBe(true);
-    expect(canStart(board("ablabs_lr2021"), state())).toBe(false);
+  it("install works only when the release lists a role for the board", () => {
+    expect(canStart(board("xiao-nrf52840"), state())).toBe(true);
+    expect(canStart(board("rak3401-1w"), state())).toBe(false);
+    expect(canStart(board("xiao-nrf52840", []), state())).toBe(false);
   });
   it("backup needs a matching passphrase when encrypting", () => {
-    const b = board("xiao_nrf52840");
+    const b = board("xiao-nrf52840");
     expect(canStart(b, state({ tab: "backup" }))).toBe(false);
     expect(canStart(b, state({ tab: "backup", pw1: good, pw2: good }))).toBe(true);
     expect(canStart(b, state({ tab: "backup", pw1: good, pw2: "other" }))).toBe(false);
     expect(canStart(b, state({ tab: "backup", enc: false }))).toBe(true);
   });
   it("restore needs a file, and a clone acknowledgement for another node", () => {
-    const b = board("xiao_nrf52840");
+    const b = board("xiao-nrf52840");
     const f = { name: "x", from: "y", full: false, content: "" };
     expect(canStart(b, state({ tab: "restore" }))).toBe(false);
     expect(canStart(b, state({ tab: "restore", bk: { ...f, same: true } }))).toBe(true);
@@ -157,18 +174,18 @@ describe("canStart", () => {
     );
   });
   it("erase needs the typed code and at least one thing to erase", () => {
-    const b = board("xiao_nrf52840");
+    const b = board("xiao-nrf52840");
     expect(canStart(b, state({ tab: "erase" }))).toBe(false);
     expect(canStart(b, state({ tab: "erase", confirm: "55b1" }))).toBe(true);
     expect(canStart(b, state({ tab: "erase", confirm: "nope" }))).toBe(false);
     const none = { bonds: false, lfs: false, ext: true };
-    expect(canStart(board("heltec_t1"), state({ tab: "erase", confirm: "4F08", wipe: none }))).toBe(
+    expect(canStart(board("heltec-t1"), state({ tab: "erase", confirm: "4F08", wipe: none }))).toBe(
       false,
     );
   });
   it("bootloader update is off when OTAFIX is current and needs a passphrase to save", () => {
-    expect(canStart(board("xiao_nrf52840"), state({ tab: "bootloader" }))).toBe(false);
-    const t = board("lilygo_techo");
+    expect(canStart(board("xiao-nrf52840"), state({ tab: "bootloader" }))).toBe(false);
+    const t = board("lilygo-techo");
     expect(canStart(t, state({ tab: "bootloader" }))).toBe(false);
     expect(canStart(t, state({ tab: "bootloader", pw1: good, pw2: good }))).toBe(true);
     expect(canStart(t, state({ tab: "bootloader", blSave: false }))).toBe(true);

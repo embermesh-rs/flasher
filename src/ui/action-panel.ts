@@ -1,7 +1,8 @@
 // Action panel: tabs and the form for each action. Rebuilt from state on every change; controls
 // carry `data-key` so focus survives the rebuild (see dom.snapshotFocus).
 import { fill, h, svgIcon, type Child } from "./dom";
-import { canStart, confirmCode, MIN_PASSPHRASE } from "./rules";
+import { MIN_PASSPHRASE_CODE_POINTS } from "../backup/envelope";
+import { canStart, confirmCode } from "./rules";
 import {
   ROLE_BLURBS,
   ROLE_NAMES,
@@ -192,7 +193,7 @@ function passphraseFields(deps: ActionDeps, s: UiState, refreshGo: () => void): 
   return h(
     "div",
     { class: "opts" },
-    mk("pw1", `Passphrase (${String(MIN_PASSPHRASE)}+ characters)`, "pw1", s.pw1),
+    mk("pw1", `Passphrase (${String(MIN_PASSPHRASE_CODE_POINTS)}+ characters)`, "pw1", s.pw1),
     mk("pw2", "Repeat", "pw2", s.pw2),
   );
 }
@@ -218,13 +219,7 @@ export function renderActionPanel(
   const s = deps.getState();
   const tab = s.tab;
   const role = s.role ?? board.defaultRole;
-  const stem = `${board.stem}_${role}`;
-  const file =
-    board.chip === "ESP32-S3"
-      ? `${stem}.ota`
-      : board.chip === "nRF52840"
-        ? `${stem}-ota.zip`
-        : `${stem}.hex`;
+  const file = board.images[role] ?? "no image in this release";
   const nrf52 = board.chip === "nRF52840";
   const hasExt = board.ext !== null;
   let goLabel = "";
@@ -251,14 +246,20 @@ export function renderActionPanel(
               : "Written over SWD with read-back verify."
         }`,
       ),
-      h(
-        "div",
-        { class: "field" },
-        h("span", { class: "lbl", id: "role-l" }, "Role"),
-        roleTiles("role", "role-l", board.roles, role, false, (r) => {
-          if (r !== "none") deps.update({ role: r });
-        }),
-      ),
+      board.roles.length === 0
+        ? h(
+            "div",
+            { class: "warn" },
+            "No firmware mirrored in this build, so there is nothing to install. Back up, restore and erase still work.",
+          )
+        : h(
+            "div",
+            { class: "field" },
+            h("span", { class: "lbl", id: "role-l" }, "Role"),
+            roleTiles("role", "role-l", board.roles, role, false, (r) => {
+              if (r !== "none") deps.update({ role: r });
+            }),
+          ),
       h(
         "div",
         { class: "field" },
@@ -312,7 +313,7 @@ export function renderActionPanel(
           ),
     );
     goLabel =
-      board.status === "soon"
+      board.status === "soon" || board.roles.length === 0
         ? "No release for this board yet"
         : `Install ${role.replace("_", " ")}`;
   }
@@ -641,7 +642,7 @@ export function renderActionPanel(
             )
           : null,
         verifyBox(
-          `${board.stem}_update-otafix-0.9.2.zip`,
+          board.otafixImage ?? "no OTAFIX package in this release",
           "Board-ID in the package matches this bootloader",
         ),
         h(
