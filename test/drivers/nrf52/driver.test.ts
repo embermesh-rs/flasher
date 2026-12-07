@@ -239,6 +239,78 @@ describe("identify", () => {
   });
 });
 
+describe("connect", () => {
+  it("reads the app port's USB ids only: no touch, no drive, no DFU, no maint", async () => {
+    const { fb, d, ctx } = await setup();
+    const id = await d.connect(ctx);
+    expect(id.firmware).toBe("embermesh");
+    expect(id.deviceId).toBeNull();
+    expect(id.facts).toContainEqual({ label: "Port", value: "USB 2fe3:0006" });
+    expect(id.facts).toContainEqual({ label: "Board-ID", value: "Checked when an action starts" });
+    expect(id.facts).toContainEqual({ label: "Device ID", value: "Checked when an action starts" });
+    // The app port was granted already: nothing to pick.
+    expect(fb.picks).toEqual([]);
+    expect(fb.touches).toBe(0);
+    expect(fb.drives).toBe(0);
+    expect(fb.dfus).toHaveLength(0);
+    expect(fb.requests).toHaveLength(0);
+    expect(fb.now).toBe("app");
+    expect(d.identity).toBeNull();
+  });
+
+  it("asks for the port once when none is granted, with the app, maint and bootloader filters", async () => {
+    const seen: SerialPortFilter[][] = [];
+    const { fb, d, ctx } = await setup(XIAO, { appGranted: false });
+    const pick = fb.ui.pickPort.bind(fb.ui);
+    fb.ui.pickPort = (r) => {
+      seen.push(r.filters);
+      return pick(r);
+    };
+    const id = await d.connect(ctx);
+    expect(id.firmware).toBe("embermesh");
+    expect(seen).toHaveLength(1);
+    const usb = boardUsb(XIAO);
+    if (usb === null) throw new Error("no usb ids");
+    expect(seen[0]).toEqual([...usb.app, ...usb.maint, ...usb.bootloader]);
+    expect(fb.touches).toBe(0);
+    expect(fb.drives).toBe(0);
+  });
+
+  it("says so when the board is already in its bootloader, still without reading the drive", async () => {
+    const { fb, d, ctx } = await setup(RAK, {
+      start: "boot",
+      bootGranted: true,
+      appGranted: false,
+    });
+    const id = await d.connect(ctx);
+    expect(id.firmware).toBe("unknown");
+    expect(id.facts).toContainEqual({
+      label: "App",
+      value: "Not running: the board is in its bootloader",
+    });
+    expect(fb.drives).toBe(0);
+    expect(fb.touches).toBe(0);
+  });
+
+  it("the full identify after Connect sees the app's USB ids and touches the node then", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.connect(ctx);
+    const id = await d.identify(ctx);
+    expect(id.firmware).toBe("embermesh");
+    expect(id.facts).toContainEqual({ label: "App", value: "EmberMesh (USB 2fe3:0006)" });
+    expect(fb.touches).toBe(1);
+    expect(fb.drives).toBe(1);
+    expect(d.identity?.firmware).toBe("embermesh");
+  });
+
+  it("a closed chooser is a cancel, and nothing was touched", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { appGranted: false });
+    fb.ui.pickPort = () => Promise.reject(new Error("closed"));
+    await expect(d.connect(ctx)).rejects.toMatchObject({ code: "CONNECT_FAILED" });
+    expect(fb.touches).toBe(0);
+  });
+});
+
 describe("read", () => {
   it("reads every file once through maint and app.bin from the drive", async () => {
     const { fb, d, ctx, t } = await setup();

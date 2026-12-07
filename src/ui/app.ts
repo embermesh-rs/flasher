@@ -13,13 +13,13 @@ import type { DeviceDriver, Identity } from "../drivers/types";
 import { RELEASE_TAGS } from "../generated/releases";
 import { isNrf } from "../ops/common";
 import { opsDeps } from "../ops/deps";
-import { otafixResumable } from "../ops/otafix";
+import { otafixFinishOffered, otafixResumable } from "../ops/otafix";
 import { otafixVerdict } from "../ops/otafix-rules";
 import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
 import { runAction, runTitle } from "./actions";
-import { CONNECT_STEPS, renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
+import { renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
 import { fill, h, snapshotFocus, svgIcon } from "./dom";
 import { describeError, journalNotice } from "./errors";
 import { pickLocalFirmware, readDropped } from "./files";
@@ -29,7 +29,7 @@ import { createPicker } from "./picker";
 import { lightingFor } from "./rules";
 import { createRunPanel, makeRunCtx, type RunView } from "./run-log";
 import { initialState, type TabId, type UiBoard, type UiState } from "./state";
-import { createUserPort } from "./userport";
+import { ACTION_STEPS, CONNECT_STEPS, INSTALL_STEPS, createUserPort } from "./userport";
 
 /** `?demo=1`: simulated node and runs, for screenshots. Decided once, at load. */
 export function isDemoUrl(search: string): boolean {
@@ -317,6 +317,28 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         out.otafix = "na";
         out.otafixBlock = `This release has no OTAFIX package for a bootloader with Board-ID ${info.boardId}.`;
       }
+    } else if (
+      isNrf(conn.driver) &&
+      otafixFinishOffered(
+        journalRead(),
+        base.id,
+        conn.identity.firmware,
+        false,
+        conn.driver.deviceId,
+      )
+    ) {
+      // Connect read no drive: the board is in its bootloader and a stopped OTAFIX run is
+      // journalled for it. Finish is offered; its own identify checks the drive (the pinned
+      // bootloader, no app, the same device) and refuses otherwise.
+      const entry = release ? otafixFor(release.manifest.files, base.id) : null;
+      if (entry?.bootloader !== undefined) {
+        out.bootloader = "Checked when an action starts";
+        out.otafixImage = entry.path;
+        out.otafixPin = entry.bootloader;
+        out.otafix = "current";
+        out.otafixBlock = null;
+        out.otafixFinish = true;
+      }
     }
     return out;
   };
@@ -446,7 +468,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     updateMap();
   }
 
-  /** The Connect button: create the driver and identify. The port picker is the first await. */
+  /** The Connect button: create the driver and connect (the light, read-only path). The port picker is the first await. */
   async function connect(): Promise<void> {
     if (demoMod !== null || connecting || state.running || conn !== null) return;
     const base = boardById(state.boardId);
@@ -461,7 +483,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     try {
       driver = await createDriver(info, { em, release: () => release });
       const ctx = makeRunCtx(QUIET_VIEW, new AbortController().signal, ui);
-      const identity = await driver.identify(ctx);
+      // The light path where the driver has one: Connect never restarts the node.
+      const identity = await (driver.connect?.(ctx) ?? driver.identify(ctx));
       conn = { driver, identity, stale: false };
     } catch (e) {
       await driver?.close().catch((err: unknown) => {
@@ -661,6 +684,13 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     await saveFile(name, bytes);
   }
 
+  /** nRF52: Connect showed the USB ids only; an action's identify read the drive. Show those facts. */
+  function refreshIdentity(c: Connected): void {
+    if (!isNrf(c.driver)) return;
+    const full = c.driver.identity;
+    if (full !== null) c.identity = full;
+  }
+
   async function begin(): Promise<void> {
     const board = current();
     if (!board || state.running) return;
@@ -700,7 +730,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       rel.setBusy(true);
       renderAction();
       updateMap();
-      ui.setSteps(board.chip === "nRF52840" ? (tab === "install" ? 3 : 4) : null);
+      ui.setSteps(
+        board.chip === "nRF52840" ? (tab === "install" ? INSTALL_STEPS : ACTION_STEPS) : null,
+      );
       runPanel.begin(runTitle(tab, board), []);
       runPanel.log(
         "info",
@@ -721,12 +753,14 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         });
         if (out.backup) state.lastBk = out.backup;
         if (out.wrote) c.stale = true;
+        refreshIdentity(c);
         runPanel.log("info", "Finished.");
         runPanel.finish("done");
       } catch (e) {
         const d = describeError(e);
         // Stopped mid bootloader update: what the panel showed of the node is out of date.
         if (d.code === "E_OTAFIX_PAUSED") c.stale = true;
+        refreshIdentity(c);
         if (d.kind === "failed") {
           runPanel.log("error", d.text);
           if (d.code !== null) runPanel.log("info", `Details: ${d.code}`);

@@ -40,10 +40,14 @@ function button(label: string, cls = "btn"): HTMLButtonElement {
 }
 
 /**
- * The things an nRF52 run can ask the user to choose, in the order they come up. A run asks for
- * up to `total` of them (a flash needs three: the maintenance tool is not involved).
+ * The things an nRF52 run can ask the user to choose. Connect asks for the node's port only.
+ * An action asks for the bootloader port and the drive (an install), and the maintenance tool's
+ * port too (backup, restore, erase and the others); the node's port is already known by then.
  */
 export type PickStep = 1 | 2 | 3 | 4;
+export const CONNECT_STEPS: readonly PickStep[] = [1];
+export const INSTALL_STEPS: readonly PickStep[] = [2, 3];
+export const ACTION_STEPS: readonly PickStep[] = [2, 3, 4];
 const STEP_NOUN: Record<PickStep, string> = {
   1: "the node's port",
   2: "the bootloader port",
@@ -64,20 +68,30 @@ export function portStep(purpose: string): PickStep {
   return 1;
 }
 
-/** "Step 2 of 4: choose the bootloader port", or just "Choose the bootloader port". */
-export function stepTitle(step: PickStep, total: number | null): string {
-  return total === null
+/**
+ * "Step 2 of 3: choose the bootloader port" (counted among `steps`), or just "Choose the
+ * bootloader port" when the run does not count (or has one step) or the step is not one of its steps.
+ */
+export function stepTitle(step: PickStep, steps: readonly PickStep[] | null): string {
+  const at = steps === null ? -1 : steps.indexOf(step);
+  return steps === null || steps.length < 2 || at < 0
     ? `Choose ${STEP_NOUN[step]}`
-    : `Step ${String(step)} of ${String(Math.max(total, step))}: choose ${STEP_NOUN[step]}`;
+    : `Step ${String(at + 1)} of ${String(steps.length)}: choose ${STEP_NOUN[step]}`;
 }
 
 /** The orientation shown before the first pick: what will be asked, and that nothing is written. */
-export function pickStepList(total: number): HTMLElement {
-  const steps = ([1, 2, 3, 4] as const).filter((n) => n <= total);
+export function pickStepList(steps: readonly PickStep[]): HTMLElement {
+  const one = steps.length === 1;
   return h(
     "div",
     { class: "pick-steps" },
-    h("p", {}, `You'll be asked to choose up to ${String(total)} things:`),
+    h(
+      "p",
+      {},
+      one
+        ? "You'll be asked to choose 1 thing:"
+        : `You'll be asked to choose up to ${String(steps.length)} things:`,
+    ),
     h("ol", {}, ...steps.map((n) => h("li", {}, STEP_LIST[n]))),
     h("p", {}, "Nothing is written until you confirm."),
   );
@@ -92,8 +106,8 @@ const CONFIRM_LABEL: Record<string, string> = {
 
 /** A UserPort that can also be told how many things the next run may ask to be chosen. */
 export interface UserPortUi extends UserPort {
-  /** nRF52 runs: the number of choices (3 or 4) so dialog titles can count; null for none. */
-  setSteps(total: number | null): void;
+  /** nRF52 runs: the choices the next run may ask for, so dialog titles can count; null for none. */
+  setSteps(steps: readonly PickStep[] | null): void;
 }
 
 let dialogCount = 0;
@@ -101,7 +115,7 @@ let dialogCount = 0;
 export function createUserPort(): UserPortUi {
   // One dialog at a time; later requests wait for the earlier one to close.
   let queue: Promise<unknown> = Promise.resolve();
-  let steps: number | null = null;
+  let steps: readonly PickStep[] | null = null;
 
   function show<T>(title: string, build: Build<T>, onCancel: (api: Api<T>) => void): Promise<T> {
     const run = (): Promise<T> =>
@@ -162,8 +176,8 @@ export function createUserPort(): UserPortUi {
   };
 
   return {
-    setSteps(total) {
-      steps = total;
+    setSteps(next) {
+      steps = next;
     },
 
     pickPort(req) {
@@ -177,7 +191,7 @@ export function createUserPort(): UserPortUi {
         step === null ? "Choose the node's port" : stepTitle(step, steps),
         (api) => {
           api.body.append(...paragraphs(req.purpose));
-          if (step === 1 && steps !== null) api.body.append(pickStepList(steps));
+          if (steps !== null && step === steps[0]) api.body.append(pickStepList(steps));
           const choose = button("Choose port…", "btn primary");
           const cancel = button("Cancel");
           cancel.addEventListener("click", () => {

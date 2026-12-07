@@ -1010,6 +1010,67 @@ export class Nrf52 implements DeviceDriver {
     }
   }
 
+  /**
+   * Connect: the node's port and what USB says about it, nothing more. The port is the one
+   * already granted (one match) or the user's pick. The board is not touched, no bootloader port
+   * or drive is asked for, nothing is written, and the node keeps running its app. The facts
+   * come from the port's USB ids alone; the Board-ID, the bootloader and the device id are
+   * checked by `identify`, the first step of every action. Driver state is left as it was.
+   */
+  async connect(ctx: RunCtx): Promise<Identity> {
+    this.#checkAbort(ctx);
+    try {
+      const granted =
+        (await this.#grantedUnique(this.#usb.app)) ?? (await this.#grantedUnique(this.#usb.maint));
+      const port =
+        granted ??
+        (await ctx.ui.pickPort({
+          purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. Connecting only reads which port it is: the board is not restarted and nothing is written. If it runs other firmware, or shows no port at all, it is not listed: ${lower(doublePressText(this.board.name))} so its bootloader appears, then choose that port.\n\n${bluetoothDfuText(this.board.name)}`,
+          filters: [...this.#usb.app, ...this.#usb.maint, ...this.#usb.bootloader],
+        }));
+      this.#checkAbort(ctx);
+      const info = port.getInfo();
+      const usbText = `${hex4(info.usbVendorId)}:${hex4(info.usbProductId)}`;
+      let firmware: Identity["firmware"];
+      let appFact: string;
+      if (
+        info.usbVendorId === EMBERMESH_VID &&
+        info.usbProductId !== undefined &&
+        EMBERMESH_APP_PIDS.includes(info.usbProductId)
+      ) {
+        firmware = "embermesh";
+        appFact = "EmberMesh (from its USB ids)";
+      } else if (matchesFilters(port, this.#usb.maint)) {
+        firmware = "maint";
+        appFact = "The EmberMesh maint tool (an earlier run did not finish)";
+      } else if (matchesFilters(port, this.#usb.bootloader)) {
+        firmware = "unknown";
+        appFact = "Not running: the board is in its bootloader";
+      } else {
+        firmware = "foreign";
+        appFact = "Not EmberMesh (from its USB ids)";
+      }
+      const later = "Checked when an action starts";
+      return {
+        chip: this.board.chip,
+        board: this.board.name,
+        deviceId: null,
+        firmware,
+        facts: [
+          { label: "Chip", value: "nRF52840" },
+          { label: "Port", value: `USB ${usbText}` },
+          { label: "App", value: appFact },
+          { label: "Bootloader", value: later },
+          { label: "Board-ID", value: later },
+          { label: "Device ID", value: later },
+        ],
+        source: `web flasher; usb=${usbText}; connect only`,
+      };
+    } catch (e) {
+      throw this.#restate(e, "CONNECT_FAILED", "Connect");
+    }
+  }
+
   /** Get to the bootloader, returning the USB ids of the app that was running (null: none seen). */
   async #reachBootloaderForIdentify(ctx: RunCtx): Promise<UsbSeen | null> {
     if (this.#broken || this.#mode === "bootloader") {
@@ -1023,6 +1084,11 @@ export class Nrf52 implements DeviceDriver {
       return null;
     }
     return this.#appToBootloader(ctx);
+  }
+
+  /** What the last identify (and maint since) said, or null before the first identify. */
+  get identity(): Identity | null {
+    return this.#identity === null ? null : this.#identityNow();
   }
 
   #identityNow(): Identity {

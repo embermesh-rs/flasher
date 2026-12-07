@@ -45,7 +45,13 @@ export interface WriteOptions {
 export interface DeviceDriver {
   readonly board: BoardInfo;
   readonly caps: { appReadable: boolean; eraseChip: boolean };
-  identify(ctx: RunCtx): Promise<Identity>; // no writes
+  /**
+   * The light Connect: read-only, leaves the node running its app, and may say less than
+   * `identify` (nRF52: the port's USB ids only). Absent: Connect uses `identify`.
+   */
+  connect?(ctx: RunCtx): Promise<Identity>;
+  /** The full check that starts every action. No writes. */
+  identify(ctx: RunCtx): Promise<Identity>;
   read(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, Uint8Array>>; // one pass, transport-verified
   /** Given order, changed sectors only, read-back verified; never app.bin on nRF52. */
   writeData(
