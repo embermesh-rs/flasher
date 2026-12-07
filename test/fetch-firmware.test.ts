@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -146,7 +146,12 @@ describe("fetch-firmware CLI", () => {
   ) {
     return mkdir(path.join(root, "src/config"), { recursive: true }).then(async () => {
       await writeFile(path.join(root, "firmware.json"), cfg);
-      await cp(path.join(repoRoot, "src/config/keys.ts"), path.join(root, "src/config/keys.ts"));
+      // These tests are about the placeholder keys, so pin them whatever the repo holds.
+      const keys = await readFile(path.join(repoRoot, "src/config/keys.ts"), "utf8");
+      await writeFile(
+        path.join(root, "src/config/keys.ts"),
+        keys.replace(/"[0-9a-f]{64}"/g, `"${"0".repeat(64)}"`),
+      );
       await cp(path.join(repoRoot, "scripts"), path.join(root, "scripts"), { recursive: true });
       return spawnSync(process.execPath, [path.join(root, "scripts/fetch-firmware.mjs"), ...args], {
         encoding: "utf8",
