@@ -238,7 +238,7 @@ function passphraseFields(
   };
   return h(
     "div",
-    { class: "opts" },
+    { class: "opts pw" },
     h("p", { class: "hint", id: "pw-rule" }, PASSPHRASE_RULE),
     mk("pw1", "Passphrase", "pw1", s.pw1, "pw-rule pw-msg"),
     mk("pw2", "Repeat the passphrase", "pw2", s.pw2, "pw-msg"),
