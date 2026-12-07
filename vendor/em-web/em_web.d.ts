@@ -210,7 +210,9 @@ export function maintWriteArgs(r: MaintRegion, offset: number, sector: Uint8Arra
 
 /**
  * Packs a backup: `files` maps file names (`board.txt` and the board's files) to bytes. Adds
- * `.crc`, and checks names, sizes and `board.txt`.
+ * `.crc`, and checks names, sizes and `board.txt`. The copies of the files and the tar held in
+ * this module's memory are zeroed before they are freed; a buffer that cannot be allocated
+ * throws `E_NO_MEMORY`.
  */
 export function packArchive(board: string, files: Record<string, Uint8Array>): Uint8Array;
 
@@ -220,7 +222,16 @@ export function packArchive(board: string, files: Record<string, Uint8Array>): U
 export function parseBootInfo(text: string): BootInfo;
 
 /**
- * Reads and checks a backup archive (a ustar tar) for the board.
+ * The 64 signature bytes in the text of a `.sig` file (what `cargo xtask sign-manifest`
+ * writes): exactly 128 lowercase hex digits and at most one final `\n`. Throws `E_SIG` on
+ * anything else.
+ */
+export function parseManifestSig(text: string): Uint8Array;
+
+/**
+ * Reads and checks a backup archive (a ustar tar) for the board. The tar is taken by value
+ * and zeroed before it is freed, so the files (private keys) do not stay in this module's
+ * memory.
  */
 export function unpackArchive(board: string, tar: Uint8Array): { meta: BackupMeta; files: Record<string, Uint8Array> };
 
@@ -262,8 +273,9 @@ export interface InitOutput {
     readonly maintreceiver_new: () => number;
     readonly maintreceiver_next: (a: number) => [number, number, number];
     readonly maintreceiver_push: (a: number, b: number, c: number) => number;
-    readonly packArchive: (a: number, b: number, c: any) => [number, number, number, number];
+    readonly packArchive: (a: number, b: number, c: any) => [number, number, number];
     readonly parseBootInfo: (a: number, b: number) => [number, number, number];
+    readonly parseManifestSig: (a: number, b: number) => [number, number, number, number];
     readonly unpackArchive: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly verifyManifest: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly verifyOta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];

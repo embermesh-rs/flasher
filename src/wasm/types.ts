@@ -88,6 +88,8 @@ export declare function verifyManifest(
   manifest: Uint8Array,
   sig: Uint8Array,
 ): boolean;
+/** Parses a manifest .sig file: exactly 128 lowercase hex chars and an optional final newline. Throws E_SIG. */
+export declare function parseManifestSig(text: string): Uint8Array;
 
 // nRF52 bootloader drive (em-backup)
 export interface BootInfo {

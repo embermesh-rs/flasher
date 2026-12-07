@@ -19,6 +19,7 @@ export const {
   espReleaseLayout,
   verifyOta,
   verifyManifest,
+  parseManifestSig,
   parseBootInfo,
   checkBootInfo,
   appFromCurrentUf2,
