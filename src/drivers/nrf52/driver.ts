@@ -48,15 +48,16 @@ import {
   type Identity,
   type InstallImage,
   type RunCtx,
+  type WriteOptions,
 } from "../types";
+import { emCode, isAborted, messageOf, restate, sha256Hex } from "../util";
 import { DFU_BAUD, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
-import { currentUf2Window, makeInitPacket, readDfuZip } from "./dfupkg";
+import { NRF52840_UNLOCK_REV, makeInitPacket, parseInitPacket, readDfuZip } from "./dfupkg";
 import {
   MAINT_BAUD,
   MaintClient,
   PROTOCOL_VERSION,
   SECTOR,
-  sha256Hex,
   syncRegion,
   writeDisabledText,
   type MaintCodec,
@@ -68,6 +69,7 @@ export interface Nrf52Em extends MaintCodec {
   parseBootInfo(text: string): BootInfo;
   checkBootInfo(board: string, info: BootInfo): "match" | "unknown";
   appFromCurrentUf2(board: string, current: Uint8Array): Uint8Array;
+  bondFromCurrentUf2(board: string, current: Uint8Array): Uint8Array;
   classifyApp(board: string, app: Uint8Array): "embermesh" | "maint" | "wipe" | "foreign" | "blank";
   maintCheckInfo(board: string, infoPayload: Uint8Array, expectDevice: string | null): MaintChecked;
 }
@@ -95,22 +97,12 @@ type DfuLabel = Extract<InstallImage, { kind: "nrf-dfu" }>["label"];
 const EMBERMESH_APP_PIDS: readonly number[] = [0x0004, 0x0006];
 const EMBERMESH_VID = 0x2fe3;
 
-function isAborted(signal: AbortSignal): boolean {
-  return signal.aborted;
-}
-
-function emCode(e: unknown): string | null {
-  return typeof e === "object" && e !== null && "code" in e && typeof e.code === "string"
-    ? e.code
-    : null;
-}
-
-function messageOf(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
 function hex4(n: number | undefined): string {
   return n === undefined ? "????" : n.toString(16).padStart(4, "0");
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => b[i] === x);
 }
 
 function roundUp(n: number, to: number): number {
@@ -143,14 +135,21 @@ export class Nrf52 implements DeviceDriver {
   #bootPort: SerialPort | null = null;
   #maintPort: SerialPort | null = null;
   #bootInfo: BootInfo | null = null;
+  /** INFO_UF2.TXT as read at the last identify. */
+  #bootInfoText: string | null = null;
   #identity: Identity | null = null;
   #app: Uint8Array | null = null;
   /** The bond window as CURRENT.UF2 showed it at identify (null: the drive does not cover it). */
   #driveBond: Uint8Array | null = null;
   #appRestorable = false;
+  /** The FICR id maint reported since the drive was last read (never carried across a re-read). */
   #deviceId: string | null = null;
+  /** The id the next maint INFO must report (`expectDevice`), not yet confirmed by maint. */
+  #expectId: string | null = null;
   #maintPkg: (DfuPackage & { sdReq: number[] }) | null = null;
   #appPkg: DfuPackage | null = null;
+  /** The last writeData/eraseData issued a WRITE_SECTOR (the data may have changed). */
+  #wroteData = false;
 
   constructor(
     readonly board: BoardInfo,
@@ -187,9 +186,37 @@ export class Nrf52 implements DeviceDriver {
     return this.#driveBond?.slice() ?? null;
   }
 
+  /** Whether the last writeData or eraseData got as far as writing a sector. */
+  get wroteData(): boolean {
+    return this.#wroteData;
+  }
+
   /** What INFO_UF2.TXT said at identify. */
   get bootInfo(): BootInfo | null {
     return this.#bootInfo;
+  }
+
+  /** INFO_UF2.TXT as text, as read at identify (for em-web's OTAFIX checks). */
+  get bootInfoText(): string | null {
+    return this.#bootInfoText;
+  }
+
+  /**
+   * The device the next maint INFO must report. Seeded from a session backup that was matched by
+   * its app.bin (so before maint ran): a different chip is then refused at INFO, before any data
+   * is read or written. Not reported as `deviceId` until maint confirms it.
+   */
+  expectDevice(id: string): void {
+    this.#expectId = id.toUpperCase();
+  }
+
+  /** Start maint (DFU) if it is not running, and return the device id its INFO reports. */
+  async learnDeviceId(ctx: RunCtx): Promise<string> {
+    try {
+      return await this.#session(ctx, (_c, checked) => Promise.resolve(checked.deviceId));
+    } catch (e) {
+      throw this.#restate(e, "READ_FAILED", "Reading the device id");
+    }
   }
 
   get #state(): DeviceState {
@@ -212,11 +239,7 @@ export class Nrf52 implements DeviceDriver {
 
   /** Any error as a DeviceError; one from a lower layer keeps its code and gets the current state. */
   #restate(e: unknown, code: string, what: string): DeviceError {
-    if (e instanceof DeviceError) {
-      return e.state === this.#state || e.state === "interrupted"
-        ? e
-        : new DeviceError(e.code, this.#state, e.message, { cause: e });
-    }
+    if (e instanceof DeviceError) return restate(e, this.#state);
     return this.#err(emCode(e) ?? code, `${what}: ${messageOf(e)}`, e);
   }
 
@@ -294,6 +317,17 @@ export class Nrf52 implements DeviceDriver {
 
   // ---- getting to the bootloader -----------------------------------------------------------
 
+  /**
+   * The bootloader port is in hand (found, picked or come back). Whatever board shows up there
+   * has to be identified again, so the cached identity goes; the device id stays only as what
+   * the next maint INFO must match.
+   */
+  #atBootloader(port: SerialPort | null): void {
+    this.#mode = "bootloader";
+    this.#bootPort = port;
+    this.#identity = null;
+  }
+
   /** From the running app (or a port the user picks): touch it and take the bootloader port. */
   async #appToBootloader(ctx: RunCtx): Promise<UsbSeen | null> {
     const maint = await this.#grantedUnique(this.#usb.maint);
@@ -307,15 +341,14 @@ export class Nrf52 implements DeviceDriver {
     const port =
       (await this.#grantedUnique(this.#usb.app)) ??
       (await ctx.ui.pickPort({
-        purpose: `Select the ${this.board.name}'s serial port (the app running on it). If it only shows its bootloader, select that.`,
-        filters: [],
+        purpose: `Select the ${this.board.name}'s serial port (EmberMesh, or its bootloader). If it runs other firmware it is not listed: double-tap its reset button so its bootloader appears, then select that.`,
+        filters: [...this.#usb.app, ...this.#usb.bootloader],
       }));
     this.#checkAbort(ctx);
     const info = port.getInfo();
     const seen: UsbSeen = { vid: info.usbVendorId, pid: info.usbProductId };
     if (await this.#isBootloader(port, ctx)) {
-      this.#bootPort = port;
-      this.#mode = "bootloader";
+      this.#atBootloader(port);
       return null; // already in the bootloader: no app was seen
     }
     if (matchesFilters(port, this.#usb.maint)) {
@@ -329,13 +362,14 @@ export class Nrf52 implements DeviceDriver {
       `Restarting the board into its bootloader (USB ${hex4(seen.vid)}:${hex4(seen.pid)}).`,
     );
     await touch1200(port, { ...this.#touch, signal: ctx.signal, state: this.#state });
+    // The touch worked: the board is in its bootloader now, whether or not its port is found.
+    this.#atBootloader(null);
     await this.#waitGone(port, ctx);
     this.#bootPort = await this.#getPort(
       this.#usb.bootloader,
       ctx,
       `Select the ${this.board.name}'s bootloader port (it restarted into its bootloader). If none appears, double-tap its reset button.`,
     );
-    this.#mode = "bootloader";
     return seen;
   }
 
@@ -387,8 +421,7 @@ export class Nrf52 implements DeviceDriver {
     }
     this.#maintPort = null;
     await this.#waitGone(port, ctx);
-    this.#bootPort = await this.#bootPortOrDoubleTap(ctx);
-    this.#mode = "bootloader";
+    this.#atBootloader(await this.#bootPortOrDoubleTap(ctx));
   }
 
   /** The bootloader port if it shows up on its own, else after the user double-taps reset. */
@@ -419,7 +452,8 @@ export class Nrf52 implements DeviceDriver {
     this.#checkAbort(ctx);
     if (this.#mode === "maint") await this.#maintToBootloader(ctx);
     else if (this.#mode !== "bootloader") await this.#appToBootloader(ctx);
-    this.#bootPort ??= await this.#bootPortOrDoubleTap(ctx);
+    if (this.#bootPort === null) this.#atBootloader(await this.#bootPortOrDoubleTap(ctx));
+    if (this.#bootPort === null) throw this.#err("NO_PORT", "The bootloader port was not found.");
     return this.#bootPort;
   }
 
@@ -431,7 +465,12 @@ export class Nrf52 implements DeviceDriver {
     const done = { sent: false };
     try {
       await withPort(port, { baudRate: DFU_BAUD, state: this.#state }, async (io) => {
-        await dfuSend(io, pkg, ctx, this.#dfuTiming);
+        await dfuSend(
+          io,
+          { bin: pkg.bin, dat: pkg.dat, kind: label === "otafix" ? "bootloader" : "application" },
+          ctx,
+          this.#dfuTiming,
+        );
         done.sent = true;
       });
     } catch (e) {
@@ -463,9 +502,8 @@ export class Nrf52 implements DeviceDriver {
         this.#forgetDriveBond();
         break;
       case "otafix":
-        // The updater replaces the bootloader; the drive must be read again.
-        this.#mode = "bootloader";
-        this.#identity = null;
+        // The new bootloader runs; the drive must be read again.
+        this.#atBootloader(null);
         break;
     }
   }
@@ -497,10 +535,13 @@ export class Nrf52 implements DeviceDriver {
     } catch (err) {
       throw this.#restate(err, "DFU_PACKAGE", "The maint tool package");
     }
+    if (z.kind !== "application") {
+      throw this.#err("MAINT_IMAGE", "The maint tool package does not hold an application.");
+    }
     this.#maintPkg = {
       bin: z.bin,
       dat: z.dat,
-      sdReq: z.manifest.application.initPacket.softdeviceReq,
+      sdReq: z.manifest.image.initPacket.softdeviceReq,
     };
     return this.#maintPkg;
   }
@@ -624,12 +665,23 @@ export class Nrf52 implements DeviceDriver {
         let checked: MaintChecked;
         try {
           checked = this.#em_(
-            () => this.#em.maintCheckInfo(this.board.name, payload, this.#deviceId),
+            () => this.#em.maintCheckInfo(this.board.name, payload, null),
             "E_MAINT_INFO",
             "maint INFO",
           );
         } finally {
           payload.fill(0);
+        }
+        // The device must be the one identified (or the one the caller expects), whatever port
+        // or double-tap brought maint back. A different chip is refused before anything else.
+        const want = this.#deviceId ?? this.#expectId;
+        if (want !== null && checked.deviceId.toUpperCase() !== want.toUpperCase()) {
+          this.#deviceId = null;
+          this.#expectId = null;
+          throw this.#err(
+            "DEVICE_CHANGED",
+            `maint reports device ${checked.deviceId}, but ${want} was expected: a different board answered.`,
+          );
         }
         const regions = this.#regions(checked);
         if (this.#deviceId === null) {
@@ -674,11 +726,24 @@ export class Nrf52 implements DeviceDriver {
 
   // ---- DeviceDriver ------------------------------------------------------------------------
 
+  /**
+   * Identify the board. In the bootloader (or from the app) the drive is read again every time,
+   * so a board swapped while connected is seen as what it is: INFO_UF2.TXT and CURRENT.UF2 are
+   * compared with the copy read before, and the device id is never carried across the re-read
+   * (maint reports it again). While maint runs (an earlier run did not finish) the drive is not
+   * showing; then maint's INFO must report the device id known before, or the board is taken
+   * through its bootloader and its drive read.
+   */
   async identify(ctx: RunCtx): Promise<Identity> {
-    if (this.#identity && (this.#mode === "bootloader" || this.#mode === "maint")) {
+    this.#checkAbort(ctx);
+    if (this.#identity !== null && this.#mode === "maint" && this.#deviceId !== null) {
+      try {
+        await this.#session(ctx, () => Promise.resolve());
+      } catch (e) {
+        throw this.#restate(e, "IDENTIFY_FAILED", "Identify");
+      }
       return this.#identityNow();
     }
-    this.#checkAbort(ctx);
     try {
       const seen = await this.#reachBootloaderForIdentify(ctx);
 
@@ -705,8 +770,14 @@ export class Nrf52 implements DeviceDriver {
           "E_UF2",
           "CURRENT.UF2",
         );
-        const bf = this.board.backupFiles.find((f) => f.name === "bond.bin");
-        if (bf !== undefined) bond = currentUf2Window(drive.currentUf2, bf.addr, bf.size);
+        if (this.board.backupFiles.some((f) => f.name === "bond.bin")) {
+          try {
+            bond = this.#em.bondFromCurrentUf2(this.board.name, drive.currentUf2);
+          } catch (e) {
+            // E_UF2: the drive's CURRENT.UF2 does not cover the bond store (the backup warns).
+            if (emCode(e) !== "E_UF2") throw e;
+          }
+        }
       } finally {
         drive.currentUf2.fill(0);
       }
@@ -743,15 +814,33 @@ export class Nrf52 implements DeviceDriver {
         appFact = "Present, not identified (the board was already in its bootloader)";
       }
 
+      // The same board shows the same drive unless this driver changed its app area.
+      const before = this.#app;
+      if (
+        before !== null &&
+        !this.#appAreaChanged &&
+        (this.#bootInfoText !== drive.infoUf2 || !sameBytes(before, app))
+      ) {
+        ctx.log(
+          "warn",
+          "The bootloader drive differs from the one read before: this is treated as a different board.",
+        );
+      }
+      // Never carry the device id across a re-read of the drive: maint reports it again.
+      this.#deviceId = null;
+      this.#expectId = null;
       this.#app?.fill(0);
       this.#app = app;
       this.#driveBond?.fill(0);
       this.#driveBond = bond;
-      this.#appRestorable = firmware !== "blank" && firmware !== "maint" && firmware !== "wipe";
+      // A DFU this driver cut short left a half-written app on the drive: never put that back.
+      this.#appRestorable =
+        !this.#broken && firmware !== "blank" && firmware !== "maint" && firmware !== "wipe";
       this.#appPkg?.bin.fill(0);
       this.#appPkg = null;
       this.#appAreaChanged = false;
       this.#bootInfo = info;
+      this.#bootInfoText = drive.infoUf2;
       if (known === "unknown") {
         ctx.log(
           "warn",
@@ -797,8 +886,7 @@ export class Nrf52 implements DeviceDriver {
     const exact = this.#usb.bootloader.filter((f) => f.usbProductId !== undefined);
     const boot = exact.length > 0 ? await this.#grantedUnique(exact) : null;
     if (boot) {
-      this.#bootPort = boot;
-      this.#mode = "bootloader";
+      this.#atBootloader(boot);
       return null;
     }
     return this.#appToBootloader(ctx);
@@ -873,7 +961,11 @@ export class Nrf52 implements DeviceDriver {
     }
   }
 
-  async writeData(w: { file: BackupFileName; data: Uint8Array }[], ctx: RunCtx): Promise<void> {
+  async writeData(
+    w: { file: BackupFileName; data: Uint8Array }[],
+    ctx: RunCtx,
+    o: WriteOptions = {},
+  ): Promise<void> {
     const items = w.map((x) => {
       const f = this.#dataFile(x.file);
       if (x.data.length !== f.size) {
@@ -885,7 +977,7 @@ export class Nrf52 implements DeviceDriver {
       return { f, data: x.data };
     });
     if (items.length === 0) return;
-    await this.#sync(items, "Writing", ctx);
+    await this.#sync(items, "Writing", ctx, o.skipPreRead === true);
   }
 
   async eraseData(files: BackupFileName[], ctx: RunCtx): Promise<void> {
@@ -902,7 +994,9 @@ export class Nrf52 implements DeviceDriver {
     items: { f: BackupFile; data: Uint8Array }[],
     verb: string,
     ctx: RunCtx,
+    erased = false,
   ): Promise<void> {
+    this.#wroteData = false;
     this.#forgetDriveBond();
     try {
       await this.#writableSession(ctx, async (c, regions) => {
@@ -914,12 +1008,15 @@ export class Nrf52 implements DeviceDriver {
           const between = (): void => {
             this.#checkAbort(ctx);
           };
-          const current = await c.readRegion(region, f.size, {
-            between,
-            progress: (d) => {
-              ctx.progress({ step: `${step} (comparing)`, done: d, total: f.size });
-            },
-          });
+          // Known erased: compare against 0xFF (the SHA-256 check after the writes still runs).
+          const current = erased
+            ? new Uint8Array(f.size).fill(0xff)
+            : await c.readRegion(region, f.size, {
+                between,
+                progress: (d) => {
+                  ctx.progress({ step: `${step} (comparing)`, done: d, total: f.size });
+                },
+              });
           try {
             const r = await syncRegion(
               c,
@@ -927,7 +1024,10 @@ export class Nrf52 implements DeviceDriver {
               data,
               current,
               {
-                between,
+                between: () => {
+                  between();
+                  this.#wroteData = true; // a WRITE_SECTOR follows
+                },
                 wrote: (n) => {
                   ctx.progress({ step, done: n, total: sectors });
                 },
@@ -975,14 +1075,36 @@ export class Nrf52 implements DeviceDriver {
     if (img.kind !== "nrf-dfu") {
       throw this.#err("BAD_IMAGE", `An nRF52840 cannot install a ${img.kind} image.`);
     }
+    if (img.label === "otafix") {
+      // The bootloader takes a bootloader image only with the unlock revision; check it here too.
+      let rev: number;
+      try {
+        rev = parseInitPacket(img.dat).deviceRev;
+      } catch (e) {
+        throw this.#restate(e, "DFU_PACKAGE", "The bootloader package");
+      }
+      if (rev !== NRF52840_UNLOCK_REV) {
+        throw this.#err(
+          "DFU_PACKAGE",
+          "The bootloader package lacks the nRF52840 unlock revision.",
+        );
+      }
+    }
     try {
       await this.#dfu({ bin: img.bin, dat: img.dat }, img.label, ctx);
     } catch (e) {
       throw this.#restate(e, "INSTALL_FAILED", "Install");
     }
     if (img.label === "app") {
+      // The app to put back after a later maint run: padded like #packageAppOrNull, so it also
+      // rewrites every page maint used. Without the maint tool (no release) keep it as installed.
       this.#appPkg?.bin.fill(0);
-      this.#appPkg = { bin: img.bin.slice(), dat: img.dat.slice() };
+      this.#appPkg = null;
+      try {
+        this.#appPkg = await this.#packageAppOrNull(img.bin);
+      } catch {
+        this.#appPkg = { bin: img.bin.slice(), dat: img.dat.slice() };
+      }
     }
   }
 
@@ -1018,6 +1140,9 @@ export class Nrf52 implements DeviceDriver {
   }
 
   close(): Promise<void> {
+    this.#deviceId = null;
+    this.#expectId = null;
+    this.#identity = null;
     this.#app?.fill(0);
     this.#app = null;
     this.#driveBond?.fill(0);

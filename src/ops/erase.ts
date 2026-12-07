@@ -1,6 +1,9 @@
 // Erase: take a safety backup (kept in the session), then blank the chosen data files.
-// nRF52: the erase runs through maint, and reset puts the app back afterwards.
+// nRF52: the erase runs through maint, and reset puts the app back afterwards; after a Stop or a
+// failure once maint runs, the app is put back too (the data may then be partly erased).
+import { PLAINTEXT_WARNING } from "../backup/archive";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
+import { messageOf } from "../drivers/util";
 import type { BackupFileName } from "../wasm/types";
 import {
   OpError,
@@ -13,9 +16,14 @@ import {
   saveBackup,
   takeBackup,
 } from "./common";
+import { putBackAfter } from "./flash";
 import type { EraseRequest, Session } from "./types";
 
-/** Optional: a way to also save the safety backup (an encrypted copy, once the user agrees). */
+/**
+ * Optional: a way to also save the safety backup, once the user agrees. With `save`, the copy is
+ * sealed with `passphrase`; a null (or absent) passphrase saves it in plaintext, after the same
+ * warning a plaintext backup gets.
+ */
 export type EraseRequestWithSave = EraseRequest & {
   passphrase?: string | null;
   save?: (name: string, bytes: Uint8Array) => Promise<void>;
@@ -42,22 +50,30 @@ export async function erase(
     `This erases ${r.files.join(", ")} on the ${d.board.name} you connected. A backup is taken first.`,
     ctx,
   );
+  const passphrase = r.passphrase ?? null;
+  if (r.save !== undefined && passphrase === null) {
+    await ask(ctx, {
+      title: "Save without a passphrase?",
+      body: `${PLAINTEXT_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
+    });
+  }
+  const nrf = isNrf(d);
   const run = new Run("erase", d.board.name, ctx);
   await run.exec(async () => {
     run.step("safety backup", false);
     const b = await takeBackup(d, id, s, ctx);
     try {
-      if (r.save !== undefined && typeof r.passphrase === "string") {
+      if (r.save !== undefined) {
         let wanted = false;
         try {
           wanted = await ctx.ui.confirm({
             title: "Save the safety backup?",
-            body: "A copy of this device is held in this tab only. Save an encrypted copy now?",
+            body: `A copy of this device is held in this tab only. Save ${passphrase === null ? "a plaintext" : "an encrypted"} copy now?`,
           });
         } catch (e) {
-          ctx.log("warn", `Could not ask about saving the backup: ${String(e)}`);
+          ctx.log("warn", `Could not ask about saving the backup: ${messageOf(e)}`);
         }
-        if (wanted) await saveBackup(b, r.passphrase, r.save, id.source, ctx);
+        if (wanted) await saveBackup(b, passphrase, r.save, id.source, ctx);
       }
       await ask(ctx, {
         title: "Erase now?",
@@ -66,11 +82,21 @@ export async function erase(
       });
     } catch (e) {
       // nRF52: maint holds the app area after the backup; put the app back before reporting.
-      if (isNrf(d)) await leaveNrf(d, ctx);
+      if (nrf) await leaveNrf(d, ctx);
       throw e;
     }
     run.step("erase", true);
-    await d.eraseData(r.files, ctx);
+    try {
+      await d.eraseData(r.files, ctx);
+    } catch (e) {
+      if (!nrf) throw e;
+      await putBackAfter(
+        d,
+        e,
+        "The data may be partly erased already; the backup in this tab has all of it.",
+        ctx,
+      );
+    }
     run.step("reset", false);
     await d.reset(ctx);
   });

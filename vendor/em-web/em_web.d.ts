@@ -68,6 +68,21 @@ export interface BootInfo {
     boardId: string;
 }
 
+export interface OtafixPinned {
+    name: string;
+    version: string;
+    boardId: string;
+    replacesBoardIds?: string[];
+    softdevice: string;
+}
+
+export interface OtafixPlan {
+    stock: boolean;
+    from: string;
+    to: string;
+    appBase: number;
+}
+
 export type MaintCmd = 1 | 2 | 3 | 4 | 5;
 export type MaintRegion = 1 | 2 | 3;
 export interface MaintChecked {
@@ -143,6 +158,12 @@ export function boardText(board: string, source: string, device: string | null):
 export function boards(): BoardInfo[];
 
 /**
+ * The board's `bond.bin` (exact size) out of the bootloader's `CURRENT.UF2`; `E_UF2` when the
+ * file does not cover the whole bond window.
+ */
+export function bondFromCurrentUf2(board: string, current: Uint8Array): Uint8Array;
+
+/**
  * Checks the bootloader's description against the board: `"match"`, `"unknown"` (a Board-ID
  * this tool does not know), or throws `E_BOOT_OTHER_BOARD`.
  */
@@ -209,6 +230,20 @@ export function maintShaArgs(r: MaintRegion, offset: number, len: number): Uint8
 export function maintWriteArgs(r: MaintRegion, offset: number, sector: Uint8Array): Uint8Array;
 
 /**
+ * Checks the `INFO_UF2.TXT` read after the update: it must show the pinned version and
+ * Board-ID, else `E_OTAFIX_NOT_APPLIED`.
+ */
+export function otafixAfterCheck(infoText: string, pinnedJson: string): void;
+
+/**
+ * Decides whether the pinned OTAFIX bootloader (`pinnedJson`: the manifest's `bootloader`
+ * object) may be installed on `board` over the one `infoText` (`INFO_UF2.TXT`) describes.
+ * Throws `E_OTAFIX_BOARD`, `E_OTAFIX_VERSION`, `E_OTAFIX_NOT_NEWER`, `E_OTAFIX_SD`,
+ * `E_OTAFIX_INPUT`, or `E_BOOT_INFO` / `E_LAYOUT`.
+ */
+export function otafixCheck(board: string, infoText: string, pinnedJson: string): OtafixPlan;
+
+/**
  * Packs a backup: `files` maps file names (`board.txt` and the board's files) to bytes. Adds
  * `.crc`, and checks names, sizes and `board.txt`. The copies of the files and the tar held in
  * this module's memory are zeroed before they are freed; a buffer that cannot be allocated
@@ -256,6 +291,7 @@ export interface InitOutput {
     readonly appFromCurrentUf2: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly boardText: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly boards: () => any;
+    readonly bondFromCurrentUf2: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly checkBootInfo: (a: number, b: number, c: any) => [number, number, number, number];
     readonly checkForeign: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly classifyApp: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -273,6 +309,8 @@ export interface InitOutput {
     readonly maintreceiver_new: () => number;
     readonly maintreceiver_next: (a: number) => [number, number, number];
     readonly maintreceiver_push: (a: number, b: number, c: number) => number;
+    readonly otafixAfterCheck: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly otafixCheck: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly packArchive: (a: number, b: number, c: any) => [number, number, number];
     readonly parseBootInfo: (a: number, b: number) => [number, number, number];
     readonly parseManifestSig: (a: number, b: number) => [number, number, number, number];

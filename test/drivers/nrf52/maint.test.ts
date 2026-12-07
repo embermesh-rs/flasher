@@ -271,6 +271,22 @@ describe("MaintClient", () => {
       write: () => Promise.resolve(),
     };
     await new MaintClient(gone, em, { timeouts: FAST }).requestBootloader();
+    // Any link error counts as the reset (the CLI client does the same), SERIAL_IO included.
+    for (const code of ["SERIAL_IO", "MAINT_LINK"]) {
+      const io: PortIO = {
+        read: () => Promise.reject(new DeviceError("SERIAL_TIMEOUT", "in-maint", "quiet")),
+        write: () => Promise.reject(new DeviceError(code, "in-maint", "write failed")),
+      };
+      await new MaintClient(io, em, { timeouts: FAST }).requestBootloader();
+    }
+    // A Stop is not a reset.
+    const stopped: PortIO = {
+      read: () => Promise.reject(new DeviceError("SERIAL_ABORTED", "in-maint", "stop")),
+      write: () => Promise.resolve(),
+    };
+    expect(
+      (await rejection(new MaintClient(stopped, em, { timeouts: FAST }).requestBootloader())).code,
+    ).toBe("SERIAL_ABORTED");
     const refuse = new FakeLink((req, link) => {
       link.reply(respFrame(1, req.seq, new Uint8Array(0)));
     });

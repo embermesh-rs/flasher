@@ -19,6 +19,7 @@
 import type { MaintCmd, MaintRegion } from "../../wasm/types";
 import type { PortIO } from "../../transport/serial";
 import { DeviceError, type DeviceState } from "../types";
+import { emCode, hex, messageOf, sha256Hex } from "../util";
 
 /** Command codes (em-maint `Cmd`). */
 export const CMD = {
@@ -102,27 +103,6 @@ export function statusName(code: number): string {
 
 export function regionName(r: MaintRegion): string {
   return r === REGION.bond ? "bond" : r === REGION.lfs ? "lfs" : "ext";
-}
-
-function hex(b: Uint8Array): string {
-  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-}
-
-/** SHA-256 as 64 lowercase hex digits (WebCrypto). */
-export async function sha256Hex(b: Uint8Array): Promise<string> {
-  // slice() gives WebCrypto an ArrayBuffer-backed copy; zero it after.
-  const copy = b.slice();
-  try {
-    return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", copy)));
-  } finally {
-    copy.fill(0);
-  }
-}
-
-function emCode(e: unknown): string | null {
-  return typeof e === "object" && e !== null && "code" in e && typeof e.code === "string"
-    ? e.code
-    : null;
 }
 
 export interface MaintClientOptions {
@@ -403,7 +383,7 @@ export class MaintClient {
     try {
       got = await this.sha(region, offset, SECTOR);
     } catch (e) {
-      const why = e instanceof Error ? e.message : String(e);
+      const why = messageOf(e);
       throw this.#err(
         "MAINT_WRITE_UNCONFIRMED",
         `${where}: could not confirm the write after ${trouble ?? "no reply"} (${why}).`,
@@ -419,15 +399,20 @@ export class MaintClient {
     this.#log("info", `maint: ${where} confirmed by SHA-256.`);
   }
 
-  /** TO_BOOTLOADER. The device resets after its reply, so a missing reply is not an error. */
+  /**
+   * TO_BOOTLOADER. The device resets after its reply, so a missing reply is not an error, and
+   * neither is any link error (the port going away with the reset can surface as SERIAL_IO,
+   * SERIAL_LOST or a wrapped MAINT_LINK), as in the CLI client's `to_bootloader`.
+   */
   async requestBootloader(): Promise<void> {
     let r: CallResult;
     try {
       r = await this.#callOnce(CMD.toBootloader, new Uint8Array(0), this.#t.replyMs);
     } catch (e) {
-      if (e instanceof DeviceError && (e.code === "SERIAL_LOST" || e.code === "MAINT_LINK")) {
-        return; // the port went away with the reset
-      }
+      const link =
+        e instanceof DeviceError &&
+        ((e.code.startsWith("SERIAL_") && e.code !== "SERIAL_ABORTED") || e.code === "MAINT_LINK");
+      if (link) return;
       throw e;
     }
     if (r.ok) {

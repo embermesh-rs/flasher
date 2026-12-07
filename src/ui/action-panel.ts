@@ -838,9 +838,11 @@ export function renderActionPanel(
             "blsave",
             s.blSave,
             "Also download the backup as a file",
-            s.blSave
-              ? "Saved encrypted with your passphrase, and its SHA-256 shown when done. Recommended: the copy in this tab is lost if the tab closes."
-              : "The backup stays only in this browser tab, long enough to restore it. Close the tab and it is gone.",
+            after === "fresh"
+              ? "Required when starting fresh: the node keeps nothing, so the file is the only way back."
+              : s.blSave
+                ? "Saved encrypted with your passphrase, and its SHA-256 shown when done. Recommended: the copy in this tab is lost if the tab closes."
+                : "The backup stays only in this browser tab, long enough to restore it. Close the tab and it is gone.",
             (c) => {
               deps.update({ blSave: c });
             },

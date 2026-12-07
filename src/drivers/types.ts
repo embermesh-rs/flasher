@@ -34,12 +34,24 @@ export type InstallImage =
       label: "app" | "maint" | "wipe" | "otafix";
     }
   | { kind: "nrf54"; spans: { addr: number; data: Uint8Array }[] }; // reserved; internals after the spike
+export interface WriteOptions {
+  /**
+   * The regions are known to be erased (0xFF), as right after `eraseChip`: skip reading them
+   * before the write. What is written is still read back and compared.
+   */
+  skipPreRead?: boolean;
+}
 export interface DeviceDriver {
   readonly board: BoardInfo;
   readonly caps: { appReadable: boolean; eraseChip: boolean };
   identify(ctx: RunCtx): Promise<Identity>; // no writes
   read(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, Uint8Array>>; // one pass, transport-verified
-  writeData(w: { file: BackupFileName; data: Uint8Array }[], ctx: RunCtx): Promise<void>; // given order, changed sectors only, read-back verified; never app.bin on nRF52
+  /** Given order, changed sectors only, read-back verified; never app.bin on nRF52. */
+  writeData(
+    w: { file: BackupFileName; data: Uint8Array }[],
+    ctx: RunCtx,
+    o?: WriteOptions,
+  ): Promise<void>;
   eraseData(files: BackupFileName[], ctx: RunCtx): Promise<void>; // 0xFF + verify blank
   install(img: InstallImage, ctx: RunCtx): Promise<void>;
   eraseChip?(ctx: RunCtx): Promise<void>; // ESP recover only

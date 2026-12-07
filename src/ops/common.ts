@@ -2,7 +2,8 @@
 // the journal, and error reporting after a write began.
 import { buildBackup, type ArchiveCodec } from "../backup/archive";
 import { DeviceError, type DeviceDriver, type Identity, type RunCtx } from "../drivers/types";
-import type { BackupFileName, BootInfo } from "../wasm/types";
+import { messageOf } from "../drivers/util";
+import type { BackupFileName, BootInfo, Region } from "../wasm/types";
 import { opsDeps } from "./deps";
 import { journalClear, journalWrite, makeBackup, sha256Hex, type JournalOp } from "./session";
 import type { Session, SessionBackup } from "./types";
@@ -25,7 +26,8 @@ export type OpErrorCode =
   | "E_BOOTLOADER"
   | "E_NOT_BLANK"
   | "E_PLAN_OVERWRITES_DATA"
-  | "E_UNSUPPORTED";
+  | "E_UNSUPPORTED"
+  | "E_INTERRUPTED";
 
 /** A refusal made by an operation itself, before or between device writes. */
 export class OpError extends Error {
@@ -71,6 +73,14 @@ export interface NrfDriver extends DeviceDriver {
   readonly bondFromDrive: Uint8Array | null;
   /** INFO_UF2.TXT as parsed at identify. */
   readonly bootInfo: BootInfo | null;
+  /** Whether the last writeData/eraseData got as far as writing a sector. */
+  readonly wroteData: boolean;
+  /** INFO_UF2.TXT as text, as read at identify. */
+  readonly bootInfoText: string | null;
+  /** The device the next maint INFO must report (a different chip is refused there). */
+  expectDevice(id: string): void;
+  /** Start maint if needed and return the device id its INFO reports. */
+  learnDeviceId(ctx: RunCtx): Promise<string>;
   /** An app image (from the app base) as a DFU package for `install` with label "app". */
   packageApp(app: Uint8Array): Promise<{ bin: Uint8Array; dat: Uint8Array }>;
   /** The device's SHA-256 of whole data regions, through maint. */
@@ -88,6 +98,12 @@ export function isNrf(d: DeviceDriver): d is NrfDriver {
     "deviceId" in d &&
     "bondFromDrive" in d &&
     "bootInfo" in d &&
+    "bootInfoText" in d &&
+    "wroteData" in d &&
+    "expectDevice" in d &&
+    typeof d.expectDevice === "function" &&
+    "learnDeviceId" in d &&
+    typeof d.learnDeviceId === "function" &&
     "packageApp" in d &&
     typeof d.packageApp === "function" &&
     "regionSha256" in d &&
@@ -134,7 +150,9 @@ export async function begin(
 /**
  * The session backup of this device. With a device id, the newest backup of the board with that
  * id. On nRF52 before maint has run (no id yet), the newest backup of the board whose app.bin
- * equals the app on the bootloader drive now.
+ * equals the app on the bootloader drive now: only a candidate, since nodes of one board and
+ * release have the same app.bin. `confirmBackupDevice` must prove it is this node's before any
+ * write it authorises.
  */
 export async function sessionBackupFor(
   d: DeviceDriver,
@@ -161,16 +179,88 @@ export async function sessionBackupFor(
   }
 }
 
-/** Put `b` in the session, replacing and zeroing an older one for the same board and device. */
+/**
+ * nRF52: a session backup found by its app.bin (`sessionBackupFor` before maint ran) authorises
+ * nothing until maint has reported this node's device id and it is the backup's. Starts maint
+ * (the app goes back on a refusal) with the backup's id as the one INFO must report. Does nothing
+ * when the id is already known (then the backup was found by it).
+ */
+export async function confirmBackupDevice(
+  d: DeviceDriver,
+  id: Identity,
+  backup: SessionBackup,
+  ctx: RunCtx,
+): Promise<void> {
+  if (!isNrf(d) || deviceIdOf(d, id) !== null) return;
+  const refuse = (cause?: unknown): OpError =>
+    new OpError(
+      "E_NO_BACKUP",
+      "Back up this device first: the backup in this tab is of another node with the same app (its device id differs). Nothing was written; the app was put back.",
+      cause === undefined ? undefined : { cause },
+    );
+  d.expectDevice(backup.deviceId);
+  let got: string;
+  try {
+    got = await d.learnDeviceId(ctx);
+  } catch (e) {
+    await leaveNrf(d, ctx);
+    if (e instanceof DeviceError && e.code === "DEVICE_CHANGED") throw refuse(e);
+    throw e;
+  }
+  if (got.toUpperCase() !== backup.deviceId.toUpperCase()) {
+    await leaveNrf(d, ctx);
+    throw refuse();
+  }
+}
+
+/**
+ * Put `b` in the session. Older backups of the same board and device are dropped (and zeroed)
+ * only when they were saved to a file; an unsaved one may be the only copy of what the node held
+ * before an earlier write, so it stays in the tab.
+ */
 export function addBackup(s: Session, b: SessionBackup): void {
   const keep: SessionBackup[] = [];
   for (const x of s.backups) {
-    if (x.board === b.board && x.deviceId === b.deviceId) {
-      if (x !== b) for (const f of x.files.values()) f.fill(0);
+    if (x === b) continue;
+    if (x.board === b.board && x.deviceId === b.deviceId && x.savedSha256 !== null) {
+      for (const f of x.files.values()) f.fill(0);
     } else keep.push(x);
   }
   keep.push(b);
   s.backups.splice(0, s.backups.length, ...keep);
+}
+
+/** Data files in write order: identity last. */
+export const DATA_ORDER: readonly BackupFileName[] = ["ext.bin", "bond.bin", "lfs.bin"];
+
+/** The refusal for a plan that writes into (or puts at risk) the data while keeping it. */
+export function dataRiskError(why: string[]): OpError {
+  return new OpError(
+    "E_PLAN_OVERWRITES_DATA",
+    `This file cannot be installed while keeping the node's identity and contacts:\n${why.join("\n")}\nBack up the node, then choose "Start fresh" to install it.`,
+  );
+}
+
+export function windowText(w: Region): string {
+  return `it writes into the data at 0x${w.addr.toString(16)}..0x${(w.addr + w.len).toString(16)}`;
+}
+
+/** The confirms em-web asks for a local file (checkForeign `confirm`). */
+export async function askPlanConfirms(
+  d: DeviceDriver,
+  confirms: readonly string[],
+  replaces: string,
+  ctx: RunCtx,
+): Promise<void> {
+  for (const c of confirms) {
+    await ask(ctx, {
+      title: c === "ReplaceBootloader" ? "Replace the bootloader" : "Board not confirmed",
+      body:
+        c === "ReplaceBootloader"
+          ? `This file replaces ${replaces}. Your backup is the way back.`
+          : `The file does not say which board it is for. Continue only if it was built for ${d.board.name}.`,
+    });
+  }
 }
 
 /** The 0x1000 partition table inside a backup's full.bin, when it has one. */
@@ -280,15 +370,36 @@ function checkBondWindow(d: NrfDriver, files: Map<BackupFileName, Uint8Array>, c
 }
 
 /**
- * nRF52: after a refusal once maint may have run, put the app back so the node is not left in the
- * maint tool. Best effort; the refusal is what the caller reports.
+ * The run's context with a signal of its own that is never aborted: for cleanup that must finish
+ * after Stop (putting the app back), so it is not cut short by the abort that caused it.
  */
-export async function leaveNrf(d: DeviceDriver, ctx: RunCtx): Promise<void> {
-  if (!isNrf(d)) return;
+export function cleanupCtx(ctx: RunCtx): RunCtx {
+  return {
+    signal: new AbortController().signal,
+    progress: (p) => {
+      ctx.progress(p);
+    },
+    log: (level, text) => {
+      ctx.log(level, text);
+    },
+    ui: ctx.ui,
+  };
+}
+
+/**
+ * nRF52: after a refusal, a Stop or a failure once maint may have run, put the app back so the
+ * node is not left in the maint tool. Runs with a fresh context (a Stop does not stop it), and
+ * only once per call site's error. Best effort: true when the app is back, false (logged) when it
+ * could not be put back; the original error is what the caller reports.
+ */
+export async function leaveNrf(d: DeviceDriver, ctx: RunCtx): Promise<boolean> {
+  if (!isNrf(d)) return true;
   try {
-    await d.reset(ctx);
+    await d.reset(cleanupCtx(ctx));
+    return true;
   } catch (e) {
     ctx.log("warn", `Could not put the app back: ${errText(e)}`);
+    return false;
   }
 }
 
@@ -386,32 +497,6 @@ export class Run {
   }
 }
 
-function errText(e: unknown): string {
-  return e instanceof Error ? e.message : "unknown error";
-}
-
-/** Read `files` back and compare with what was written. */
-export async function verifyWritten(
-  d: DeviceDriver,
-  written: { file: BackupFileName; data: Uint8Array }[],
-  ctx: RunCtx,
-): Promise<void> {
-  const got = await d.read(
-    written.map((w) => w.file),
-    ctx,
-  );
-  try {
-    for (const w of written) {
-      const g = got.get(w.file);
-      if (g === undefined || !bytesEqual(g, w.data)) {
-        throw new DeviceError(
-          "VERIFY_FAILED",
-          "interrupted",
-          `${w.file} read back differently from what was written.`,
-        );
-      }
-    }
-  } finally {
-    for (const f of got.values()) f.fill(0);
-  }
+export function errText(e: unknown): string {
+  return messageOf(e);
 }

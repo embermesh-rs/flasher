@@ -39,7 +39,8 @@ describe("restore", () => {
     expect(t.ui.titles()).toEqual(["Restore a backup", "Unencrypted backup", "Restore now?"]);
     expect(t.ui.asked[1]?.body).toContain("unauthenticated");
     expect(s.current(BOARD, MAC)?.files.get("full.bin")).toEqual(before);
-    expect(d.calls).toEqual(["identify", "read", "read", "writeData", "read", "reset"]);
+    // writeData verifies what it wrote: no second full read after it.
+    expect(d.calls).toEqual(["identify", "read", "read", "writeData", "reset"]);
     expect(journal()).toBeNull();
   });
 
@@ -76,7 +77,7 @@ describe("restore", () => {
       newSession(),
       makeCtx().ctx,
     );
-    expect(d.calls).toEqual(["identify", "read", "read", "writeData", "read", "install", "reset"]);
+    expect(d.calls).toEqual(["identify", "read", "read", "writeData", "install", "reset"]);
     expect(d.flash.slice(0x10000, 0x10000 + 4)).toEqual(appImage(0x66).slice(0, 4));
   });
 
@@ -210,7 +211,7 @@ describe("restore", () => {
     const err = await restore(d, req(bytes), newSession(), t.ctx).catch((e: unknown) => e);
     expect(err).toMatchObject({ code: "VERIFY_FAILED", state: "interrupted" });
     expect(err instanceof Error ? err.message : "").toContain("Recover");
-    expect(JSON.parse(journal() ?? "{}")).toMatchObject({ op: "restore", step: "verify" });
+    expect(JSON.parse(journal() ?? "{}")).toMatchObject({ op: "restore", step: "write" });
   });
 
   it("honours abort before the first write", async () => {

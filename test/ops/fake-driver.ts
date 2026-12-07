@@ -7,6 +7,7 @@ import {
   type InstallImage,
   type RunCtx,
   type UserPort,
+  type WriteOptions,
 } from "../../src/drivers/types";
 import type { BackupFileName, BoardInfo } from "../../src/wasm/types";
 import { BOARD } from "./esp-image";
@@ -71,8 +72,10 @@ export class FakeEsp implements DeviceDriver {
   /** Flip a bit in what the next `read` returns (for the second-read check). */
   corruptReadNumber: number | null = null;
   reads = 0;
-  /** Silently drop writeData so verification sees different bytes. */
+  /** writeData's data does not stick: its read-back check fails (as the real driver's would). */
   dropWrites = false;
+  /** The options of each writeData call. */
+  writeOptions: (WriteOptions | undefined)[] = [];
   installed: InstallImage[] = [];
 
   constructor(flash?: Uint8Array) {
@@ -119,9 +122,22 @@ export class FakeEsp implements DeviceDriver {
     }
     return Promise.resolve(out);
   }
-  writeData(w: { file: BackupFileName; data: Uint8Array }[]): Promise<void> {
+  writeData(
+    w: { file: BackupFileName; data: Uint8Array }[],
+    _ctx?: RunCtx,
+    o?: WriteOptions,
+  ): Promise<void> {
     this.#maybeFail("writeData");
-    if (this.dropWrites) return Promise.resolve();
+    this.writeOptions.push(o);
+    if (this.dropWrites) {
+      return Promise.reject(
+        new DeviceError(
+          "VERIFY_FAILED",
+          "interrupted",
+          "Read-back does not match what was written.",
+        ),
+      );
+    }
     for (const x of w) this.flash.set(x.data, this.#spec(x.file).addr);
     return Promise.resolve();
   }

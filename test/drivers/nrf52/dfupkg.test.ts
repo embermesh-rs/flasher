@@ -3,8 +3,8 @@ import path from "node:path";
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import {
+  NRF52840_UNLOCK_REV,
   crc16,
-  currentUf2Window,
   makeInitPacket,
   parseInitPacket,
   parseManifest,
@@ -78,17 +78,15 @@ describe("real EmberMesh release packages", () => {
         const z = readDfuZip(new Uint8Array(readFileSync(path.join(dir, name))));
         const made = makeInitPacket({
           bin: z.bin,
-          sdReq: z.manifest.application.initPacket.softdeviceReq,
-          deviceType: z.manifest.application.initPacket.deviceType,
-          deviceRev: z.manifest.application.initPacket.deviceRevision,
-          appVersion: z.manifest.application.initPacket.applicationVersion,
+          sdReq: z.manifest.image.initPacket.softdeviceReq,
+          deviceType: z.manifest.image.initPacket.deviceType,
+          deviceRev: z.manifest.image.initPacket.deviceRevision,
+          appVersion: z.manifest.image.initPacket.applicationVersion,
         });
         expect(toHex(made), name).toBe(toHex(z.dat));
         // and with only the documented defaults
         expect(
-          toHex(
-            makeInitPacket({ bin: z.bin, sdReq: z.manifest.application.initPacket.softdeviceReq }),
-          ),
+          toHex(makeInitPacket({ bin: z.bin, sdReq: z.manifest.image.initPacket.softdeviceReq })),
           name,
         ).toBe(toHex(z.dat));
       }
@@ -137,8 +135,15 @@ describe("readDfuZip", () => {
   it("reads a good package", () => {
     const z = readDfuZip(buildZip(GOOD()));
     expect(z.bin).toEqual(BIN);
-    expect(z.manifest.application.initPacket.softdeviceReq).toEqual([0xb6]);
-    expect(z.manifest.application.binFile).toBe("a.bin");
+    expect(z.kind).toBe("application");
+    expect(z.manifest.image.initPacket.softdeviceReq).toEqual([0xb6]);
+    expect(z.manifest.image.binFile).toBe("a.bin");
+  });
+  it("rejects a .dat whose SoftDevice list or revision differs from manifest.json", () => {
+    const sd = { ...GOOD(), "a.dat": makeInitPacket({ bin: BIN, sdReq: [0x123] }) };
+    expect(pkgError(() => readDfuZip(buildZip(sd))).message).toContain("differs");
+    const rev = { ...GOOD(), "a.dat": makeInitPacket({ bin: BIN, sdReq: [0xb6], deviceRev: 1 }) };
+    expect(pkgError(() => readDfuZip(buildZip(rev))).code).toBe("DFU_PACKAGE");
   });
   it.each([
     ["not a zip", () => new Uint8Array([1, 2, 3, 4])],
@@ -355,35 +360,79 @@ describe("uf2ToBin", () => {
   });
 });
 
-describe("currentUf2Window", () => {
-  const T1 = 0x239a_0071;
-  const A = { addr: 0x1000, data: D(256, 1) };
-  const B = { addr: 0x1100, data: D(256, 2) };
-  const blocks = [A, B];
-  it("reads a CURRENT.UF2 the bootloader stamped with its board family", () => {
-    const w = currentUf2Window(uf2(blocks, { family: T1 }), 0x1080, 0x100);
-    expect(w).toEqual(Uint8Array.from([...D(128, 1), ...D(128, 2)]));
+// --- OTAFIX bootloader packages ----------------------------------------------------------------
+
+/**
+ * A package as embermesh-flasher `xtask otafix-pack` (xtask/src/otafix.rs, `dfu_pkg::Kind::
+ * Bootloader`) writes it: manifest key "bootloader", device_revision 52840 (the unlock value), the
+ * board's one SoftDevice in sd_req, an image of whole words, member names `<stem>.bin/.dat`. The
+ * fields are those of the real xiao_nrf52840_update-otafix-0.9.2-OTAFIX2.3-BP1.4.zip (S140 7.3.0,
+ * sd_req 0x0123); its 39 KB image is replaced by a short one so the fixture stays small.
+ */
+const BL = Uint8Array.from({ length: 1024 }, (_, i) => (i * 7 + 3) & 0xff);
+function otafixZip(o: { rev?: number; sdReq?: number[]; bin?: Uint8Array } = {}): Uint8Array {
+  const bin = o.bin ?? BL;
+  const sdReq = o.sdReq ?? [0x0123];
+  const rev = o.rev ?? NRF52840_UNLOCK_REV;
+  const stem = "xiao_nrf52840_update-otafix-0.9.2-OTAFIX2.3-BP1.4";
+  const manifest = JSON.stringify({
+    manifest: {
+      bootloader: {
+        bin_file: `${stem}.bin`,
+        dat_file: `${stem}.dat`,
+        init_packet_data: {
+          application_version: 0xffff_ffff,
+          device_revision: rev,
+          device_type: 0x52,
+          firmware_crc16: crc16(bin),
+          softdevice_req: sdReq,
+        },
+      },
+      dfu_version: 0.5,
+    },
   });
-  it("reads a file without the family flag", () => {
-    expect(currentUf2Window(uf2(blocks, { flags: 0 }), 0x1000, 4)).toEqual(D(4, 1));
+  return buildZip({
+    "manifest.json": manifest,
+    [`${stem}.bin`]: bin,
+    [`${stem}.dat`]: makeInitPacket({ bin, sdReq, deviceRev: rev }),
   });
-  it("refuses mixed families", () => {
-    const mixed = Buffer.concat([
-      uf2Block({ ...A, no: 0, of: 2, family: T1 }),
-      uf2Block({ ...B, no: 1, of: 2, family: 0xada5_2840 }),
-    ]);
-    expect(currentUf2Window(mixed, 0x1000, 4)).toBeNull();
+}
+
+describe("readDfuZip: OTAFIX bootloader packages", () => {
+  it("reads the bootloader image and says so", () => {
+    const z = readDfuZip(otafixZip());
+    expect(z.kind).toBe("bootloader");
+    expect(z.manifest.kind).toBe("bootloader");
+    expect(z.bin).toEqual(BL);
+    expect(z.manifest.image.initPacket.deviceRevision).toBe(52840);
+    expect(z.manifest.image.initPacket.softdeviceReq).toEqual([0x0123]);
+    expect(parseInitPacket(z.dat)).toMatchObject({
+      deviceType: 0x52,
+      deviceRev: 52840,
+      appVersion: 0xffff_ffff,
+      sdReq: [0x0123],
+      crc16: crc16(BL),
+    });
   });
-  it("refuses a flagged and an unflagged block together", () => {
-    const mixed = Buffer.concat([
-      uf2Block({ ...A, no: 0, of: 2, family: T1 }),
-      uf2Block({ ...B, no: 1, of: 2, flags: 0 }),
-    ]);
-    expect(currentUf2Window(mixed, 0x1000, 4)).toBeNull();
+  it("parses the .dat of the real xiao package", () => {
+    // xiao_nrf52840_update-otafix-0.9.2-OTAFIX2.3-BP1.4.dat: 5200 68ce ffff ffff 0100 2301 48a5
+    expect(parseInitPacket(hex("520068ceffffffff0100230148a5"))).toEqual({
+      deviceType: 0x52,
+      deviceRev: 52840,
+      appVersion: 0xffff_ffff,
+      sdReq: [0x0123],
+      crc16: 42312,
+    });
   });
-  it("refuses misnumbered blocks, an uncovered window and a short file", () => {
-    expect(currentUf2Window(uf2(blocks, { family: T1, of: 3 }), 0x1000, 4)).toBeNull();
-    expect(currentUf2Window(uf2(blocks, { family: T1 }), 0x3000, 4)).toBeNull();
-    expect(currentUf2Window(new Uint8Array(100), 0x1000, 4)).toBeNull();
+  it("refuses a bootloader without the unlock revision, or not whole words", () => {
+    expect(pkgError(() => readDfuZip(otafixZip({ rev: 0xffff }))).message).toContain("unlock");
+    expect(pkgError(() => readDfuZip(otafixZip({ bin: BL.subarray(0, 1022) }))).message).toContain(
+      "32-bit words",
+    );
+  });
+  it("refuses a package with both an application and a bootloader", () => {
+    const both = JSON.parse(manifestJson()) as { manifest: Record<string, unknown> };
+    both.manifest["bootloader"] = both.manifest["application"];
+    expect(pkgError(() => parseManifest(JSON.stringify(both))).message).toContain("exactly one");
   });
 });

@@ -10,14 +10,16 @@ import { BOARD } from "./esp-image";
 useOps();
 
 describe("recover", () => {
-  it("erases the chip, writes full.bin, verifies, resets", async () => {
+  it("erases the chip, writes full.bin (no pre-read, no second full read), resets", async () => {
     const src = oursFlash(5);
     const { bytes } = await archiveOf(src);
     const bricked = new FakeEsp(new Uint8Array(src.flash.length).fill(0x13));
     const t = makeCtx();
     await recover(bricked, { archive: bytes, passphrase: null }, newSession(), t.ctx);
     expect(bricked.flash).toEqual(src.flash);
-    expect(bricked.calls).toEqual(["identify", "eraseChip", "writeData", "read", "reset"]);
+    // writeData verifies what it writes; the chip was just erased, so it skips the pre-read.
+    expect(bricked.calls).toEqual(["identify", "eraseChip", "writeData", "reset"]);
+    expect(bricked.writeOptions).toEqual([{ skipPreRead: true }]);
     expect(t.ui.asked.at(-1)?.typed).toBe("RECOVER");
     expect(t.ui.titles()).toContain("Unencrypted backup");
     expect(journal()).toBeNull();

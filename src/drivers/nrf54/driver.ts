@@ -25,7 +25,9 @@ import {
   type Identity,
   type InstallImage,
   type RunCtx,
+  type WriteOptions,
 } from "../types";
+import { isAborted, restate } from "../util";
 import { AP_CSW, AP_IDR, MEM_AP, Swd, dapjsFactory, type DapFactory } from "./swd";
 import {
   DapUsbTransport,
@@ -197,7 +199,7 @@ export class Nrf54 implements DeviceDriver {
   }
 
   #map(e: unknown, code: string, what: string): DeviceError {
-    if (e instanceof DeviceError) return e;
+    if (e instanceof DeviceError) return restate(e, this.#state);
     if (e instanceof ProbeError) return this.#err(e.code, `${what}: ${e.message}`, e);
     const msg = e instanceof Error ? e.message : String(e);
     const name = e instanceof Error ? e.name : "";
@@ -229,7 +231,7 @@ export class Nrf54 implements DeviceDriver {
   }
 
   #checkAbort(ctx: RunCtx): void {
-    if (ctx.signal.aborted) throw this.#err("ABORTED", "Cancelled.");
+    if (isAborted(ctx.signal)) throw this.#err("ABORTED", "Cancelled.");
   }
 
   // ---- connection ------------------------------------------------------------------------------
@@ -388,7 +390,8 @@ export class Nrf54 implements DeviceDriver {
   }
 
   /**
-   * Make each sector equal its data: read it, write it if it differs, read it back and compare.
+   * Make each sector equal its data: read it (unless `erased`: it is 0xFF), write it if it differs,
+   * read it back and compare.
    * Returns the number of sectors written.
    */
   async #syncSectors(
@@ -397,17 +400,22 @@ export class Nrf54 implements DeviceDriver {
     step: string,
     ctx: RunCtx,
     progress: { base: number; total: number },
+    erased = false,
   ): Promise<number> {
     let written = 0;
     let done = progress.base;
+    const blank = new Uint8Array(SECTOR).fill(0xff);
     for (const sec of sectors) {
       this.#checkAbort(ctx);
-      const have = await this.#readRange(s, sec.addr, SECTOR, step, ctx, {
-        base: done,
-        total: progress.total,
-      });
+      // Right after ERASEALL every sector is 0xFF: no need to read it first.
+      const have = erased
+        ? blank
+        : await this.#readRange(s, sec.addr, SECTOR, step, ctx, {
+            base: done,
+            total: progress.total,
+          });
       const same = equal(have, sec.data);
-      have.fill(0);
+      if (!erased) have.fill(0);
       if (!same) {
         await this.#writeSector(s, sec.addr, sec.data);
         const back = await this.#readRange(s, sec.addr, SECTOR, step, ctx, {
@@ -526,7 +534,11 @@ export class Nrf54 implements DeviceDriver {
     return out;
   }
 
-  async writeData(w: { file: BackupFileName; data: Uint8Array }[], ctx: RunCtx): Promise<void> {
+  async writeData(
+    w: { file: BackupFileName; data: Uint8Array }[],
+    ctx: RunCtx,
+    o: WriteOptions = {},
+  ): Promise<void> {
     const items = w.map((x) => {
       const f = this.#file(x.file);
       return { f, sectors: this.#sectorsOf(f, x.data) };
@@ -537,7 +549,14 @@ export class Nrf54 implements DeviceDriver {
       let base = 0;
       await this.#writeEnabled(s, async () => {
         for (const { f, sectors } of items) {
-          const n = await this.#syncSectors(s, sectors, `Writing ${f.name}`, ctx, { base, total });
+          const n = await this.#syncSectors(
+            s,
+            sectors,
+            `Writing ${f.name}`,
+            ctx,
+            { base, total },
+            o.skipPreRead === true,
+          );
           ctx.log("info", `${f.name}: ${String(n)} of ${String(sectors.length)} sectors differed.`);
           base += f.size;
         }

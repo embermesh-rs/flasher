@@ -138,7 +138,11 @@ export function canStart(board: UiBoard, s: UiState): boolean {
       const saved = !s.saveSafety || passphraseOk(s.pw1, s.pw2);
       return any && saved && typedMatches(s.confirm, confirmCode(board.deviceId));
     }
-    case "bootloader":
+    case "bootloader": {
+      // Start fresh keeps nothing on the node, so the backup must be saved as a file.
+      const fresh = s.blFw === "none" || s.blAfter === "fresh";
+      if (fresh && !s.blSave) return false;
       return board.otafix !== "current" && (!s.blSave || !s.enc || passphraseOk(s.pw1, s.pw2));
+    }
   }
 }

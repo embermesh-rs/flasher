@@ -3,6 +3,8 @@
 .env
 .env.*
 node_modules
+**/node_modules
+tools
 dist
 public/firmware
 **/*.embackup

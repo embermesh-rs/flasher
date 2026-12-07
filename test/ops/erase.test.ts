@@ -42,8 +42,18 @@ describe("erase", () => {
     const d = oursFlash();
     const save = vi.fn(() => Promise.resolve());
     const t = makeCtx();
+    // No passphrase: a plaintext save, only after the plaintext warning.
     await erase(d, { files: ["lfs.bin"], passphrase: null, save }, newSession(), t.ctx);
-    expect(save).not.toHaveBeenCalled(); // no passphrase: no silent plain-tar save
+    expect(t.ui.titles()).toContain("Save without a passphrase?");
+    expect(save).toHaveBeenCalledTimes(1);
+    expect((save.mock.calls[0] as unknown as [string])[0]).toContain("PLAINTEXT");
+    save.mockClear();
+    const n = makeCtx();
+    n.ui.decline = ["Save without a passphrase"];
+    await expect(
+      erase(oursFlash(), { files: ["lfs.bin"], passphrase: null, save }, newSession(), n.ctx),
+    ).rejects.toMatchObject({ code: "E_CANCELLED" });
+    expect(save).not.toHaveBeenCalled();
     const s = newSession();
     await erase(oursFlash(), { files: ["lfs.bin"], passphrase: PASS, save }, s, makeCtx().ctx);
     expect(save).toHaveBeenCalledTimes(1);

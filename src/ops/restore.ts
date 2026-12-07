@@ -6,6 +6,7 @@ import { parseBackup, type ParsedBackup } from "../backup/archive";
 import type { DeviceDriver, Identity, InstallImage, RunCtx } from "../drivers/types";
 import type { BackupFileName } from "../wasm/types";
 import {
+  DATA_ORDER,
   OpError,
   Run,
   ask,
@@ -16,16 +17,12 @@ import {
   isNrf54,
   leaveNrf,
   takeBackup,
-  verifyWritten,
   type NrfDriver,
 } from "./common";
 import { opsDeps } from "./deps";
-import { prepareEspImage, prepareNrf54Image, prepareNrfImage } from "./flash";
+import { prepareEspImage, prepareNrf54Image, prepareNrfImage, putBackAfter } from "./flash";
 import type { Session } from "./types";
 import type { RestoreRequest } from "./types";
-
-/** Write order: identity last. */
-const DATA_ORDER: readonly BackupFileName[] = ["ext.bin", "bond.bin", "lfs.bin"];
 
 function sameDevice(a: string | null, b: string | null): boolean {
   return a !== null && b !== null && a.toUpperCase() === b.toUpperCase();
@@ -208,9 +205,20 @@ export async function restore(
         throw e;
       }
       run.step("write", true);
-      await d.writeData(writes, ctx);
-      run.step("verify", true);
-      await verifyWritten(d, writes, ctx);
+      try {
+        // No separate re-read after: every driver's writeData verifies what it wrote (nRF52: the
+        // device's SHA-256 of each whole region; ESP: SHA-256 of the read-back; nRF54: each
+        // written sector read back), so a second full read would only double the time.
+        await d.writeData(writes, ctx);
+      } catch (e) {
+        // nRF52: before the first sector is written the data is as it was, so the app goes back.
+        // After a partial write the node stays in maint: the restore can be finished from there
+        // (the device error's advice and the journal's resume prompt say so).
+        if (nrf && !d.wroteData) {
+          await putBackAfter(d, e, "Nothing in the data was changed.", ctx);
+        }
+        throw e;
+      }
       if (image !== null) {
         run.step("install", true);
         await d.install(image, ctx);

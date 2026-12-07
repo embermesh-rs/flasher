@@ -188,7 +188,7 @@ export class NrfRig {
       },
       {
         path: `tools/${board}_update-otafix.zip`,
-        bytes: dfuZip(this.updaterBin),
+        bytes: dfuZip(this.updaterBin, [0xb6], "bootloader"),
         kind: "otafix-dfu",
         board,
         role: null,

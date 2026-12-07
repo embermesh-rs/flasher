@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   DFU_TIMING,
+  DFU_UPDATE_MODE_APP,
+  DFU_UPDATE_MODE_BL,
   dfuSend,
+  startPayload,
   eraseWaitMs,
   hciFrame,
   parseAck,
@@ -350,5 +353,52 @@ describe("dfuSend", () => {
     );
     expect(short.code).toBe("DFU_PACKAGE");
     expect(fake.frames).toBe(0);
+  });
+});
+
+// --- START packet ----------------------------------------------------------------------------
+
+describe("START packet", () => {
+  // adafruit-nrfutil 0.5.3.post16: DFU_START_PACKET 3, DFU_UPDATE_MODE_BL 2, DFU_UPDATE_MODE_APP 4;
+  // payload int32(START) int32(mode) int32(sd_size) int32(bl_size) int32(app_size), all LE.
+  it("uses nrfutil's mode values", () => {
+    expect(DFU_UPDATE_MODE_BL).toBe(2);
+    expect(DFU_UPDATE_MODE_APP).toBe(4);
+  });
+  it("application: 03000000 04000000 00000000 00000000 <size>", () => {
+    expect(toHex(startPayload("application", 0x9c40))).toBe(
+      "03000000" + "04000000" + "00000000" + "00000000" + "409c0000",
+    );
+  });
+  it("bootloader: 03000000 02000000 00000000 <size> 00000000", () => {
+    expect(toHex(startPayload("bootloader", 0x9c40))).toBe(
+      "03000000" + "02000000" + "00000000" + "409c0000" + "00000000",
+    );
+  });
+  it("dfuSend puts the bootloader size in the bootloader slot, on the wire", async () => {
+    const bl = new FakeBootloader();
+    await dfuSend(bl.io, { ...pkg(4096), kind: "bootloader" }, makeCtx().ctx, FAST);
+    const start = bl.accepted[0];
+    expect(start?.op).toBe(3);
+    expect(start?.seq).toBe(1);
+    expect(toHex(start?.payload ?? new Uint8Array(0))).toBe(
+      "03000000" + "02000000" + "00000000" + "00100000" + "00000000",
+    );
+  });
+  it("dfuSend defaults to the application mode", async () => {
+    const bl = new FakeBootloader();
+    await dfuSend(bl.io, pkg(4096), makeCtx().ctx, FAST);
+    expect(toHex(bl.accepted[0]?.payload ?? new Uint8Array(0))).toBe(
+      "03000000" + "04000000" + "00000000" + "00000000" + "00100000",
+    );
+  });
+  it("refuses a bootloader that is not whole words before START", async () => {
+    const bl = new FakeBootloader();
+    const e = await failure(
+      dfuSend(bl.io, { ...pkg(4095), kind: "bootloader" }, makeCtx().ctx, FAST),
+    );
+    expect(e.code).toBe("DFU_PACKAGE");
+    expect(e.state).toBe("in-bootloader");
+    expect(bl.frames).toBe(0);
   });
 });

@@ -1,11 +1,13 @@
 // OTAFIX bootloader update (nRF52840), FLASHER-DESIGN.md "otafixUpdate":
-//  1. The drive's Board-ID is the package's `boardId` or one of the stock `replacesBoardIds`, the
-//     installed version is lower than the pinned one (an unreadable version only from a known
-//     stock Board-ID), and the package's SoftDevice gives this board's app base.
+//  1. em-web's otafixCheck (src/ops/otafix-rules.ts): the drive's Board-ID is the package's
+//     `boardId` or a stock `replacesBoardIds`, the installed version is lower than the pinned one,
+//     and the package's SoftDevice gives this board's app base. The updater package holds one
+//     bootloader image with the unlock revision (sent with START mode "bootloader").
 //  2. A full backup (kept in the session; an encrypted save offered).
 //  3. Confirm USB power.
 //  4. DFU the updater.
-//  5. Re-read the drive: INFO_UF2.TXT must show the pinned version and `boardId`.
+//  5. Re-read the drive: INFO_UF2.TXT must show the pinned version and `boardId`
+//     (otafixAfterCheck); maint must then report the backup's device id.
 //  6. DFU wipe.
 //  7. DFU maint: each data region's SHA-256 must be that of all-0xFF.
 //  8. Optionally write the backup's data back (ext, bond, lfs).
@@ -15,8 +17,9 @@ import { PLAINTEXT_WARNING } from "../backup/archive";
 import { VerifiedImage } from "../catalog/manifest";
 import type { OtafixBootloader } from "../catalog/types";
 import type { DeviceDriver, InstallImage, RunCtx } from "../drivers/types";
-import type { BackupFileName, BootInfo } from "../wasm/types";
+import type { BackupFileName } from "../wasm/types";
 import {
+  DATA_ORDER,
   OpError,
   Run,
   ask,
@@ -28,6 +31,7 @@ import {
   type NrfDriver,
 } from "./common";
 import { nrfZip, prepareNrfImage } from "./flash";
+import { otafixNotApplied, otafixVerdict } from "./otafix-rules";
 import { sha256Hex } from "./session";
 import type { OtafixRequest, Session } from "./types";
 
@@ -37,79 +41,9 @@ export type OtafixRequestNrf = OtafixRequest & {
   wipe: VerifiedImage;
   /** With `save`: seal the step-2 backup with this passphrase (null: plaintext, after a warning). */
   passphrase?: string | null;
+  /** Save the step-2 backup as a file. Required with `after: "fresh"`. */
   save?: (name: string, bytes: Uint8Array) => Promise<void>;
 };
-
-/** Data files in restore order (identity last). */
-const DATA_ORDER: readonly BackupFileName[] = ["ext.bin", "bond.bin", "lfs.bin"];
-
-/**
- * The numbers of a version: every digit run of its first token that starts with a digit
- * ("UF2 Bootloader 0.9.2-OTAFIX2.1" gives [0, 9, 2, 2, 1]). Null when there is none.
- */
-export function versionNumbers(text: string): number[] | null {
-  const token = text.split(/\s+/).find((t) => /^v?\d/.test(t));
-  if (token === undefined) return null;
-  return Array.from(token.matchAll(/\d+/g), (m) => Number.parseInt(m[0], 10));
-}
-
-/**
- * Compare two version strings by their numbers (see `versionNumbers`); a version that is a
- * prefix of another is lower. Null when either has no version.
- */
-export function compareVersions(a: string, b: string): number | null {
-  const x = versionNumbers(a);
-  const y = versionNumbers(b);
-  if (x === null || y === null) return null;
-  for (let i = 0; i < Math.max(x.length, y.length); i++) {
-    const p = x[i];
-    const q = y[i];
-    if (p === undefined) return -1;
-    if (q === undefined) return 1;
-    if (p !== q) return p < q ? -1 : 1;
-  }
-  return 0;
-}
-
-/** The app base a SoftDevice name implies: S140 6.x at 0x26000, S140 7.x at 0x27000. */
-export function softdeviceAppBase(softdevice: string): number | null {
-  const m = /^S140\s+v?(\d+)\./i.exec(softdevice.trim());
-  if (m === null) return null;
-  switch (m[1]) {
-    case "6":
-      return 0x26000;
-    case "7":
-      return 0x27000;
-    default:
-      return null;
-  }
-}
-
-/** What the Bootloader tab shows and step 1 checks: null when the update may go ahead. */
-export function otafixRefusal(
-  board: { name: string; app: { addr: number } },
-  info: BootInfo,
-  pinned: OtafixBootloader,
-): string | null {
-  const stock = (pinned.replacesBoardIds ?? []).includes(info.boardId);
-  if (info.boardId !== pinned.boardId && !stock) {
-    const ids = [pinned.boardId, ...(pinned.replacesBoardIds ?? [])].join(", ");
-    return `The bootloader reports Board-ID ${info.boardId}, but this ${pinned.name} package is for ${ids}.`;
-  }
-  const order = compareVersions(info.version, pinned.version);
-  // An unreadable version is accepted only from a known stock bootloader (by its Board-ID).
-  if (order === null && !stock) {
-    return `The installed bootloader version (${info.version}) cannot be compared with ${pinned.version}.`;
-  }
-  if (order !== null && order >= 0) {
-    return `The installed bootloader (${info.version}) is ${order === 0 ? "already" : "newer than"} ${pinned.name} ${pinned.version}. Nothing to do.`;
-  }
-  const base = softdeviceAppBase(pinned.softdevice);
-  if (base !== board.app.addr) {
-    return `${pinned.name} ${pinned.version} comes with SoftDevice ${pinned.softdevice}, which does not match the ${board.name}'s app base 0x${board.app.addr.toString(16)}: its backup and release images would no longer fit.`;
-  }
-  return null;
-}
 
 function updaterOf(
   d: NrfDriver,
@@ -162,6 +96,12 @@ export async function otafixUpdate(
       "Putting the data back needs an app to install; with no app the node is left wiped.",
     );
   }
+  if (r.after === "fresh" && r.save === undefined) {
+    throw new OpError(
+      "E_BAD_REQUEST",
+      "Starting fresh erases the node's identity and contacts for good, so the backup must be saved as a file first. Choose to save the backup.",
+    );
+  }
   // Packages first: nothing is asked of the user for a request that cannot run.
   const { pinned, img: updater } = updaterOf(d, r);
   const wipe = wipeOf(d, r.wipe);
@@ -173,10 +113,10 @@ export async function otafixUpdate(
     ctx,
   );
   // 1. The checks, from INFO_UF2.TXT as identify read it.
-  const info = d.bootInfo;
+  const info = d.bootInfoText;
   if (info === null) throw new OpError("E_BOOTLOADER", "The bootloader drive was not read.");
-  const why = otafixRefusal(d.board, info, pinned);
-  if (why !== null) throw new OpError("E_BOOTLOADER", why);
+  const verdict = otafixVerdict(d.board.name, info, pinned);
+  if (!verdict.ok) throw new OpError("E_BOOTLOADER", `${verdict.why} (${verdict.code})`);
   const app =
     r.install === null
       ? null
@@ -215,20 +155,18 @@ export async function otafixUpdate(
     // 5. The new bootloader's drive.
     run.step("check bootloader", true);
     await d.identify(ctx);
-    const now = d.bootInfo;
-    if (now === null || compareVersions(now.version, pinned.version) !== 0) {
+    const nowText = d.bootInfoText;
+    const notApplied =
+      nowText === null ? "The bootloader drive was not read." : otafixNotApplied(nowText, pinned);
+    if (notApplied !== null) {
       throw new OpError(
         "E_BOOTLOADER",
-        `After the update the bootloader reports ${now?.version ?? "nothing"}, not ${pinned.name} ${pinned.version}. The node is in its bootloader; your backup is in this tab.`,
+        `${notApplied} The node is in its bootloader; your backup is in this tab.`,
       );
     }
-    if (now.boardId !== pinned.boardId) {
-      throw new OpError(
-        "E_BOOTLOADER",
-        `After the update the bootloader reports Board-ID ${now.boardId}, not ${pinned.boardId}.`,
-      );
-    }
-    ctx.log("info", `Bootloader is now ${now.version}.`);
+    // The drive was read again, so the device id is unknown; maint must report the backup's.
+    d.expectDevice(b.deviceId);
+    ctx.log("info", `Bootloader is now ${d.bootInfo?.version ?? pinned.version}.`);
 
     // 6. Wipe.
     run.step("wipe", true);
