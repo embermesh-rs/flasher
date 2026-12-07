@@ -171,6 +171,22 @@ describe("identify", () => {
     expect(t.logs.some((l) => l.level === "warn" && l.text.includes("Tracker-9000"))).toBe(true);
   });
 
+  it("still knows the EmberMesh app on a re-identify in the bootloader when the drive is unchanged", async () => {
+    // Connect leaves the board in its bootloader; the next run's identify sees no app port.
+    const { d, ctx } = await setup(XIAO);
+    expect((await d.identify(ctx)).firmware).toBe("embermesh");
+    const again = await d.identify(ctx);
+    expect(again.firmware).toBe("embermesh");
+  });
+
+  it("forgets the EmberMesh app when the drive changed between identifies", async () => {
+    const { fb, d, ctx } = await setup(XIAO);
+    expect((await d.identify(ctx)).firmware).toBe("embermesh");
+    const at = fb.appArea.findIndex((b) => b !== 0xff);
+    fb.appArea[at] = (fb.appArea[at] ?? 0) ^ 0x01;
+    expect((await d.identify(ctx)).firmware).toBe("unknown");
+  });
+
   it("does not touch a board already in its bootloader, and cannot name its app", async () => {
     const { fb, d, ctx } = await setup(XIAO, { start: "boot", bootGranted: true });
     const id = await d.identify(ctx);

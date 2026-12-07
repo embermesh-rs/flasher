@@ -941,15 +941,23 @@ export class Nrf52 implements DeviceDriver {
 
       // The same board shows the same drive unless this driver changed its app area.
       const before = this.#app;
-      if (
+      const sameDrive =
         before !== null &&
         !this.#appAreaChanged &&
-        (this.#bootInfoText !== drive.infoUf2 || !sameBytes(before, app))
-      ) {
+        this.#bootInfoText === drive.infoUf2 &&
+        sameBytes(before, app);
+      if (before !== null && !this.#appAreaChanged && !sameDrive) {
         ctx.log(
           "warn",
           "The bootloader drive differs from the one read before: this is treated as a different board.",
         );
+      }
+      // Re-identifying a board this driver left in its bootloader sees no running app. If the
+      // last identify saw the EmberMesh app and the drive (bootloader text and every app byte) is
+      // unchanged, it is still that EmberMesh app.
+      if (firmware === "unknown" && sameDrive && this.#identity?.firmware === "embermesh") {
+        firmware = "embermesh";
+        appFact = "EmberMesh (seen when connected; the drive is unchanged)";
       }
       // Never carry the device id across a re-read of the drive: maint reports it again.
       this.#deviceId = null;
