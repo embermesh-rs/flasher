@@ -21,7 +21,9 @@ import {
   type Identity,
   type InstallImage,
   type RunCtx,
+  type WriteOptions,
 } from "./types";
+import { isAborted, restate, sha256Hex } from "./util";
 
 export const SECTOR = 0x1000;
 export const WINDOW = 0x10_0000; // 1 MiB
@@ -86,19 +88,6 @@ export interface Esp32s3Options {
   session?: EspSessionFactory;
   /** How long reset() waits for the port to reappear on its own before asking. Default 8000 ms. */
   reacquireGraceMs?: number;
-}
-
-function isAborted(signal: AbortSignal): boolean {
-  return signal.aborted;
-}
-
-function hex(b: Uint8Array): string {
-  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-}
-
-async function sha256(b: Uint8Array): Promise<string> {
-  // slice() gives WebCrypto an ArrayBuffer-backed copy regardless of the input's backing store.
-  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", b.slice())));
 }
 
 function parseFlashSize(s: string): number | null {
@@ -187,7 +176,7 @@ export class Esp32s3 implements DeviceDriver {
 
   /** Turn whatever esptool-js or the browser threw into a DeviceError carrying the right state. */
   #map(e: unknown, code: string, what: string): DeviceError {
-    if (e instanceof DeviceError) return e;
+    if (e instanceof DeviceError) return restate(e, this.#state);
     const msg = e instanceof Error ? e.message : String(e);
     const name = e instanceof Error ? e.name : "";
     if (name === "TimeoutError") {
@@ -340,7 +329,7 @@ export class Esp32s3 implements DeviceDriver {
   }
 
   async #compare(addr: number, want: Uint8Array, got: Uint8Array): Promise<void> {
-    if ((await sha256(want)) !== (await sha256(got))) {
+    if ((await sha256Hex(want)) !== (await sha256Hex(got))) {
       throw this.#err(
         "ESP_VERIFY_FAILED",
         `Read-back at 0x${addr.toString(16)} (${String(want.length)} bytes) does not match what was written.`,
@@ -441,7 +430,11 @@ export class Esp32s3 implements DeviceDriver {
     });
   }
 
-  async writeData(w: { file: BackupFileName; data: Uint8Array }[], ctx: RunCtx): Promise<void> {
+  async writeData(
+    w: { file: BackupFileName; data: Uint8Array }[],
+    ctx: RunCtx,
+    o: WriteOptions = {},
+  ): Promise<void> {
     const items = w.map((x) => ({ f: this.#file(x.file), data: x.data }));
     for (const { f, data } of items) {
       if (data.length !== f.size) {
@@ -457,7 +450,9 @@ export class Esp32s3 implements DeviceDriver {
     }
     await this.#guard("ESP_WRITE_FAILED", "Write", async () => {
       const s = await this.#connect(ctx);
-      for (const { f, data } of items) await this.#syncFile(s, f, data, `Writing ${f.name}`, ctx);
+      for (const { f, data } of items) {
+        await this.#syncFile(s, f, data, `Writing ${f.name}`, ctx, o.skipPreRead === true);
+      }
     });
   }
 
@@ -484,8 +479,12 @@ export class Esp32s3 implements DeviceDriver {
     data: Uint8Array,
     step: string,
     ctx: RunCtx,
+    erased = false,
   ): Promise<void> {
-    const have = await this.#readRange(s, f.addr, f.size, `${step} (comparing)`, ctx);
+    // Right after a chip erase the region is all 0xFF: no need to read it first.
+    const have = erased
+      ? new Uint8Array(f.size).fill(0xff)
+      : await this.#readRange(s, f.addr, f.size, `${step} (comparing)`, ctx);
     const runs = changedRuns(have, data);
     const changed = runs.reduce((a, r) => a + (r.end - r.start), 0);
     ctx.log(

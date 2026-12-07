@@ -3,6 +3,7 @@ import type { VerifiedImage } from "../../../src/catalog/manifest";
 import { Nrf52, type Nrf52Options, type Nrf52Tools } from "../../../src/drivers/nrf52/driver";
 import { parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
 import { DeviceError, type DeviceState, type RunCtx } from "../../../src/drivers/types";
+import { boardUsb } from "../../../src/transport/usb-ids";
 import type { BoardInfo } from "../../../src/wasm/types";
 import * as em from "../../../vendor/em-web/em_web.js";
 import { loadEm } from "../../load-em";
@@ -118,19 +119,36 @@ describe("identify", () => {
     expect(fb.requests).toHaveLength(0);
     expect(seen.current).not.toBeNull();
     expect((seen.current ?? new Uint8Array(1)).every((b) => b === 0)).toBe(true);
-    // A second identify while in the bootloader reuses what it knows.
+    // A second identify while in the bootloader reads the drive again (a board swapped while
+    // connected must be seen), without touching anything.
     await d.identify(ctx);
     expect(fb.touches).toBe(1);
-    expect(fb.drives).toBe(1);
+    expect(fb.drives).toBe(2);
   });
 
-  it("reports a foreign app when the running port was not EmberMesh's", async () => {
-    const { fb, d, ctx } = await setup(XIAO, { appVid: 0x2886, appPid: 0x8044, appGranted: false });
+  it("offers only the board's app and bootloader ports when it has to ask", async () => {
+    const seen: SerialPortFilter[][] = [];
+    const { fb, d, ctx } = await setup(XIAO, { appGranted: false });
+    const pick = fb.ui.pickPort.bind(fb.ui);
+    fb.ui.pickPort = (r) => {
+      seen.push(r.filters);
+      return pick(r);
+    };
     const id = await d.identify(ctx);
-    expect(id.firmware).toBe("foreign");
-    expect(id.facts).toContainEqual({ label: "App", value: "Not EmberMesh (USB 2886:8044)" });
-    expect(fb.picks.map((p) => p.got)).toEqual(["app", "boot"]);
-    expect(fb.picks[0]?.purpose).toContain("serial port");
+    expect(id.firmware).toBe("embermesh");
+    const usb = boardUsb(XIAO);
+    expect(seen[0]).toEqual([...(usb?.app ?? []), ...(usb?.bootloader ?? [])]);
+    expect(fb.picks[0]?.purpose).toContain("double-tap");
+  });
+
+  it("does not offer a foreign app's port: its bootloader (double-tap) is the way in", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { appVid: 0x1234, appPid: 0x8044, appGranted: false });
+    const e = await failure(d.identify(ctx));
+    expectState(e, "untouched");
+    expect(fb.touches).toBe(0);
+    fb.doubleTap();
+    const id = await d.identify(ctx);
+    expect(id.firmware).toBe("unknown");
   });
 
   it("refuses a drive that names another board, in the bootloader with nothing written", async () => {
@@ -192,10 +210,16 @@ describe("identify", () => {
     expectState(e, "untouched");
     expect(fb.touches).toBe(0);
 
+    // Cancelled at the bootloader port picker: the touch already sent the board there.
     const s = await setup();
     s.fb.cancelPick = true;
     const e2 = await failure(s.d.identify(s.ctx));
-    expectState(e2, "untouched");
+    expectState(e2, "in-bootloader");
+    expect(s.fb.now).toBe("boot");
+    // Cancelled at the first picker (nothing granted): untouched.
+    const u = await setup(XIAO, { appGranted: false });
+    u.fb.cancelPick = true;
+    expectState(await failure(u.d.identify(u.ctx)), "untouched");
   });
 });
 
@@ -274,8 +298,55 @@ describe("read", () => {
     await d.read(["bond.bin"], ctx);
     fb.deviceId = Uint8Array.of(1, 1, 1, 1, 1, 1, 1, 1);
     const e = await failure(d.read(["bond.bin"], ctx));
-    expect(e.message).toContain("device id");
+    expect(e.code).toBe("DEVICE_CHANGED");
+    expect(e.message).toContain("0101010101010101");
     expectState(e, "in-maint");
+    expect(d.deviceId).toBeNull();
+  });
+
+  it("expectDevice: maint INFO refuses another chip before anything is read", async () => {
+    const { fb, d, ctx } = await setup();
+    await d.identify(ctx);
+    d.expectDevice("FEDCBA9876543210");
+    const e = await failure(d.read(["bond.bin"], ctx));
+    expect(e.code).toBe("DEVICE_CHANGED");
+    expect(fb.requests.map((r) => r.cmd)).toEqual([1]);
+    expect(d.deviceId).toBeNull();
+  });
+
+  it("expectDevice of the right chip: learnDeviceId confirms it", async () => {
+    const { d, ctx } = await setup();
+    await d.identify(ctx);
+    d.expectDevice("0123456789abcdef");
+    expect(d.deviceId).toBeNull();
+    expect(await d.learnDeviceId(ctx)).toBe("0123456789ABCDEF");
+    expect(d.deviceId).toBe("0123456789ABCDEF");
+  });
+
+  it("drops the device id when the drive is read again, and warns when it shows another board", async () => {
+    const { fb, d, ctx, t } = await setup();
+    await d.identify(ctx);
+    await d.read(["bond.bin"], ctx);
+    expect(d.deviceId).toBe("0123456789ABCDEF");
+    await d.reset(ctx);
+    // Another board with another app is plugged in, in its bootloader.
+    fb.appArea.fill(0x5a, 0, 4096);
+    fb.deviceId = Uint8Array.of(9, 9, 9, 9, 9, 9, 9, 9);
+    fb.doubleTap();
+    const id = await d.identify(ctx);
+    expect(id.deviceId).toBeNull();
+    expect(d.deviceId).toBeNull();
+    expect(await d.learnDeviceId(ctx)).toBe("0909090909090909");
+
+    // Without a write of its own in between, a drive that differs is called out.
+    const s = await setup();
+    await s.d.identify(s.ctx);
+    s.fb.appArea.fill(0x5a, 0, 4096);
+    await s.d.identify(s.ctx);
+    expect(s.t.logs.some((l) => l.level === "warn" && l.text.includes("different board"))).toBe(
+      true,
+    );
+    expect(t.logs.some((l) => l.text.includes("different board"))).toBe(false);
   });
 
   it("refuses a maint image that is not this board's", async () => {
@@ -464,7 +535,10 @@ describe("install and reset", () => {
     await d.eraseData(["bond.bin"], ctx);
     expect(fb.touches).toBe(2); // the new app was touched to reach maint again
     await d.reset(ctx);
-    expect(fb.dfus.map((x) => x.bin.length)).toEqual([20_000, 30_000, 20_000]);
+    // Put back padded with 0xFF over every page maint (30000 bytes) used: 8 pages.
+    expect(fb.dfus.map((x) => x.bin.length)).toEqual([20_000, 30_000, 32_768]);
+    expect(fb.dfus[2]?.bin.subarray(0, 20_000)).toEqual(a.bin);
+    expect(fb.dfus[2]?.bin.subarray(20_000).every((b) => b === 0xff)).toBe(true);
     expect(fb.now).toBe("app");
   });
 

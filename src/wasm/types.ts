@@ -106,6 +106,36 @@ export declare function classifyApp(
   board: string,
   app: Uint8Array,
 ): "embermesh" | "maint" | "wipe" | "foreign" | "blank";
+/** The board's bond.bin (exact size) out of CURRENT.UF2; E_UF2 when the window is not covered. */
+export declare function bondFromCurrentUf2(board: string, current: Uint8Array): Uint8Array;
+
+// OTAFIX bootloader update rules (em-web)
+/** The manifest's `bootloader` object of an otafix-dfu entry. */
+export interface OtafixPinned {
+  name: string;
+  version: string;
+  boardId: string;
+  replacesBoardIds?: string[];
+  softdevice: string;
+}
+export interface OtafixPlan {
+  stock: boolean;
+  from: string;
+  to: string;
+  appBase: number;
+}
+/**
+ * May the pinned OTAFIX bootloader (`pinnedJson`, an OtafixPinned as JSON) go on `board` over the
+ * one `infoText` (INFO_UF2.TXT) describes. Throws E_OTAFIX_BOARD, E_OTAFIX_VERSION,
+ * E_OTAFIX_NOT_NEWER, E_OTAFIX_SD, E_OTAFIX_INPUT, E_BOOT_INFO or E_LAYOUT.
+ */
+export declare function otafixCheck(
+  board: string,
+  infoText: string,
+  pinnedJson: string,
+): OtafixPlan;
+/** INFO_UF2.TXT after the update must show the pinned version and Board-ID: E_OTAFIX_NOT_APPLIED. */
+export declare function otafixAfterCheck(infoText: string, pinnedJson: string): void;
 
 // maint codec (em-maint); the host retry policy is in TS
 export type MaintCmd = 1 | 2 | 3 | 4 | 5;

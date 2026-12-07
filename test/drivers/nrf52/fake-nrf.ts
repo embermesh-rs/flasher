@@ -98,15 +98,24 @@ export function currentUf2(app: Uint8Array, base: number): Uint8Array {
   return out;
 }
 
-export function dfuZip(bin: Uint8Array, sdReq: number[] = [0xb6]): Uint8Array {
+/**
+ * A legacy DFU zip. `kind` "bootloader" is what xtask otafix-pack writes for the OTAFIX updater:
+ * manifest key "bootloader" and the nRF52840 unlock revision 52840.
+ */
+export function dfuZip(
+  bin: Uint8Array,
+  sdReq: number[] = [0xb6],
+  kind: "application" | "bootloader" = "application",
+): Uint8Array {
+  const rev = kind === "bootloader" ? 52840 : 0xffff;
   const manifest = JSON.stringify({
     manifest: {
-      application: {
+      [kind]: {
         bin_file: "m.bin",
         dat_file: "m.dat",
         init_packet_data: {
           application_version: 0xffff_ffff,
-          device_revision: 0xffff,
+          device_revision: rev,
           device_type: 0x52,
           firmware_crc16: crc16(bin),
           softdevice_req: sdReq,
@@ -118,7 +127,7 @@ export function dfuZip(bin: Uint8Array, sdReq: number[] = [0xb6]): Uint8Array {
   return zipSync({
     "manifest.json": strToU8(manifest),
     "m.bin": bin,
-    "m.dat": makeInitPacket({ bin, sdReq }),
+    "m.dat": makeInitPacket({ bin, sdReq, deviceRev: rev }),
   });
 }
 
@@ -191,7 +200,8 @@ export class FakeBoard {
 
   // what happened
   touches = 0;
-  dfus: { bin: Uint8Array; dat: Uint8Array }[] = [];
+  /** Each completed DFU, with the START mode (2 bootloader, 4 application) and sizes. */
+  dfus: { bin: Uint8Array; dat: Uint8Array; mode: number; sizes: number[] }[] = [];
   requests: { cmd: number; region?: number; offset?: number; len?: number }[] = [];
 
   // behaviour
@@ -216,6 +226,7 @@ export class FakeBoard {
   #expected = 1;
   #image: number[] = [];
   #dat: Uint8Array = new Uint8Array(0);
+  #start: number[] = [0, 0, 0, 0];
   #dataPackets = 0;
   #silent = false;
 
@@ -323,6 +334,10 @@ export class FakeBoard {
     let stop = false;
     if (seq === this.#expected) {
       this.#expected = (this.#expected + 1) % 8;
+      if (op === 3) {
+        const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        this.#start = [4, 8, 12, 16].map((o) => pv.getUint32(o, true));
+      }
       if (op === 1) this.#dat = payload.slice(4, payload.length - 2);
       if (op === 4) {
         this.#dataPackets++;
@@ -342,7 +357,8 @@ export class FakeBoard {
     );
     if (stop) {
       const bin = Uint8Array.from(this.#image);
-      this.dfus.push({ bin, dat: this.#dat });
+      const [mode = 0, ...sizes] = this.#start;
+      this.dfus.push({ bin, dat: this.#dat, mode, sizes });
       this.appArea.set(bin, 0);
       setTimeout(() => {
         this.become(this.runsMaint() ? "maint" : "app");

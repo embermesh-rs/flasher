@@ -18,7 +18,11 @@ const DFU_INIT_PACKET = 1;
 const DFU_START_PACKET = 3;
 const DFU_DATA_PACKET = 4;
 const DFU_STOP_DATA_PACKET = 5;
-const DFU_UPDATE_MODE_APP = 4;
+// Update modes of START (adafruit-nrfutil 0.5.3.post16 nordicsemi/dfu/dfu_transport_serial.py,
+// DFU_UPDATE_MODE_BL = 2 and DFU_UPDATE_MODE_APP = 4; the bootloader's dfu_types.h DFU_UPDATE_BL
+// 0x02 and DFU_UPDATE_APP 0x04 in Adafruit_nRF52_Bootloader_OTAFIX lib/sdk11/.../bootloader_dfu).
+export const DFU_UPDATE_MODE_BL = 2;
+export const DFU_UPDATE_MODE_APP = 4;
 
 const DFU_PACKET_MAX_SIZE = 512;
 const FLASH_PAGE_SIZE = 4096;
@@ -211,6 +215,22 @@ async function waitAck(rd: FrameReader, seq: number, timeoutMs: number): Promise
 export interface DfuPackage {
   bin: Uint8Array;
   dat: Uint8Array;
+  /** What the image is; default "application". */
+  kind?: "application" | "bootloader";
+}
+
+/**
+ * The START payload: opcode 3, the update mode, then the SoftDevice, bootloader and application
+ * sizes, each LE32. adafruit-nrfutil `DfuTransportSerial.send_start_dfu` (int32 START, int32 mode,
+ * then `DfuTransport.create_image_size_packet(sd, bl, app)`), and dfu.py `_dfu_send_image`, which
+ * puts the image length in the slot of its kind (bootloader: 0, len, 0; application: 0, 0, len).
+ * The bootloader reads it as `dfu_start_packet_t` {mode, sd_image_size, bl_image_size,
+ * app_image_size}.
+ */
+export function startPayload(kind: "application" | "bootloader", size: number): Uint8Array {
+  return kind === "bootloader"
+    ? le32(DFU_START_PACKET, DFU_UPDATE_MODE_BL, 0, size, 0)
+    : le32(DFU_START_PACKET, DFU_UPDATE_MODE_APP, 0, 0, size);
 }
 
 /** Erase wait after START: max(0.5 s, (size/4096 + 1) x page erase), as adafruit-nrfutil. */
@@ -219,7 +239,7 @@ export function eraseWaitMs(totalSize: number, t: DfuTiming = DFU_TIMING): numbe
 }
 
 /**
- * Send an application over legacy serial DFU. `io` must be open at 115200 baud on the
+ * Send an application (or, with `pkg.kind` "bootloader", a bootloader) over legacy serial DFU. `io` must be open at 115200 baud on the
  * bootloader's port. The device state in a thrown DeviceError is "in-bootloader" until START is
  * first written, and "interrupted" from then on. Codes: DFU_TIMEOUT (no ack after the retries),
  * DFU_NACK (bootloader kept refusing the packet), DFU_ABORTED (ctx.signal, checked between
@@ -252,7 +272,11 @@ export async function dfuSend(
   };
   const pause = (ms: number): Promise<void> => guard(sleep(ms, ctx.signal, state));
 
-  if (pkg.bin.length === 0) throw fail("DFU_PACKAGE", "The application image is empty.");
+  if (pkg.bin.length === 0) throw fail("DFU_PACKAGE", "The image is empty.");
+  const kind = pkg.kind ?? "application";
+  if (kind === "bootloader" && pkg.bin.length % 4 !== 0) {
+    throw fail("DFU_PACKAGE", "A bootloader image must be whole 32-bit words.");
+  }
   if (pkg.dat.length < 12) throw fail("DFU_PACKAGE", "The init packet is too short.");
 
   const rd = new FrameReader(io);
@@ -279,11 +303,7 @@ export async function dfuSend(
   ctx.progress({ step: "Starting update", done: 0, total });
   checkAbort();
   state = "interrupted"; // from the first START byte the bootloader may erase the application
-  await send(
-    concat(le32(DFU_START_PACKET, DFU_UPDATE_MODE_APP, 0, 0, total)),
-    t.startAckTimeoutMs,
-    "START",
-  );
+  await send(startPayload(kind, total), t.startAckTimeoutMs, "START");
   await pause(eraseWaitMs(total, t));
 
   checkAbort();

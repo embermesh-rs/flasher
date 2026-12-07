@@ -171,7 +171,8 @@ describe("nRF52 flash", () => {
     r.fb.requests = [];
     r.confirms.length = 0;
     r.bodies.length = 0;
-    // A new connection: no device id until maint runs, so the backup is found by its app.bin.
+    // A new connection: no device id until maint runs, so the backup is found by its app.bin,
+    // and maint INFO must then prove it is this node's before the install.
     const d2 = r.driver();
     await flash(d2, { image, role: null, keepData: true }, r.session, r.ctx().ctx);
     expect(r.confirms.map((c) => c.title)).toEqual([
@@ -181,11 +182,11 @@ describe("nRF52 flash", () => {
     ]);
     // W_IDENTITY_AT_RISK is shown in the confirm, not refused.
     expect(r.bodies[1]).toContain("may erase, reformat or misread the data");
-    expect(r.dfuNames()).toEqual(["app"]);
-    expect(r.fb.requests).toEqual([]);
+    expect(r.dfuNames()).toEqual(["maint", "app"]);
+    expect(r.fb.requests.map((q) => q.cmd)).toEqual([1, 5]); // INFO, TO_BOOTLOADER
     expect(r.regions()).toEqual(before);
-    expect(d2.deviceId).toBeNull();
-    const sent = r.fb.dfus[0]?.bin ?? new Uint8Array(0);
+    expect(d2.deviceId).toBe("0123456789ABCDEF");
+    const sent = r.fb.dfus[1]?.bin ?? new Uint8Array(0);
     expect(sent.subarray(0, 8192)).toEqual(
       Uint8Array.from({ length: 8192 }, (_, i) => (i * 3 + 1) & 0xff),
     );
@@ -400,7 +401,18 @@ describe("nRF52 OTAFIX update", () => {
 
   it("start fresh with an app: the data stays blank and the app goes on", async () => {
     const r = await rig();
-    await otafixUpdate(r.driver(), otafixReq(r, { after: "fresh" }), r.session, r.ctx().ctx);
+    const saved: string[] = [];
+    const save = (n: string): Promise<void> => {
+      saved.push(n);
+      return Promise.resolve();
+    };
+    await otafixUpdate(
+      r.driver(),
+      otafixReq(r, { after: "fresh", passphrase: PASS, save }),
+      r.session,
+      r.ctx().ctx,
+    );
+    expect(saved).toHaveLength(1);
     expect(r.dfuNames()).toEqual(["maint", "updater", "wipe", "maint", "release-app"]);
     for (const reg of r.fb.regions.values()) expect(blank(reg)).toBe(true);
     expect(writes(r)).toEqual([]);
@@ -411,7 +423,12 @@ describe("nRF52 OTAFIX update", () => {
     const r = await rig();
     await otafixUpdate(
       r.driver(),
-      otafixReq(r, { after: "fresh", install: null }),
+      otafixReq(r, {
+        after: "fresh",
+        install: null,
+        passphrase: PASS,
+        save: () => Promise.resolve(),
+      }),
       r.session,
       r.ctx().ctx,
     );
@@ -535,6 +552,16 @@ describe("nRF52 journal and resume", () => {
     });
     r.fb.dfuSilentAfterData = null;
     r.fb.doubleTap();
+    // The drive is read again and its half-written app proves nothing: back up first.
+    const again = await failure(
+      flash(d, { image: r.images.app, role: "companion", keepData: true }, r.session, r.ctx().ctx),
+    );
+    expect(again.code).toBe("E_NO_BACKUP");
+    const t = r.ctx();
+    const { backup } = await import("../../src/ops/backup");
+    await backup(d, { passphrase: PASS, save: () => Promise.resolve() }, r.session, t.ctx);
+    // The half-written app is never put back: the node stays in maint until the install.
+    expect(t.logs.some((l) => l.text.includes("no app to put back"))).toBe(true);
     await flash(
       d,
       { image: r.images.app, role: "companion", keepData: true },

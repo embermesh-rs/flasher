@@ -3,7 +3,7 @@
 // (APPROTECT), so its FICR id is unreadable until ERASEALL has run; then the id is read again and
 // compared with the backup's before anything is written.
 import type { DeviceDriver, RunCtx } from "../drivers/types";
-import { OpError, Run, ask, begin, isEsp, isNrf54, verifyWritten } from "./common";
+import { OpError, Run, ask, begin, isEsp, isNrf54 } from "./common";
 import { openBackup } from "./restore";
 import type { RecoverRequest, Session } from "./types";
 
@@ -74,10 +74,11 @@ export async function recover(
           );
         }
       }
+      // The chip was just erased: no need to read it before writing. No separate full re-read
+      // after: writeData reads back what it wrote and compares (ESP: SHA-256 of the read-back,
+      // nRF54: each written sector), and the sectors it skips are erased, as the image has them.
       run.step("write", true);
-      await d.writeData(writes, ctx);
-      run.step("verify", true);
-      await verifyWritten(d, writes, ctx);
+      await d.writeData(writes, ctx, { skipPreRead: true });
       run.step("reset", false);
       await d.reset(ctx);
     });

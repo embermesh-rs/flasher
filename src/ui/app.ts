@@ -13,7 +13,7 @@ import type { DeviceDriver, Identity } from "../drivers/types";
 import { RELEASE_TAGS } from "../generated/releases";
 import { isNrf } from "../ops/common";
 import { opsDeps } from "../ops/deps";
-import { compareVersions, otafixRefusal } from "../ops/otafix";
+import { otafixVerdict } from "../ops/otafix-rules";
 import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
@@ -260,24 +260,27 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     if (conn === null) return withRel;
     const out: UiBoard = {
       ...withRel,
-      deviceId: conn.identity.deviceId ?? (isNrf(conn.driver) ? (conn.driver.deviceId ?? "") : ""),
+      // nRF52: the driver's id, dropped whenever the drive is read again (a board swapped while
+      // connected must not keep the old one); identify gave none.
+      deviceId: isNrf(conn.driver) ? (conn.driver.deviceId ?? "") : (conn.identity.deviceId ?? ""),
       firmware: FIRMWARE_LABEL[conn.identity.firmware],
     };
     // nRF52: the bootloader as INFO_UF2.TXT showed it, against the release's OTAFIX pin.
     const info = isNrf(conn.driver) ? conn.driver.bootInfo : null;
-    if (info !== null) {
+    const infoText = isNrf(conn.driver) ? conn.driver.bootInfoText : null;
+    if (info !== null && infoText !== null) {
       out.bootloader = info.version;
       // A board may have one package per bootloader Board-ID: take the one for this drive.
       const entry = release ? otafixFor(release.manifest.files, base.id, info.boardId) : null;
       const pin = entry?.bootloader ?? null;
-      const bi = em.boards().find((b) => b.name === base.id);
       if (entry !== null && pin !== null) {
-        const order = compareVersions(info.version, pin.version);
-        const current = info.boardId === pin.boardId && order !== null && order >= 0;
+        // em-web decides (otafixCheck): E_OTAFIX_NOT_NEWER means it is already there.
+        const v = otafixVerdict(base.id, infoText, pin);
+        const current = !v.ok && v.current;
         out.otafixImage = entry.path;
         out.otafixPin = pin;
         out.otafix = current ? "current" : "stock";
-        out.otafixBlock = current || bi === undefined ? null : otafixRefusal(bi, info, pin);
+        out.otafixBlock = v.ok || current ? null : v.why;
       } else if (withRel.otafixPin) {
         out.otafix = "na";
         out.otafixBlock = `This release has no OTAFIX package for a bootloader with Board-ID ${info.boardId}.`;
@@ -453,7 +456,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       );
       const device = parsed.meta.device;
       const nrfDriver = conn !== null && isNrf(conn.driver) ? conn.driver : null;
-      const mine = conn?.identity.deviceId ?? nrfDriver?.deviceId ?? null;
+      const mine = nrfDriver !== null ? nrfDriver.deviceId : (conn?.identity.deviceId ?? null);
       // nRF52 learns its id when the maint tool starts; the restore checks it then, before writing.
       // A locked nRF54L15 gives no id either: Recover checks it after the chip erase.
       const locked54 = conn?.driver.board.chip === "nRF54L15" && mine === null;

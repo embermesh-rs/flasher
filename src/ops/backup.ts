@@ -4,7 +4,18 @@
 // is cross-checked against CURRENT.UF2; the app goes back last, from the app.bin on the drive.
 import { PLAINTEXT_WARNING } from "../backup/archive";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
-import { Run, ask, begin, isNrf, isNrf54, leaveNrf, saveBackup, takeBackup } from "./common";
+import { messageOf } from "../drivers/util";
+import {
+  Run,
+  ask,
+  begin,
+  cleanupCtx,
+  isNrf,
+  isNrf54,
+  leaveNrf,
+  saveBackup,
+  takeBackup,
+} from "./common";
 import type { BackupRequest, Session, SessionBackup } from "./types";
 
 export async function backup(
@@ -29,23 +40,29 @@ export async function backup(
   const nrf = isNrf(d);
   return run.exec(async () => {
     run.step("read", false);
-    const b = await (async () => {
-      try {
-        const taken = await takeBackup(d, id, s, ctx);
-        run.step("save", false);
-        await saveBackup(taken, r.passphrase, r.save, id.source, ctx);
-        return taken;
-      } catch (e) {
-        // maint may hold the app area: put the app back before reporting.
-        if (nrf) await leaveNrf(d, ctx);
-        throw e;
-      }
-    })();
+    // takeBackup puts the app back itself when the read fails; only the save is covered here.
+    const b = await takeBackup(d, id, s, ctx);
+    try {
+      run.step("save", false);
+      await saveBackup(b, r.passphrase, r.save, id.source, ctx);
+    } catch (e) {
+      // maint may hold the app area: put the app back before reporting.
+      if (nrf) await leaveNrf(d, ctx);
+      throw e;
+    }
     if (nrf) {
-      // Not a stop point: a Stop here would leave the node in the maint tool.
+      // Not a stop point (a Stop here would leave the node in the maint tool): a context of its
+      // own. The backup is done and saved, so a put-back that fails is reported, not raised.
       run.step("put app back", false);
       run.wrote = true;
-      await d.reset(ctx);
+      try {
+        await d.reset(cleanupCtx(ctx));
+      } catch (e) {
+        ctx.log(
+          "warn",
+          `The backup is saved, but the app could not be put back: ${messageOf(e)} The node is still in the maint tool; reconnect it and install firmware (or restore this backup) to finish.`,
+        );
+      }
     }
     if (isNrf54(d)) {
       // The reads halted the core; let the node run again. The backup is done and saved, so a
@@ -54,7 +71,10 @@ export async function backup(
       try {
         await d.reset(ctx);
       } catch (e) {
-        ctx.log("warn", `The backup is saved, but the node could not be restarted: ${String(e)}`);
+        ctx.log(
+          "warn",
+          `The backup is saved, but the node could not be restarted: ${messageOf(e)}`,
+        );
       }
     }
     return b;

@@ -4,7 +4,7 @@ import type { ArchiveCodec } from "../backup/archive";
 import type { EnvelopeOptions } from "../backup/envelope";
 import { OTA_PUBKEY_HEX } from "../config/keys";
 import * as realEm from "../wasm/em";
-import type { EspReleaseLayout, OtaInfo, Verdict } from "../wasm/types";
+import type { EspReleaseLayout, OtafixPlan, OtaInfo, Verdict } from "../wasm/types";
 
 /** The slice of em-web the operations call. `initEm()` must have resolved before an op runs. */
 export interface OpsEm extends ArchiveCodec {
@@ -12,6 +12,8 @@ export interface OpsEm extends ArchiveCodec {
   espReleaseLayout(board: string, merged: Uint8Array): EspReleaseLayout;
   verifyOta(pkg: Uint8Array, board: string, role: string, otaPubkey: Uint8Array): OtaInfo;
   checkForeign(board: string, image: Uint8Array, espTable?: Uint8Array): Verdict;
+  otafixCheck(board: string, infoText: string, pinnedJson: string): OtafixPlan;
+  otafixAfterCheck(infoText: string, pinnedJson: string): void;
 }
 
 export interface OpsDeps {

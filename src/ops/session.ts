@@ -18,9 +18,17 @@ function isOp(x: unknown): x is JournalOp {
 export class MemorySession implements Session {
   backups: SessionBackup[] = [];
 
-  /** Add (or replace the entry for the same board and device). */
+  /**
+   * Add. An older entry of the same board and device is dropped (and zeroed) only once it was
+   * saved to a file; an unsaved one may be the only copy, so it stays (ops/common.ts addBackup).
+   */
   add(b: SessionBackup): void {
-    this.backups = this.backups.filter((x) => !(x.board === b.board && x.deviceId === b.deviceId));
+    this.backups = this.backups.filter((x) => {
+      if (x === b) return false;
+      const replaced = x.board === b.board && x.deviceId === b.deviceId && x.savedSha256 !== null;
+      if (replaced) for (const f of x.files.values()) f.fill(0);
+      return !replaced;
+    });
     this.backups.push(b);
   }
 
@@ -54,13 +62,8 @@ export function makeBackup(
   return { board, deviceId, files, savedSha256: null };
 }
 
-/** Hex SHA-256 of a byte string. */
-export async function sha256Hex(b: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(new ArrayBuffer(b.length));
-  copy.set(b);
-  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", copy));
-  return Array.from(d, (x) => x.toString(16).padStart(2, "0")).join("");
-}
+/** Hex SHA-256 of a byte string (the drivers' helper, re-exported for the operations). */
+export { sha256Hex } from "../drivers/util";
 
 function store(s?: Storage): Storage | null {
   if (s) return s;

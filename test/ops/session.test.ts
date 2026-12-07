@@ -42,10 +42,16 @@ describe("session", () => {
     expect(s.current("b", null)).toBe(b);
     expect(s.current("b", "C")).toBeNull();
     expect(s.current("x", null)).toBeNull();
+    // An unsaved older backup of A stays (it may be the only copy); a saved one is replaced.
     const a2 = makeBackup("b", "A", new Map());
     s.add(a2);
-    expect(s.backups).toHaveLength(2);
+    expect(s.backups).toHaveLength(3);
     expect(s.current("b", "A")).toBe(a2);
+    a2.savedSha256 = "f".repeat(64);
+    const a3 = makeBackup("b", "A", new Map());
+    s.add(a3);
+    expect(s.backups).toEqual([a, b, a3]);
+    expect(a.files.get("lfs.bin")).toEqual(new Uint8Array([1]));
   });
 
   it("clear zeroes buffers and empties", () => {

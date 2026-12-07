@@ -1,19 +1,16 @@
-// The pure parts of the OTAFIX update and the UF2 window of the bond cross-check.
+// The OTAFIX update rules (em-web's otafixCheck/otafixAfterCheck through ops/otafix-rules) and
+// the manifest's otafix entries.
 import { describe, expect, it, vi } from "vitest";
 import { otafixAccepts, otafixFor } from "../../src/catalog/policy";
 import type { ManifestFile, OtafixBootloader } from "../../src/catalog/types";
 import { validateManifest } from "../../src/catalog/manifest";
-import { uf2Window } from "../../src/drivers/nrf52/dfupkg";
-import {
-  compareVersions,
-  otafixRefusal,
-  softdeviceAppBase,
-  versionNumbers,
-} from "../../src/ops/otafix";
-import { currentUf2 } from "../drivers/nrf52/fake-nrf";
+import { otafixNotApplied, otafixVerdict, pinnedJson } from "../../src/ops/otafix-rules";
 import { cfg } from "./keys-mock";
+import { useOps } from "./setup";
 
 vi.mock("../../src/config/keys", async () => (await import("./keys-mock")).mock);
+
+useOps();
 
 const PIN: OtafixBootloader = {
   name: "OTAFIX",
@@ -24,55 +21,50 @@ const PIN: OtafixBootloader = {
   upstreamUrl: "https://example.invalid/u.uf2",
   upstreamSha256: "a".repeat(64),
 };
-const RAK = { name: "rak3401-1w", app: { addr: 0x26000 } };
+const RAK = "rak3401-1w";
 
-describe("versions", () => {
-  it("reads the numbers of the first version token", () => {
-    expect(versionNumbers("UF2 Bootloader 0.9.2-OTAFIX2.3-BP1.4")).toEqual([0, 9, 2, 2, 3, 1, 4]);
-    expect(versionNumbers("UF2 Bootloader 0.6.1")).toEqual([0, 6, 1]);
-    expect(versionNumbers("UF2 Bootloader")).toBeNull();
+const info = (version: string, boardId: string): string =>
+  `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: RAK4631\nBoard-ID: ${boardId}\n`;
+
+describe("otafixVerdict (em-web otafixCheck)", () => {
+  it("accepts an older bootloader with the package's or a replaced stock Board-ID", () => {
+    const v = otafixVerdict(RAK, info("0.6.1", "WisBlock-RAK4631-Board"), PIN);
+    expect(v.ok && v.plan.stock).toBe(true);
+    expect(v.ok && v.plan.appBase).toBe(0x26000);
+    expect(otafixVerdict(RAK, info("0.9.2-OTAFIX2.1", "RAK4631-R"), PIN).ok).toBe(true);
   });
-  it("orders numerically, a prefix being lower", () => {
-    expect(compareVersions("UF2 Bootloader 0.6.1", PIN.version)).toBe(-1);
-    expect(compareVersions("UF2 Bootloader 0.9.2", PIN.version)).toBe(-1);
-    expect(compareVersions("UF2 Bootloader 0.9.10", "0.9.2")).toBe(1);
-    expect(compareVersions(`UF2 Bootloader ${PIN.version}`, PIN.version)).toBe(0);
-    expect(compareVersions("UF2 Bootloader 0.9.2-OTAFIX2.4", PIN.version)).toBe(1);
-    expect(compareVersions("none", PIN.version)).toBeNull();
+  it("says current for the pinned version or newer, and refuses another Board-ID or SoftDevice", () => {
+    const cur = otafixVerdict(RAK, info(PIN.version, "RAK4631-R"), PIN);
+    expect(cur).toMatchObject({ ok: false, current: true, code: "E_OTAFIX_NOT_NEWER" });
+    expect(otafixVerdict(RAK, info("1.0.0", "RAK4631-R"), PIN)).toMatchObject({ current: true });
+    const other = otafixVerdict(RAK, info("0.6.1", "Other"), PIN);
+    expect(other).toMatchObject({ ok: false, current: false, code: "E_OTAFIX_BOARD" });
+    expect(!other.ok && other.why).toMatch(/^The bootloader reports Board-ID Other.*\.$/);
+    expect(
+      otafixVerdict(RAK, info("0.6.1", "RAK4631-R"), { ...PIN, softdevice: "S140 7.3.0" }),
+    ).toMatchObject({ code: "E_OTAFIX_SD" });
   });
-  it("maps a SoftDevice to its app base", () => {
-    expect(softdeviceAppBase("S140 6.1.1")).toBe(0x26000);
-    expect(softdeviceAppBase("S140 7.3.0")).toBe(0x27000);
-    expect(softdeviceAppBase("S132 6.1.1")).toBeNull();
+  it("accepts an unreadable version only from a known stock Board-ID", () => {
+    const text = (id: string): string => `UF2 Bootloader\nModel: RAK4631\nBoard-ID: ${id}\n`;
+    expect(otafixVerdict(RAK, text("WisBlock-RAK4631-Board"), PIN).ok).toBe(true);
+    expect(otafixVerdict(RAK, text("RAK4631-R"), PIN).ok).toBe(false);
+  });
+  it("hands em-web only the pinned fields", () => {
+    expect(JSON.parse(pinnedJson(PIN))).toEqual({
+      name: PIN.name,
+      version: PIN.version,
+      boardId: PIN.boardId,
+      replacesBoardIds: PIN.replacesBoardIds,
+      softdevice: PIN.softdevice,
+    });
   });
 });
 
-describe("otafixRefusal", () => {
-  const info = (version: string, boardId: string) => ({ version, model: "m", boardId });
-  it("accepts an older bootloader with the package's or a replaced stock Board-ID", () => {
-    expect(
-      otafixRefusal(RAK, info("UF2 Bootloader 0.6.1", "WisBlock-RAK4631-Board"), PIN),
-    ).toBeNull();
-    expect(otafixRefusal(RAK, info("UF2 Bootloader 0.9.2-OTAFIX2.1", "RAK4631-R"), PIN)).toBeNull();
-  });
-  it("refuses another Board-ID, equal or newer versions, and a SoftDevice mismatch", () => {
-    expect(otafixRefusal(RAK, info("UF2 Bootloader 0.6.1", "Other"), PIN)).toContain("Board-ID");
-    expect(otafixRefusal(RAK, info(`UF2 Bootloader ${PIN.version}`, "RAK4631-R"), PIN)).toContain(
-      "already",
-    );
-    expect(otafixRefusal(RAK, info("UF2 Bootloader 1.0.0", "RAK4631-R"), PIN)).toContain("newer");
-    expect(
-      otafixRefusal(RAK, info("UF2 Bootloader 0.6.1", "RAK4631-R"), {
-        ...PIN,
-        softdevice: "S140 7.3.0",
-      }),
-    ).toContain("SoftDevice");
-  });
-  it("accepts an unreadable version only from a known stock Board-ID", () => {
-    expect(otafixRefusal(RAK, info("UF2 Bootloader", "WisBlock-RAK4631-Board"), PIN)).toBeNull();
-    expect(otafixRefusal(RAK, info("UF2 Bootloader", "RAK4631-R"), PIN)).toContain(
-      "cannot be compared",
-    );
+describe("otafixNotApplied (em-web otafixAfterCheck)", () => {
+  it("is null once INFO_UF2.TXT shows the pinned version and Board-ID", () => {
+    expect(otafixNotApplied(info(PIN.version, PIN.boardId), PIN)).toBeNull();
+    expect(otafixNotApplied(info("0.6.1", PIN.boardId), PIN)).toMatch(/not applied/);
+    expect(otafixNotApplied(info(PIN.version, "Other"), PIN)).not.toBeNull();
   });
 });
 
@@ -95,19 +87,6 @@ describe("otafixFor", () => {
     expect(otafixFor(files, "xiao-nrf52840", "XIAO-OTAFIX")).toBe(plain);
     expect(otafixFor(files, "xiao-nrf52840", "Other")).toBeNull();
     expect(otafixAccepts({ ...plain, bootloader: undefined }, "XIAO-OTAFIX")).toBe(false);
-  });
-});
-
-describe("uf2Window", () => {
-  const data = Uint8Array.from({ length: 4096 }, (_, i) => i & 0xff);
-  const uf2 = currentUf2(data, 0x10000);
-  it("cuts a window out of the blocks that cover it", () => {
-    expect(uf2Window(uf2, 0x10100, 0x300)).toEqual(data.subarray(0x100, 0x400));
-  });
-  it("gives null for a window not fully covered, or a file that is not UF2 blocks", () => {
-    expect(uf2Window(uf2, 0x10f00, 0x200)).toBeNull();
-    expect(uf2Window(uf2.subarray(0, 100), 0x10000, 16)).toBeNull();
-    expect(uf2Window(uf2, 0x10000, 0)).toBeNull();
   });
 });
 

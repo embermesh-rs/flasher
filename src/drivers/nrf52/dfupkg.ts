@@ -2,6 +2,8 @@
 //
 // The init packet layout and the CRC16 follow adafruit-nrfutil (BSD-3-Clause,
 // github.com/adafruit/Adafruit_nRF52_nrfutil), `nrfutil dfu genpkg` for an application image.
+// A package holds exactly one image: an application, or a bootloader (the OTAFIX updater, packed
+// by embermesh-flasher xtask/src/otafix.rs with manifest key "bootloader").
 import { unzipSync } from "fflate";
 import { DeviceError } from "../types";
 
@@ -14,6 +16,13 @@ const MAX_MANIFEST_BYTES = 16 * 1024;
 const MAX_SD_REQ = 16;
 
 export const NRF52_DEVICE_TYPE = 0x0052;
+/**
+ * The init packet device revision the Adafruit bootloader requires before it takes a SoftDevice
+ * or bootloader image on an nRF52840 ("unlock" value): ADAFRUIT_DEV_REV in src/dfu_init.c of
+ * Adafruit_nRF52_Bootloader and its OTAFIX fork (github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX),
+ * checked when `image_type & (DFU_UPDATE_SD | DFU_UPDATE_BL)`.
+ */
+export const NRF52840_UNLOCK_REV = 52840;
 export const UF2_FAMILY_NRF52840 = 0xada52840;
 
 const UINT16_MAX = 0xffff;
@@ -41,9 +50,14 @@ export function crc16(data: Uint8Array, init = 0xffff): number {
   return crc & 0xffff;
 }
 
+/** The one image kind a package may hold. */
+export type DfuImageKind = "application" | "bootloader";
+
 export interface DfuManifest {
   dfuVersion: number;
-  application: {
+  /** Which manifest key held the image. */
+  kind: DfuImageKind;
+  image: {
     binFile: string;
     datFile: string;
     initPacket: {
@@ -59,6 +73,7 @@ export interface DfuManifest {
 export interface DfuZip {
   bin: Uint8Array;
   dat: Uint8Array;
+  kind: DfuImageKind;
   manifest: DfuManifest;
 }
 
@@ -80,15 +95,18 @@ function uint(o: Record<string, unknown>, key: string, max: number, what: string
   return v;
 }
 
-function fileName(o: Record<string, unknown>, key: string): string {
+function fileName(o: Record<string, unknown>, kind: DfuImageKind, key: string): string {
   const v = o[key];
   if (typeof v !== "string" || !/^[A-Za-z0-9._-]{1,100}$/.test(v) || v.startsWith(".")) {
-    throw bad(`manifest.json: application.${key} is not a plain file name.`);
+    throw bad(`manifest.json: ${kind}.${key} is not a plain file name.`);
   }
   return v;
 }
 
-/** Strictly parse a legacy DFU manifest.json (exactly one application image, nothing else). */
+/**
+ * Strictly parse a legacy DFU manifest.json: exactly one image, under "application" or
+ * "bootloader" (nrfutil's other kinds, softdevice and softdevice_bootloader, are refused).
+ */
 export function parseManifest(text: string): DfuManifest {
   let root: unknown;
   try {
@@ -100,16 +118,19 @@ export function parseManifest(text: string): DfuManifest {
   onlyKeys(root, ["manifest"], "the top level");
   const m = root["manifest"];
   if (!isRecord(m)) throw bad('manifest.json: missing "manifest" object.');
-  onlyKeys(m, ["application", "dfu_version"], "manifest");
+  onlyKeys(m, ["application", "bootloader", "dfu_version"], "manifest");
   const dv = m["dfu_version"];
   if (typeof dv !== "number" || !Number.isFinite(dv)) throw bad("manifest.json: bad dfu_version.");
-  const app = m["application"];
-  if (!isRecord(app)) {
+  const kinds = (["application", "bootloader"] as const).filter((k) => k in m);
+  const kind = kinds[0];
+  if (kinds.length !== 1 || kind === undefined) {
     throw bad(
-      "The package has no application image (or has other image kinds); expected exactly one application.",
+      "The package must hold exactly one image, an application or a bootloader (nothing else).",
     );
   }
-  onlyKeys(app, ["bin_file", "dat_file", "init_packet_data"], "application");
+  const app = m[kind];
+  if (!isRecord(app)) throw bad(`manifest.json: ${kind} must be an object.`);
+  onlyKeys(app, ["bin_file", "dat_file", "init_packet_data"], kind);
   const ip = app["init_packet_data"];
   if (!isRecord(ip)) throw bad("manifest.json: missing init_packet_data.");
   onlyKeys(
@@ -129,9 +150,10 @@ export function parseManifest(text: string): DfuManifest {
   });
   return {
     dfuVersion: dv,
-    application: {
-      binFile: fileName(app, "bin_file"),
-      datFile: fileName(app, "dat_file"),
+    kind,
+    image: {
+      binFile: fileName(app, kind, "bin_file"),
+      datFile: fileName(app, kind, "dat_file"),
       initPacket: {
         applicationVersion: uint(ip, "application_version", UINT32_MAX, "init_packet_data"),
         deviceRevision: uint(ip, "device_revision", UINT16_MAX, "init_packet_data"),
@@ -171,8 +193,11 @@ export function parseInitPacket(dat: Uint8Array): InitPacketFields {
 }
 
 /**
- * Unzip a legacy DFU package (`*-ota.zip`). Exactly three entries are allowed: manifest.json and
- * the application's .bin and .dat. The image CRC16 is checked against the manifest and the .dat.
+ * Unzip a legacy DFU package (`*-ota.zip`, or an OTAFIX `*_update-otafix-*.zip`). Exactly three
+ * entries are allowed: manifest.json and the image's .bin and .dat. The image CRC16 is checked
+ * against the manifest and the .dat, and the .dat must say what manifest.json says (device type,
+ * revision, version, SoftDevice list). A bootloader image must be whole 32-bit words (the
+ * bootloader refuses others) and carry the unlock revision.
  */
 export function readDfuZip(bytes: Uint8Array): DfuZip {
   let files: Record<string, Uint8Array>;
@@ -200,7 +225,7 @@ export function readDfuZip(bytes: Uint8Array): DfuZip {
     throw bad("manifest.json is not UTF-8.", e);
   }
   const manifest = parseManifest(text);
-  const { binFile, datFile, initPacket } = manifest.application;
+  const { binFile, datFile, initPacket } = manifest.image;
   if (binFile === datFile || binFile === "manifest.json" || datFile === "manifest.json") {
     throw bad("manifest.json names the same file twice.");
   }
@@ -211,14 +236,33 @@ export function readDfuZip(bytes: Uint8Array): DfuZip {
   const dat = files[datFile];
   if (bin === undefined || dat === undefined) throw bad("The DFU package is missing its image.");
   if (bin.length === 0 || bin.length > MAX_BIN_BYTES)
-    throw bad("The application image has an unreasonable size.");
+    throw bad("The image has an unreasonable size.");
   const crc = crc16(bin);
   if (crc !== initPacket.firmwareCrc16)
-    throw bad("The application image does not match the CRC16 in manifest.json.");
+    throw bad("The image does not match the CRC16 in manifest.json.");
   const fields = parseInitPacket(dat);
-  if (fields.crc16 !== crc)
-    throw bad("The application image does not match the CRC16 in its init packet.");
-  return { bin, dat, manifest };
+  if (fields.crc16 !== crc) throw bad("The image does not match the CRC16 in its init packet.");
+  if (
+    fields.deviceType !== initPacket.deviceType ||
+    fields.deviceRev !== initPacket.deviceRevision ||
+    fields.appVersion !== initPacket.applicationVersion ||
+    !sameList(fields.sdReq, initPacket.softdeviceReq)
+  ) {
+    throw bad("The init packet (.dat) differs from what manifest.json says.");
+  }
+  if (manifest.kind === "bootloader") {
+    if (bin.length % 4 !== 0) throw bad("The bootloader image is not whole 32-bit words.");
+    if (fields.deviceRev !== NRF52840_UNLOCK_REV) {
+      throw bad(
+        `The bootloader package's device revision is ${String(fields.deviceRev)}, not the nRF52840 unlock value ${String(NRF52840_UNLOCK_REV)}.`,
+      );
+    }
+  }
+  return { bin, dat, kind: manifest.kind, manifest };
+}
+
+function sameList(a: readonly number[], b: readonly number[]): boolean {
+  return a.length === b.length && a.every((x, i) => b[i] === x);
 }
 
 export interface InitPacketInput {
@@ -343,83 +387,4 @@ export function uf2ToBin(uf2: Uint8Array, appBase: number, o: Uf2Options = {}): 
     out.set(uf2.subarray(at + 32, at + 32 + len), off);
   }
   return out;
-}
-
-/**
- * The bytes of `[addr, addr + len)` as a UF2 file holds them (the bootloader's CURRENT.UF2), or
- * null when some byte of the window is in no block. Blocks for another family or not for main
- * flash are skipped; a file that is not whole UF2 blocks gives null.
- */
-export function uf2Window(
-  uf2: Uint8Array,
-  addr: number,
-  len: number,
-  family = UF2_FAMILY_NRF52840,
-): Uint8Array | null {
-  if (len <= 0 || uf2.length === 0 || uf2.length % UF2_BLOCK !== 0) return null;
-  const v = new DataView(uf2.buffer, uf2.byteOffset, uf2.byteLength);
-  const out = new Uint8Array(len).fill(0xff);
-  const covered = new Uint8Array(len);
-  for (let at = 0; at < uf2.length; at += UF2_BLOCK) {
-    if (
-      v.getUint32(at, true) !== UF2_MAGIC0 ||
-      v.getUint32(at + 4, true) !== UF2_MAGIC1 ||
-      v.getUint32(at + 508, true) !== UF2_MAGIC_END
-    ) {
-      continue;
-    }
-    const flags = v.getUint32(at + 8, true);
-    if ((flags & UF2_FLAG_NOT_MAIN) !== 0) continue;
-    if ((flags & UF2_FLAG_FAMILY) !== 0 && v.getUint32(at + 28, true) !== family) continue;
-    const blockAddr = v.getUint32(at + 12, true);
-    const blockLen = v.getUint32(at + 16, true);
-    if (blockLen === 0 || blockLen > UF2_MAX_PAYLOAD) continue;
-    const from = Math.max(blockAddr, addr);
-    const to = Math.min(blockAddr + blockLen, addr + len);
-    if (from >= to) continue;
-    out.set(uf2.subarray(at + 32 + (from - blockAddr), at + 32 + (to - blockAddr)), from - addr);
-    covered.fill(1, from - addr, to - addr);
-  }
-  if (covered.includes(0)) {
-    out.fill(0);
-    return null;
-  }
-  return out;
-}
-
-/**
- * `uf2Window` for the bootloader drive's CURRENT.UF2. The bootloader stamps every block with its
- * own board family (the Heltec T1's 0.9.0 writes 0x239a0071, not 0xADA52840), so the family is
- * not checked against nRF52840; it only has to be the same on every block. This is the rule of
- * em-backup's `uf2::app_from_current` ("CURRENT.UF2 mixes block families": a block without the
- * family flag counts as family 0) and `uf2::parse` (whole 512-byte blocks, good magic, plain
- * main-flash data blocks, numbering that agrees with the block count). Null when the file breaks
- * the rule, or the window is not fully covered. Not for UF2 files the user supplies to flash:
- * those go through `uf2ToBin`, which keeps the strict family check.
- */
-export function currentUf2Window(uf2: Uint8Array, addr: number, len: number): Uint8Array | null {
-  if (uf2.length === 0 || uf2.length % UF2_BLOCK !== 0) return null;
-  const n = uf2.length / UF2_BLOCK;
-  const v = new DataView(uf2.buffer, uf2.byteOffset, uf2.byteLength);
-  let family = 0;
-  for (let b = 0; b < n; b++) {
-    const at = b * UF2_BLOCK;
-    if (
-      v.getUint32(at, true) !== UF2_MAGIC0 ||
-      v.getUint32(at + 4, true) !== UF2_MAGIC1 ||
-      v.getUint32(at + 508, true) !== UF2_MAGIC_END
-    ) {
-      return null;
-    }
-    const flags = v.getUint32(at + 8, true);
-    if ((flags & UF2_FLAG_NOT_MAIN) !== 0) return null;
-    const size = v.getUint32(at + 16, true);
-    if (size === 0 || size > UF2_MAX_PAYLOAD) return null;
-    if (v.getUint32(at + 20, true) !== b || v.getUint32(at + 24, true) !== n) return null;
-    const f = (flags & UF2_FLAG_FAMILY) !== 0 ? v.getUint32(at + 28, true) : 0;
-    if (b === 0) family = f;
-    else if (f !== family) return null;
-  }
-  // uf2Window skips blocks of another family and accepts unflagged ones, so one family it is.
-  return uf2Window(uf2, addr, len, family);
 }

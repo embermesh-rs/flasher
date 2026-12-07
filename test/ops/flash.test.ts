@@ -325,6 +325,61 @@ describe("flash, local image", () => {
     expect(d.installed).toHaveLength(1);
   });
 
+  it("refuses a plan that writes into the data at once: no backup asked for, nothing read", async () => {
+    const d = oursFlash();
+    const t = makeCtx();
+    const e = await flash(
+      d,
+      { image: localImage("vendor-full.bin", foreignMerged(), true), role: null, keepData: true },
+      newSession(), // no backup yet: the plan refusal still comes first
+      t.ctx,
+    ).catch((x: unknown) => x);
+    expect(e).toMatchObject({ code: "E_PLAN_OVERWRITES_DATA" });
+    expect(d.reads).toBe(0);
+    expect(d.calls).toEqual(["identify"]);
+    expect(t.ui.titles()).toEqual(["Install firmware"]);
+  });
+
+  it("asks for the backup only after the plan checks pass, and before the file's confirms", async () => {
+    const d = oursFlash();
+    const t = makeCtx();
+    const e = await flash(
+      d,
+      { image: localImage("vendor-full.bin", foreignMerged(), true), role: null, keepData: false },
+      newSession(),
+      t.ctx,
+    ).catch((x: unknown) => x);
+    expect(e).toMatchObject({ code: "E_NO_BACKUP" });
+    expect(d.reads).toBe(0);
+    expect(t.ui.titles()).toEqual(["Install firmware"]);
+  });
+
+  it("Start fresh keeps what a foreign plan writes into a data window and blanks the rest", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    const image = foreignMerged();
+    image.fill(0x5a, LFS.addr, LFS.addr + 0x1000); // the vendor's filesystem reaches into /lfs
+    await flash(
+      d,
+      { image: localImage("vendor-full.bin", image, true), role: null, keepData: false },
+      s,
+      makeCtx().ctx,
+    );
+    const lfs = d.flash.subarray(LFS.addr, LFS.addr + LFS.len);
+    expect(lfs.subarray(0, 0x1000).every((b) => b === 0x5a)).toBe(true);
+    expect(lfs.subarray(0x1000).every((b) => b === 0xff)).toBe(true);
+    expect(d.flash.subarray(BONDS.addr, BONDS.addr + BONDS.len).every((b) => b === 0xff)).toBe(
+      true,
+    );
+    // Both windows are inside the plan: written as "blank but the plan's bytes", not erased.
+    expect(d.calls.slice(d.calls.lastIndexOf("identify"))).toEqual([
+      "identify",
+      "install",
+      "writeData",
+      "reset",
+    ]);
+  });
+
   it("refuses a file the rules refuse", async () => {
     const d = oursFlash();
     const s = await withBackup(d);
