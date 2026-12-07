@@ -50,7 +50,7 @@ import {
   type RunCtx,
 } from "../types";
 import { DFU_BAUD, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
-import { makeInitPacket, readDfuZip, uf2Window } from "./dfupkg";
+import { currentUf2Window, makeInitPacket, readDfuZip } from "./dfupkg";
 import {
   MAINT_BAUD,
   MaintClient,
@@ -706,7 +706,7 @@ export class Nrf52 implements DeviceDriver {
           "CURRENT.UF2",
         );
         const bf = this.board.backupFiles.find((f) => f.name === "bond.bin");
-        if (bf !== undefined) bond = uf2Window(drive.currentUf2, bf.addr, bf.size);
+        if (bf !== undefined) bond = currentUf2Window(drive.currentUf2, bf.addr, bf.size);
       } finally {
         drive.currentUf2.fill(0);
       }
