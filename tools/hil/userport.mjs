@@ -8,8 +8,9 @@
  *   drive?: (() => Promise<{ infoUf2: string; currentUf2: Uint8Array }>) | null }} o
  *   `yes`: case-insensitive substrings of prompt titles to accept; "*" accepts every prompt.
  *   `drive`: reads the board's bootloader drive (nRF52); absent for ESP32-S3.
+ *   `usb`: the bench navigator.usb (usb.mjs, nRF54L15); its chooser offers only the one probe.
  */
-export function makeUserPort({ yes, log, serial, drive = null }) {
+export function makeUserPort({ yes, log, serial, drive = null, usb = null }) {
   const prompts = [];
   const accepts = (title) => yes.some((y) => y === "*" || title.toLowerCase().includes(y.toLowerCase()));
   return {
@@ -33,6 +34,13 @@ export function makeUserPort({ yes, log, serial, drive = null }) {
       log(`PICKER port "${purpose}" filters=[${f.join(",")}]`);
       prompts.push({ kind: "pickPort", title: purpose, answer: true });
       return serial.requestPort({ filters });
+    },
+    async pickUsbDevice({ purpose, filters }) {
+      const f = filters.map((x) => `${x.vendorId?.toString(16) ?? "*"}:${x.productId?.toString(16) ?? "*"}`);
+      log(`PICKER usb "${purpose}" filters=[${f.join(",")}]`);
+      prompts.push({ kind: "pickUsbDevice", title: purpose, answer: usb !== null });
+      if (usb === null) throw new Error("pickUsbDevice is not available on the bench for this board");
+      return usb.requestDevice({ filters });
     },
     async pickDrive({ purpose }) {
       prompts.push({ kind: "pickDrive", title: purpose, answer: drive !== null });
