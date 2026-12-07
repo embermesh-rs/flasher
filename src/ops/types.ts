@@ -1,0 +1,65 @@
+// Operations contract (FLASHER-DESIGN.md, "Operations"). Implementations live in src/ops/*.ts.
+import type { ManifestFile } from "../catalog/types";
+import type { DeviceDriver, RunCtx } from "../drivers/types";
+import type { BackupFileName } from "../wasm/types";
+
+export type ImageSource =
+  | { verified: true; entry: ManifestFile; bytes: Uint8Array }
+  | { verified: false; name: string; bytes: Uint8Array; acknowledged: true };
+export interface SessionBackup {
+  board: string;
+  deviceId: string;
+  files: Map<BackupFileName, Uint8Array>;
+  savedSha256: string | null;
+}
+export interface Session {
+  backups: SessionBackup[];
+  current(board: string, deviceId: string | null): SessionBackup | null;
+}
+
+export type FlashRequest = { image: ImageSource; role: string | null; keepData: boolean };
+export type BackupRequest = {
+  passphrase: string | null;
+  save: (name: string, bytes: Uint8Array) => Promise<void>;
+};
+export type RestoreRequest = {
+  archive: Uint8Array;
+  passphrase: string | null;
+  mode: "full" | "data-only";
+  app: "backup" | "keep" | ImageSource;
+  cloneIdentity: boolean;
+};
+export type EraseRequest = { files: BackupFileName[] };
+export type RecoverRequest = { archive: Uint8Array; passphrase: string | null };
+export type OtafixRequest = {
+  updater: ImageSource;
+  after: "restore" | "fresh";
+  install: ImageSource | null;
+};
+
+export type FlashOp = (d: DeviceDriver, r: FlashRequest, s: Session, ctx: RunCtx) => Promise<void>;
+export type BackupOp = (
+  d: DeviceDriver,
+  r: BackupRequest,
+  s: Session,
+  ctx: RunCtx,
+) => Promise<SessionBackup>;
+export type RestoreOp = (
+  d: DeviceDriver,
+  r: RestoreRequest,
+  s: Session,
+  ctx: RunCtx,
+) => Promise<void>;
+export type EraseOp = (d: DeviceDriver, r: EraseRequest, s: Session, ctx: RunCtx) => Promise<void>;
+export type RecoverOp = (
+  d: DeviceDriver,
+  r: RecoverRequest,
+  s: Session,
+  ctx: RunCtx,
+) => Promise<void>;
+export type OtafixUpdateOp = (
+  d: DeviceDriver,
+  r: OtafixRequest,
+  s: Session,
+  ctx: RunCtx,
+) => Promise<void>;
