@@ -7,6 +7,10 @@ import { validateManifest } from "../../src/catalog/manifest";
 import { otafixNotApplied, otafixVerdict, pinnedJson } from "../../src/ops/otafix-rules";
 import { cfg } from "./keys-mock";
 import { useOps } from "./setup";
+import { setOtafixEnabled } from "../../src/catalog/policy";
+
+// OTAFIX is switched off in the shipped site; these tests cover the flow itself.
+setOtafixEnabled(true);
 
 vi.mock("../../src/config/keys", async () => (await import("./keys-mock")).mock);
 
