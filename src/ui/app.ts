@@ -702,7 +702,12 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       updateMap();
       ui.setSteps(board.chip === "nRF52840" ? (tab === "install" ? 3 : 4) : null);
       runPanel.begin(runTitle(tab, board), []);
-      runPanel.log("info", `> ${tab} on ${board.name} (${board.idKind} ${board.deviceId})`);
+      runPanel.log(
+        "info",
+        board.deviceId === ""
+          ? `> ${tab} on ${board.name}`
+          : `> ${tab} on ${board.name} (${board.idKind} ${board.deviceId})`,
+      );
       const ctx = makeRunCtx(runPanel, controller.signal, ui);
       try {
         const out = await runAction(tab, {
