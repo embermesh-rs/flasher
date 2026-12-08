@@ -235,6 +235,9 @@ describe("update-em-web", () => {
     });
     expect(readFileSync(path.join(f.root, "vendor/em-web/em_web.wasm"), "utf8")).toBe("wasm");
     expect(readFileSync(path.join(f.root, "vendor/em-web/VENDOR.md"), "utf8")).toContain(f.tag);
+    expect(readFileSync(path.join(f.root, "vendor/em-web/VENDOR.md"), "utf8")).toContain(
+      `Source commit: ${"a".repeat(40)}`,
+    );
   });
   it("aborts on a bad signature", async () => {
     const f = await makeFixture(key, { withEmWeb: true, signWith: newKey() });

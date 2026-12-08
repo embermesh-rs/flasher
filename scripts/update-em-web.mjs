@@ -3,7 +3,8 @@
 //          [--pubkey-hex HEX[,HEX] --ota-key-hex HEX]
 // Verifies the release like fetch-firmware, then replaces vendor/em-web/ with the files of the
 // manifest's `em-web` entry (tools/em-web.tar.gz, flat archive) and writes VENDOR.md.
-// The result is committed by hand, so the wasm the site runs is a reviewed diff.
+// The result is never pushed to main by a script: the em-web-update workflow opens a pull request
+// (or a person commits it), so the wasm the site runs is a reviewed diff.
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 import path from "node:path";
@@ -14,7 +15,9 @@ import {
   dirSource,
   extractFromTarGz,
   githubSource,
+  isRecord,
   loadVerifiedTag,
+  parseJsonStrict,
   sha256Hex,
 } from "./lib/release.mjs";
 
@@ -66,6 +69,13 @@ export async function updateEmWeb(o) {
     if (!FLAT_NAME.test(n) || /^\.+$/.test(n)) throw new Error(`em-web: bad file name ${n}`);
   }
   const files = extractFromTarGz(archive, new Set(names));
+  // The source commit comes from the signed manifest; it is recorded only if it looks like one.
+  const doc = parseJsonStrict(new TextDecoder("utf-8", { fatal: true }).decode(v.manifestBytes));
+  const commit = isRecord(doc) ? doc["commit"] : undefined;
+  const sourceLine =
+    typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit)
+      ? [`Source commit: ${commit} (embermesh-rs/embermesh)`]
+      : [];
   const dir = path.join(o.root, "vendor/em-web");
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
@@ -80,6 +90,7 @@ export async function updateEmWeb(o) {
       "# em-web (vendored)",
       "",
       `Release tag: ${o.tag}`,
+      ...sourceLine,
       `Archive ${entry.path} sha256: ${entry.sha256}`,
       "",
       "Files:",

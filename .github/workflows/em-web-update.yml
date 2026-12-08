@@ -1,0 +1,117 @@
+name: em-web-update
+# Re-vendors vendor/em-web/ from the signed EmberMesh release and opens a pull request for review.
+# It never commits to main and never merges: the wasm the site runs stays a reviewed diff.
+# Same triggers as firmware-update (the `embermesh-release` dispatch is only a fast start; its
+# payload is never read, and the hourly poll is the safety net).
+#
+# Three jobs, each with only the access it needs:
+#   update  (contents: read)  picks the newest release whose signed manifest has an em-web entry,
+#                             runs scripts/update-em-web.mjs against the pinned keys, and uploads
+#                             vendor/em-web/ as an artifact. A bad signature or hash fails the run.
+#   pr      (contents: write, pull-requests: write)  pushes bot/em-web-<tag> with exactly those files
+#                             and opens or updates the pull request (scripts/open-em-web-pr.sh).
+#   ci      (actions: write)  starts the ci workflow on that branch, because a push or pull request
+#                             made with GITHUB_TOKEN does not start pull_request workflows.
+# The repository setting "Allow GitHub Actions to create and approve pull requests" must be on.
+on:
+  schedule:
+    - cron: "47 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to vendor em-web from (default: the newest release that has it)"
+        required: false
+        type: string
+  repository_dispatch:
+    types: [embermesh-release]
+permissions:
+  contents: read
+concurrency:
+  group: em-web-update
+  cancel-in-progress: false
+jobs:
+  update:
+    name: pick, fetch and verify em-web
+    # Scheduled and repository_dispatch runs are always on the default branch; a manual run elsewhere
+    # must not open pull requests.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.pick.outputs.changed }}
+      tag: ${{ steps.pick.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # The scripts use only node: built-ins and scripts/lib, so there is no npm install.
+      - name: Pick the newest verified release that ships em-web
+        id: pick
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: node scripts/pick-em-web.mjs ${INPUT_TAG:+--tag "$INPUT_TAG"}
+      - name: Vendor em-web from that release against the pinned keys
+        if: steps.pick.outputs.changed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pick.outputs.tag }}
+        run: node scripts/update-em-web.mjs "$TAG"
+      - name: Keep vendor/em-web for the pr job
+        if: steps.pick.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: em-web
+          path: vendor/em-web/
+          retention-days: 1
+          include-hidden-files: false
+
+  pr:
+    name: open or update the em-web pull request
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      pushed: ${{ steps.pr.outputs.pushed }}
+      branch: ${{ steps.pr.outputs.branch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: em-web
+          path: ${{ runner.temp }}/em-web
+      # Checks the artifact and the tag, pushes bot/em-web-<tag>, then creates or edits the PR.
+      - name: Push the branch and open or update the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.update.outputs.tag }}
+          FILES_DIR: ${{ runner.temp }}/em-web
+        run: scripts/open-em-web-pr.sh
+
+  ci:
+    name: start the ci workflow on the branch
+    needs: pr
+    if: needs.pr.outputs.pushed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch ci on bot branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ needs.pr.outputs.branch }}
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
