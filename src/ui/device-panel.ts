@@ -117,7 +117,7 @@ export function renderDevicePanel(
           "p",
           { class: "small-note" },
           board.chip === "nRF52840"
-            ? "Connect only reads which port the node is on and leaves it running. An action then checks the board properly (and restarts it into its bootloader). Nothing is written until you choose an action and confirm it."
+            ? "Connect reads which port the node is on and the firmware version it reports, and leaves it running. An action then checks the board properly (and restarts it into its bootloader). Nothing is written until you choose an action and confirm it."
             : "Connect reads the node and shows what it is running. Nothing is written until you choose an action and confirm it.",
         )
       : null,

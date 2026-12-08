@@ -12,6 +12,7 @@ import { DeviceError, type RunCtx } from "../../src/drivers/types";
 import { PortBroker } from "../../src/transport/serial";
 import type { BoardInfo, TableKind } from "../../src/wasm/types";
 import { FakeSerial, asPort, asSerial, type FakePort } from "../transport/fake-serial";
+import { appDesc, emberTable, otaEntry } from "./esp-fixtures";
 
 const FLASH = 0x40_0000; // 4 MiB
 const MIB = 0x10_0000;
@@ -235,6 +236,74 @@ describe("connect", () => {
     // The next action connects again (and checks the MAC).
     await drv.identify(ctx);
     expect(hw.sessions).toBe(2);
+  });
+
+  it("reads the booted slot's app descriptor before the one reset, and writes nothing", async () => {
+    const { hw, drv, ctx } = setup();
+    hw.flash.set(emberTable(), 0x8000);
+    hw.flash.set(otaEntry(1), 0xd000);
+    hw.flash.set(otaEntry(2), 0xe000); // ota_1 boots
+    hw.flash.set(appDesc("1.19.0.1", "embermesh-repeater"), 0x1e0000 + 0x20);
+    hw.flash.set(appDesc("1.18.0.1", "embermesh-companion"), 0x10000 + 0x20);
+    const id = await drv.connect(ctx);
+    expect(id.version).toEqual({
+      product: "EmberMesh",
+      version: "1.19.0.1",
+      build: "2026-12-07",
+      role: "repeater",
+    });
+    expect(id.facts).toContainEqual({ label: "Firmware", value: "EmberMesh 1.19.0.1 (repeater)" });
+    expect(hw.reads).toEqual([
+      { addr: 0x8000, size: 0x1000 },
+      { addr: 0xd000, size: 32 },
+      { addr: 0xe000, size: 32 },
+      { addr: 0x1e0020, size: 0x70 },
+    ]);
+    expect(hw.writes).toEqual([]);
+    expect(hw.resets).toBe(1);
+  });
+
+  it("says the version was not reported for today's images (cargo defaults)", async () => {
+    const { hw, drv, ctx } = setup();
+    hw.flash.set(emberTable(), 0x8000);
+    hw.flash.set(appDesc("0.1.0", "fw-esp"), 0x10020);
+    const id = await drv.connect(ctx);
+    expect(id.version).toBeNull();
+    expect(id.facts).toContainEqual({
+      label: "Firmware",
+      value: "EmberMesh, version not reported",
+    });
+    expect(hw.resets).toBe(1);
+  });
+
+  it("a failed descriptor read is not a failed Connect", async () => {
+    const { hw, drv, ctx } = setup();
+    hw.flash.set(emberTable(), 0x8000);
+    const read = hw.factory;
+    hw.factory = async (port) => {
+      const s = await read(port);
+      const inner = s.loader.readFlash.bind(s.loader);
+      s.loader.readFlash = (addr, size, cb) =>
+        addr === 0x8000 ? inner(addr, size, cb) : Promise.reject(new Error("timeout"));
+      return s;
+    };
+    const id = await drv.connect(ctx);
+    expect(id.version).toBeNull();
+    expect(id.firmware).toBe("embermesh");
+    expect(hw.resets).toBe(1);
+  });
+
+  it("names blank and foreign firmware without reading a descriptor of a blank chip", async () => {
+    const b = setup({ kind: "blank" });
+    const blank = await b.drv.connect(b.ctx);
+    expect(blank.facts).toContainEqual({ label: "Firmware", value: "Nothing installed (blank)" });
+    expect(b.hw.reads).toEqual([{ addr: 0x8000, size: 0x1000 }]);
+    const f = setup({ kind: "foreign", why: "no ota" });
+    const foreign = await f.drv.connect(f.ctx);
+    expect(foreign.facts).toContainEqual({
+      label: "Firmware",
+      value: "Other firmware (not EmberMesh)",
+    });
   });
 });
 

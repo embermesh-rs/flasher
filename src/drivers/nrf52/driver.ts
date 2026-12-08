@@ -53,6 +53,8 @@ import {
   type WriteOptions,
 } from "../types";
 import { emCode, isAborted, messageOf, restate, sha256Hex } from "../util";
+import { firmwareText } from "../node-version";
+import { queryAppVersion, type AppQueryOptions } from "./app-query";
 import { DFU_BAUD, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
 import { NRF52840_UNLOCK_REV, makeInitPacket, parseInitPacket, readDfuZip } from "./dfupkg";
 import { bluetoothDfuText, doublePressText, lowerFirst as lower } from "./hints";
@@ -105,6 +107,8 @@ export interface Nrf52Options {
    * 30000 ms. Boards without external flash use `portGraceMs`.
    */
   wipeWaitMs?: number;
+  /** Timing of the version query at Connect (app-query.ts); `false` skips it. */
+  versionQuery?: Pick<AppQueryOptions, "budgetMs" | "quietMs"> | false;
 }
 
 /** Said while the wipe tool erases a board's external flash (a press then would spoil it). */
@@ -148,6 +152,7 @@ export class Nrf52 implements DeviceDriver {
   readonly #copyMs: number;
   readonly #tapMs: number;
   readonly #wipeMs: number;
+  readonly #versionQuery: Pick<AppQueryOptions, "budgetMs" | "quietMs"> | false;
 
   #mode: Mode = "unknown";
   /** A DFU failed after START; cleared by the next DFU that completes. */
@@ -209,6 +214,7 @@ export class Nrf52 implements DeviceDriver {
     this.#copyMs = o.bootloaderCopyMs ?? 5000;
     this.#tapMs = o.doubleTapMs ?? 8000;
     this.#wipeMs = o.wipeWaitMs ?? 30000;
+    this.#versionQuery = o.versionQuery ?? {};
   }
 
   /** The FICR device id (16 upper hex), known once maint has answered INFO. */
@@ -1047,11 +1053,13 @@ export class Nrf52 implements DeviceDriver {
   }
 
   /**
-   * Connect: the node's port and what USB says about it, nothing more. The port is the one
-   * already granted (one match) or the user's pick. The board is not touched, no bootloader port
-   * or drive is asked for, nothing is written, and the node keeps running its app. The facts
-   * come from the port's USB ids alone; the Board-ID, the bootloader and the device id are
-   * checked by `identify`, the first step of every action. Driver state is left as it was.
+   * Connect: the node's port, what USB says about it and, for an EmberMesh app, the version it
+   * reports over its CLI (app-query.ts: `get role` and `ver`, read-only, at most about 2 s; no
+   * answer is "version not reported", never a failure). The port is the one already granted
+   * (one match) or the user's pick. The board is not restarted, no bootloader port or drive is
+   * asked for, nothing is written, and the node keeps running its app. The Board-ID, the
+   * bootloader and the device id are checked by `identify`, the first step of every action.
+   * Driver state is left as it was.
    */
   async connect(ctx: RunCtx): Promise<Identity> {
     this.#checkAbort(ctx);
@@ -1061,7 +1069,7 @@ export class Nrf52 implements DeviceDriver {
       const port =
         granted ??
         (await ctx.ui.pickPort({
-          purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. Connecting only reads which port it is: the board is not restarted and nothing is written. If it runs other firmware, or shows no port at all, it is not listed: ${lower(doublePressText(this.board.name))} so its bootloader appears, then choose that port.\n\n${bluetoothDfuText(this.board.name)}`,
+          purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. If it runs other firmware, or shows no port at all, it is not listed: ${lower(doublePressText(this.board.name))} so its bootloader appears, then choose that port.\n\n${bluetoothDfuText(this.board.name)}`,
           filters: [...this.#usb.app, ...this.#usb.maint, ...this.#usb.bootloader],
         }));
       this.#checkAbort(ctx);
@@ -1069,13 +1077,25 @@ export class Nrf52 implements DeviceDriver {
       const usbText = `${hex4(info.usbVendorId)}:${hex4(info.usbProductId)}`;
       let firmware: Identity["firmware"];
       let appFact: string;
+      let version: Identity["version"] = undefined;
       if (
         info.usbVendorId === EMBERMESH_VID &&
         info.usbProductId !== undefined &&
         EMBERMESH_APP_PIDS.includes(info.usbProductId)
       ) {
         firmware = "embermesh";
-        appFact = "EmberMesh (from its USB ids)";
+        // Ask the app itself, read-only (app-query.ts); silence is "not reported", never a failure.
+        version =
+          this.#versionQuery === false
+            ? null
+            : await queryAppVersion(port, {
+                ...this.#versionQuery,
+                signal: ctx.signal,
+                // PID 0x0004 is only ever the repeater (fw-nrf wired.rs usb_cfg).
+                ...(info.usbProductId === 0x0004 ? { role: "repeater" } : {}),
+              });
+        this.#checkAbort(ctx);
+        appFact = firmwareText(version, "EmberMesh");
       } else if (matchesFilters(port, this.#usb.maint)) {
         firmware = "maint";
         appFact = "The EmberMesh maint tool (an earlier run did not finish)";
@@ -1095,12 +1115,13 @@ export class Nrf52 implements DeviceDriver {
         facts: [
           { label: "Chip", value: "nRF52840" },
           { label: "Port", value: `USB ${usbText}` },
-          { label: "App", value: appFact },
+          { label: "Firmware", value: appFact },
           { label: "Bootloader", value: later },
           { label: "Board-ID", value: later },
           { label: "Device ID", value: later },
         ],
         source: `web flasher; usb=${usbText}; connect only`,
+        ...(version === undefined ? {} : { version }),
       };
     } catch (e) {
       throw this.#restate(e, "CONNECT_FAILED", "Connect");

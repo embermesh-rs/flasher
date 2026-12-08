@@ -6,6 +6,7 @@ import { doublePressText, lowerFirst, nrfBoardHints } from "../drivers/nrf52/hin
 import { espReadSeconds, formatDuration, formatSize } from "./format";
 import { canStart, confirmCode, PASSPHRASE_RULE, passphraseProblem } from "./rules";
 import { verifyLines } from "./restore-text";
+import { updateHint } from "./update-hint";
 import {
   ROLE_BLURBS,
   ROLE_NAMES,
@@ -375,6 +376,7 @@ export function renderActionPanel(
   let whyId: string | null = null;
 
   if (tab === "install") {
+    const hint = deps.demo ? null : updateHint(board.nodeVersion, deps.releaseTag());
     body.push(
       h(
         "p",
@@ -387,6 +389,7 @@ export function renderActionPanel(
               : "Written over SWD with read-back verify."
         }`,
       ),
+      hint === null ? null : h("p", { class: "plain-note", "data-key": "update-hint" }, hint),
       deps.demo
         ? null
         : h(

@@ -283,6 +283,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       // connected must not keep the old one); identify gave none.
       deviceId: isNrf(conn.driver) ? (conn.driver.deviceId ?? "") : (conn.identity.deviceId ?? ""),
       firmware: FIRMWARE_LABEL[conn.identity.firmware],
+      // What the node reported at Connect; a write since then makes it stale.
+      nodeVersion: conn.stale ? null : (conn.identity.version ?? null),
     };
     // nRF52: the bootloader as INFO_UF2.TXT showed it, against the release's OTAFIX pin.
     const info = isNrf(conn.driver) ? conn.driver.bootInfo : null;
@@ -427,7 +429,10 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       note: null,
       facts: [
         ...conn.identity.facts.map((f) => ({ label: f.label, value: f.value })),
-        { label: "Running", value: FIRMWARE_LABEL[conn.identity.firmware] },
+        // One row for what runs: the driver's own App/Firmware fact when it gave one.
+        ...(conn.identity.facts.some((f) => f.label === "App" || f.label === "Firmware")
+          ? []
+          : [{ label: "Firmware", value: FIRMWARE_LABEL[conn.identity.firmware] }]),
       ],
       stale: conn.stale,
       simulated: false,
@@ -688,7 +693,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   function refreshIdentity(c: Connected): void {
     if (!isNrf(c.driver)) return;
     const full = c.driver.identity;
-    if (full !== null) c.identity = full;
+    // identify reads no version: keep what Connect read (`stale` covers a write since).
+    if (full !== null)
+      c.identity = { ...full, version: full.version ?? c.identity.version ?? null };
   }
 
   async function begin(): Promise<void> {

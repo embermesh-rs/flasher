@@ -48,6 +48,7 @@ const OPTS = (b: FakeBoard): Nrf52Options => ({
   touch: { holdMs: 0, settleMs: 0 },
   portGraceMs: 60,
   goneMs: 60,
+  versionQuery: { budgetMs: 150, quietMs: 0 },
 });
 
 async function maintTool(fb: FakeBoard, board = fb.board.name): Promise<Nrf52Tools> {
@@ -261,6 +262,60 @@ describe("connect", () => {
     expect(fb.requests).toHaveLength(0);
     expect(fb.now).toBe("app");
     expect(d.identity).toBeNull();
+    // This fake app never answers the CLI: the version is not reported, Connect still works.
+    expect(id.version).toBeNull();
+    expect(id.facts).toContainEqual({
+      label: "Firmware",
+      value: "EmberMesh, version not reported",
+    });
+  });
+
+  it("shows the version the app reports, opening the app port at 115200 only", async () => {
+    const { fb, d, ctx } = await setup(RAK, { appPid: 0x0004 });
+    const got: string[] = [];
+    let line = "";
+    fb.appPort.onBytes = (b) => {
+      for (const c of b) {
+        if (c !== 0x0d) {
+          line += String.fromCharCode(c);
+          continue;
+        }
+        got.push(line);
+        if (line === "ver") {
+          fb.appPort.send(
+            new TextEncoder().encode("ver\r\n  -> EmberMesh v1.19.0.1 (Build: 7 Dec 2026)\r\n"),
+          );
+        }
+        line = "";
+      }
+    };
+    const id = await d.connect(ctx);
+    expect(id.firmware).toBe("embermesh");
+    expect(id.version).toEqual({
+      product: "EmberMesh",
+      version: "1.19.0.1",
+      build: "7 Dec 2026",
+      role: "repeater",
+    });
+    expect(id.facts).toContainEqual({ label: "Firmware", value: "EmberMesh 1.19.0.1 (repeater)" });
+    expect(id.facts.filter((f) => f.label === "Firmware" || f.label === "App")).toHaveLength(1);
+    // PID 0x0004 is the repeater: only `ver` was sent. The node stayed in its app.
+    expect(got).toEqual(["ver"]);
+    expect(fb.appPort.openCalls.map((o) => o.baudRate)).toEqual([115200]);
+    expect(fb.appPort.opened).toBe(false);
+    expect(fb.touches).toBe(0);
+    expect(fb.now).toBe("app");
+  });
+
+  it("skips the query when it is switched off", async () => {
+    const { fb } = await setup();
+    const d = new Nrf52(fb.board, em, await maintTool(fb), {
+      ...OPTS(fb),
+      versionQuery: false,
+    });
+    const id = await d.connect(fb.ctx().ctx);
+    expect(id.version).toBeNull();
+    expect(fb.appPort.openCalls).toEqual([]);
   });
 
   it("asks for the port once when none is granted, with the app, maint and bootloader filters", async () => {
@@ -290,9 +345,12 @@ describe("connect", () => {
     const id = await d.connect(ctx);
     expect(id.firmware).toBe("unknown");
     expect(id.facts).toContainEqual({
-      label: "App",
+      label: "Firmware",
       value: "Not running: the board is in its bootloader",
     });
+    // Nothing is asked of a bootloader port.
+    expect(id.version).toBeUndefined();
+    expect(fb.bootPort.openCalls).toEqual([]);
     expect(fb.drives).toBe(0);
     expect(fb.touches).toBe(0);
   });

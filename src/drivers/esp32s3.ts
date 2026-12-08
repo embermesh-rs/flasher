@@ -13,13 +13,25 @@
 import type { BackupFile, BackupFileName, BoardInfo, Region, TableKind } from "../wasm/types";
 import { PortBroker, waitGone } from "../transport/serial";
 import { USB_IDS } from "../transport/usb-ids";
+import {
+  APP_DESC_LEN,
+  APP_DESC_OFFSET,
+  OTADATA_ENTRY,
+  bootPartition,
+  descVersion,
+  otadataPartition,
+  parseAppDesc,
+  parsePartitions,
+} from "./esp-appdesc";
 import { md5Hex } from "./md5";
+import { firmwareText } from "./node-version";
 import {
   DeviceError,
   type DeviceDriver,
   type DeviceState,
   type Identity,
   type InstallImage,
+  type NodeVersion,
   type RunCtx,
   type WriteOptions,
 } from "./types";
@@ -152,6 +164,8 @@ export class Esp32s3 implements DeviceDriver {
   #session: EspSession | null = null;
   #mac: string | null = null;
   #wrote = false;
+  /** The partition table identify read last. */
+  #table: Uint8Array | null = null;
 
   constructor(
     readonly board: BoardInfo,
@@ -381,6 +395,7 @@ export class Esp32s3 implements DeviceDriver {
       }
 
       const table = await this.#readRange(s, TABLE_ADDR, TABLE_LEN, "Reading partition table", ctx);
+      this.#table = table;
       let kind: TableKind;
       try {
         kind = this.#em.espTableKind(this.board.name, table);
@@ -412,13 +427,60 @@ export class Esp32s3 implements DeviceDriver {
   }
 
   /**
-   * Connect: the identify reads (chip, MAC, flash size, partition table), then a hard reset puts
-   * the node back to running its app (esptool's connect had reset it into the ROM loader).
+   * Connect: the identify reads (chip, MAC, flash size, partition table) and the booted app's
+   * descriptor (otadata and 0x70 bytes of the image), then a hard reset puts the node back to
+   * running its app (esptool's connect had reset it into the ROM loader). No extra reset.
    */
   async connect(ctx: RunCtx): Promise<Identity> {
     const id = await this.identify(ctx);
+    // Still in the ROM loader from identify: read the running app's descriptor (esp-appdesc.ts),
+    // a few hundred bytes. A failure here is "version not reported", never a failed Connect.
+    const version = id.firmware === "blank" ? null : await this.#readVersion(ctx);
     await this.reset(ctx);
-    return id;
+    const fallback =
+      id.firmware === "embermesh"
+        ? "EmberMesh"
+        : id.firmware === "blank"
+          ? null
+          : "Other firmware (not EmberMesh)";
+    const value =
+      fallback === null
+        ? "Nothing installed (blank)"
+        : version !== null || id.firmware === "embermesh"
+          ? firmwareText(version, fallback)
+          : fallback;
+    return { ...id, facts: [...id.facts, { label: "Firmware", value }], version };
+  }
+
+  /** The booted app's descriptor version, or null (not EmberMesh's form, unreadable, absent). */
+  async #readVersion(ctx: RunCtx): Promise<NodeVersion | null> {
+    const s = this.#session;
+    const table = this.#table;
+    if (s === null || table === null) return null;
+    try {
+      const parts = parsePartitions(table);
+      const od = otadataPartition(parts);
+      let entries: Uint8Array[] | null = null;
+      if (od !== null && od.size >= 2 * SECTOR) {
+        entries = [];
+        for (const at of [od.offset, od.offset + SECTOR]) {
+          this.#checkRange(at, OTADATA_ENTRY, false);
+          entries.push(await this.#readRange(s, at, OTADATA_ENTRY, "Reading otadata", ctx));
+        }
+      }
+      const app = bootPartition(parts, entries);
+      if (app === null) return null;
+      const at = app.offset + APP_DESC_OFFSET;
+      this.#checkRange(at, APP_DESC_LEN, false);
+      const desc = parseAppDesc(
+        await this.#readRange(s, at, APP_DESC_LEN, "Reading the app descriptor", ctx),
+      );
+      return desc === null ? null : descVersion(desc);
+    } catch (e) {
+      // A cancel still cancels; anything else only means no version.
+      if (isAborted(ctx.signal)) throw this.#err("ABORTED", "Cancelled.", e);
+      return null;
+    }
   }
 
   async read(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, Uint8Array>> {
