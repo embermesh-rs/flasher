@@ -5,7 +5,7 @@
 //   node tools/hil/run.mjs <op> --serial <USB serial> --board <em board> --maint <zip>  (nRF52840)
 //   node tools/hil/run.mjs <op> --probe <probe USB serial> --board <em board> [options] (nRF54L15)
 //
-// ops:  identify | read | backup | flash | restore | erase | reset | backup-open | ctrl-ap
+// ops:  connect | identify | read | backup | flash | restore | erase | reset | backup-open | ctrl-ap
 //       otafix | otafix-check (nRF52840: the OTAFIX bootloader update, and its package dry run)
 //       otafix-finish (nRF52840: the update from the wipe on, after the updater went on earlier)
 // See tools/hil/README.md.
@@ -23,6 +23,7 @@ import { makeUserPort } from "./userport.mjs";
 
 const FLASHER = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const OPS = [
+  "connect",
   "identify",
   "read",
   "backup",
@@ -353,6 +354,13 @@ try {
     } finally {
       await t.close();
     }
+  } else if (op === "connect") {
+    // The site's Connect button: read-only, leaves the node running its app.
+    const id = await driver.connect?.(ctx);
+    if (!id) throw new Error("this driver has no light connect");
+    log(`identity: board=${id.board} firmware=${id.firmware} source=${id.source}`);
+    for (const f of id.facts) log(`  ${f.label}: ${f.value}`);
+    log(`version: ${JSON.stringify(id.version ?? null)}`);
   } else if (op === "identify") {
     const id = await driver.identify(ctx);
     log(`identity: board=${id.board} device=${id.deviceId} firmware=${id.firmware} source=${id.source}`);

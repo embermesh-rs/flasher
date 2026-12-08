@@ -14,7 +14,7 @@ EM_HIL_PASSPHRASE='at least 10 chars' \
 node tools/hil/run.mjs <op> --port /dev/serial/by-id/usb-Espressif_..._<MAC>-if00 --board rak3112 [options]
 ```
 
-Ops: `identify`, `read --files bond,lfs [--out dir]`, `backup --out dir`,
+Ops: `connect` (the site's read-only Connect), `identify`, `read --files bond,lfs [--out dir]`, `backup --out dir`,
 `flash --image merged.bin [--keep-data]`, `restore --archive file.embackup [--mode data-only|full]
 [--app keep|backup] [--clone]`, `erase [--files bond,lfs]`. `--yes <substring>` (repeatable) accepts
 a confirm whose title contains it (`--yes '*'` accepts all); every prompt is logged with its answer,

@@ -59,6 +59,7 @@ export const OPTS = (b: FakeBoard): Nrf52Options => ({
   touch: { holdMs: 0, settleMs: 0 },
   portGraceMs: 60,
   goneMs: 60,
+  versionQuery: { budgetMs: 150, quietMs: 0 },
   bootloaderCopyMs: 0,
   doubleTapMs: 60,
 });

@@ -2,6 +2,21 @@
 /// <reference types="w3c-web-usb" />
 import type { BackupFileName, BoardInfo, Chip, Region } from "../wasm/types";
 
+/**
+ * What the running firmware said about itself (Connect only, read-only). `version` is in the
+ * firmware's display form, `1.19.0.1` (embermesh/src/version.rs).
+ */
+export interface NodeVersion {
+  /** "EmberMesh" when the firmware's version text names it, else null. */
+  product: string | null;
+  /** Null when the node answered but gave no version. */
+  version: string | null;
+  /** The build date as the firmware gives it, or null. */
+  build: string | null;
+  /** The `get role` name (repeater, room_server, companion, sensor, observer), or null. */
+  role: string | null;
+}
+
 export interface Identity {
   chip: Chip;
   board: string /*selected, checked where possible*/;
@@ -9,6 +24,8 @@ export interface Identity {
   firmware: "embermesh" | "maint" | "wipe" | "foreign" | "blank" | "unknown";
   facts: { label: string; value: string }[]; // shown before any write
   source: string; // board.txt source line
+  /** Connect's read of the running firmware: null when asked and not reported, absent when not asked. */
+  version?: NodeVersion | null;
 }
 export interface RunCtx {
   signal: AbortSignal; // honoured only between blocks/sectors

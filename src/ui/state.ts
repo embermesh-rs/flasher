@@ -1,5 +1,6 @@
 // UI state and the shapes the panels share.
 import type { OtafixBootloader } from "../catalog/types";
+import type { NodeVersion } from "../drivers/types";
 import type { Chip } from "../wasm/types";
 
 export type TabId = "install" | "backup" | "restore" | "erase" | "bootloader" | "recover";
@@ -56,6 +57,8 @@ export interface UiBoard {
   otafixFinish?: boolean;
   /** Manifest path of the board's wipe .uf2 (a plain download), if the release has one. */
   wipeUf2?: string | null;
+  /** The firmware version the connected node reported at Connect (null: not reported). */
+  nodeVersion?: NodeVersion | null;
 }
 
 export interface RestoreFile {
