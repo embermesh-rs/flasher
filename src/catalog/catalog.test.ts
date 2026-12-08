@@ -93,7 +93,7 @@ describe("policy", () => {
 describe("boards", () => {
   it("builds the listed boards with no roles before a release is loaded", () => {
     const ui = buildBoards(emBoards());
-    expect(ui).toHaveLength(6);
+    expect(ui).toHaveLength(7);
     for (const b of ui) {
       expect(b.roles).toEqual([]);
       expect(b.regions.length).toBeGreaterThan(1);
