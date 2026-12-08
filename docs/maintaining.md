@@ -105,6 +105,32 @@ refuses the placeholder keys as soon as any tag or tools tag is listed.
 - `tools`: the release whose maint, wipe and OTAFIX packages the site uses. It may be a tag that is
   not in `tags`; it is mirrored too.
 
+### Automatic updates
+
+`.github/workflows/firmware-update.yml` keeps `firmware.json` current, so a release needs no change
+here. It runs hourly, on a manual run, and when the embermesh release workflow sends the
+`embermesh-release` event. `scripts/update-firmware-list.mjs` lists the releases of
+`embermesh-rs/embermesh` and keeps the newest 10 that are published (not drafts, pre-releases
+included) and have `manifest.json` and `manifest.json.sig`. `tools` becomes the newest listed tag that
+has `embermesh-tools-<tag>.tar.gz`. If the list changed, the workflow runs `fetch-firmware.mjs`
+(full verification against the pinned keys; a bad signature or hash fails the run and pushes
+nothing), commits `firmware.json` to `main` as `github-actions[bot]`, and starts `docker.yml` on
+`main` with `gh workflow run`, which publishes `latest`. The explicit start is needed because a push
+made with `GITHUB_TOKEN` does not start other workflows.
+
+Things to set up or know:
+
+- Branch protection on `main` must let `github-actions[bot]` push (a ruleset bypass for the GitHub
+  Actions app). If you require pull requests for everyone, the alternative is to change the
+  `publish` job to push a branch, open a PR and enable auto-merge; that is not built.
+- Deploy: in Arcane, turn on the image update watcher and auto-update for the flasher stack, and run
+  the stack on `ghcr.io/embermesh-rs/flasher:latest`. Arcane's hourly check then redeploys the new image.
+  The digest-pinned `deploy/stack.yml` flow is for manual deploys only.
+- Revoking: a release that still exists upstream would be listed again. Add its tag to an `"exclude"`
+  array in `firmware.json` (the script keeps that key); deleting or drafting the release also works.
+- GitHub turns off scheduled workflows after 60 days without repository activity; the dispatch event
+  and a manual run still work.
+
 ### Mirror and check
 
 ```sh
@@ -125,7 +151,8 @@ or a private repository).
 
 ### Revoke a release
 
-Remove its tag from `firmware.json` and deploy. `verify-firmware` fails the Docker build if
+Remove its tag from `firmware.json` and deploy. With automatic updates, also add the tag to
+`"exclude"` in `firmware.json` (see "Automatic updates"), or the next run lists it again. `verify-firmware` fails the Docker build if
 `public/firmware/` holds a tag that `src/generated/releases.ts` does not list, so a revoked release
 cannot ride along in a stale directory. To drop a signing key, remove it from `MANIFEST_PUBKEYS_HEX`.
 
@@ -200,8 +227,8 @@ This repository has `.github/workflows/ci.yml` (lint, typecheck, tests, build, a
 on an empty catalog) and `.github/workflows/docker.yml`, which runs `ci.yml`, then fetches and verifies
 firmware and pushes `ghcr.io/embermesh-rs/flasher` on pushes to `main` (tag `latest`) and `dev` (tag
 `dev`) and on `v*` tags (tag name), each also as `sha-<short>`. The fetch step fails while
-`src/config/keys.ts` has placeholder keys and `firmware.json` lists any tag. There is no deploy or firmware-bump workflow, so deploying
-stays manual: take the digest from the workflow's job summary, put it in `deploy/stack.yml` as
+`src/config/keys.ts` has placeholder keys and `firmware.json` lists any tag. `firmware-update.yml` bumps `firmware.json` and starts this workflow (see "Automatic updates"). There is no
+deploy workflow, so a digest-pinned deploy stays manual: take the digest from the workflow's job summary, put it in `deploy/stack.yml` as
 `ghcr.io/embermesh-rs/flasher@sha256:<digest>` and run `docker stack deploy`.
 
 ## 4. Pages fallback

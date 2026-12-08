@@ -1,0 +1,106 @@
+name: firmware-update
+# Keeps firmware.json in step with the signed releases of embermesh-rs/embermesh, so a new firmware
+# release reaches the site without a change to this repository. The embermesh release workflow sends
+# `embermesh-release` for a fast start; the hourly poll is the safety net and the only trigger that
+# is needed. The payload of the dispatch is never read: the job re-lists and re-verifies everything.
+#
+# Two jobs, so the one that fetches and verifies release data has no write access:
+#   update  (contents: read)  lists releases, rewrites firmware.json, runs fetch-firmware.mjs against
+#                             the pinned keys. A bad signature or hash fails the run; nothing is pushed.
+#   publish (contents: write, actions: write)  commits only that firmware.json to main and starts the
+#                             docker workflow, because a push made with GITHUB_TOKEN does not start
+#                             push-triggered workflows.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [embermesh-release]
+permissions:
+  contents: read
+concurrency:
+  group: firmware-update
+  cancel-in-progress: false
+jobs:
+  update:
+    name: list, fetch and verify firmware
+    # Scheduled and repository_dispatch runs are always on the default branch; a manual run elsewhere
+    # must not write to main.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.list.outputs.changed }}
+      message: ${{ steps.list.outputs.message }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # Both scripts use only node: built-ins and scripts/lib, so there is no npm install.
+      - name: Update firmware.json from the releases
+        id: list
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/update-firmware-list.mjs
+      - name: Fetch and verify firmware against the pinned keys
+        if: steps.list.outputs.changed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-firmware.mjs
+      - name: Keep firmware.json for the publish job
+        if: steps.list.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware-json
+          path: firmware.json
+          retention-days: 1
+          include-hidden-files: false
+
+  publish:
+    name: commit firmware.json and start the image build
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: firmware-json
+          path: ${{ runner.temp }}/firmware-json
+      - name: Commit firmware.json to main
+        id: commit
+        env:
+          MESSAGE: ${{ needs.update.outputs.message }}
+          NEW_JSON: ${{ runner.temp }}/firmware-json/firmware.json
+        run: |
+          set -euo pipefail
+          cp "$NEW_JSON" firmware.json
+          if git diff --quiet -- firmware.json; then
+            echo "firmware.json on main already matches; nothing to push."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add firmware.json
+          git commit --message "$MESSAGE"
+          git push origin HEAD:main
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+      # workflow_dispatch on main gives docker.yml github.ref == refs/heads/main, which it tags `latest`.
+      - name: Start the docker workflow on main (publishes latest)
+        if: steps.commit.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run docker.yml --ref main

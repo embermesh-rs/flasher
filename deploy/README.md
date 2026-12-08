@@ -48,15 +48,22 @@ layers when the repo files are identical and the `firmware` context is omitted.
 The workflow runs `node scripts/fetch-firmware.mjs` (pinned keys only, no override flags) and passes
 `--build-context firmware=public/firmware`, with no layer cache. It does not run for pull requests.
 
-| Trigger          | Tags pushed                                |
-| ---------------- | ------------------------------------------ |
-| push to `main`   | `latest`, `sha-<short>`                    |
-| push to `dev`    | `dev`, `sha-<short>`                       |
-| push of tag `v*` | the tag name, e.g. `v1.2.3`, `sha-<short>` |
+| Trigger                                                          | Tags pushed                                |
+| ---------------------------------------------------------------- | ------------------------------------------ |
+| push to `main`, or a run on `main` by hand or by firmware-update | `latest`, `sha-<short>`                    |
+| push to `dev`                                                    | `dev`, `sha-<short>`                       |
+| push of tag `v*`                                                 | the tag name, e.g. `v1.2.3`, `sha-<short>` |
 
 A `v*` tag publishes only if its commit is an ancestor of `main`; the workflow fails otherwise.
 Owner: also add a repository tag ruleset for `v*` (restrict creation to maintainers, block updates and
 deletions), so a published tag cannot be moved.
+
+`.github/workflows/firmware-update.yml` (hourly, and on the `embermesh-release` event) mirrors new signed
+firmware releases: it updates `firmware.json`, verifies it, pushes to `main` and starts this workflow with
+`workflow_dispatch` on `main`, which publishes `latest`. See `docs/maintaining.md` ("Automatic updates").
+Owner: branch protection on `main` must allow `github-actions[bot]` to push (or use a PR with auto-merge
+instead). For hands-off deploys, enable Arcane's image update watcher and auto-update on the stack,
+running `ghcr.io/embermesh-rs/flasher:latest`; Arcane checks hourly and redeploys when `latest` changes.
 
 Tags other than `sha-<short>` move or are chosen by hand; deploy by digest, not by tag.
 
