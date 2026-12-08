@@ -11,7 +11,7 @@
 // that was deleted upstream drops out by itself).
 // Usage: node scripts/update-firmware-list.mjs [--dry-run]
 // Env: EM_RELEASE_REPO (default embermesh-rs/embermesh), GITHUB_TOKEN, GITHUB_OUTPUT (optional;
-// receives changed=true|false and message=<commit message>).
+// receives changed=true|false; the commit message is built from firmware.json by the publishing job).
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -211,7 +211,7 @@ async function main() {
   });
   const out = process.env["GITHUB_OUTPUT"];
   if (out !== undefined && out !== "") {
-    await appendFile(out, `changed=${String(r.changed)}\nmessage=${r.message}\n`);
+    await appendFile(out, `changed=${String(r.changed)}\n`);
   }
 }
 

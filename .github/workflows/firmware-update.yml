@@ -33,7 +33,6 @@ jobs:
       contents: read
     outputs:
       changed: ${{ steps.list.outputs.changed }}
-      message: ${{ steps.list.outputs.message }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -82,7 +81,6 @@ jobs:
       - name: Commit firmware.json to main
         id: commit
         env:
-          MESSAGE: ${{ needs.update.outputs.message }}
           NEW_JSON: ${{ runner.temp }}/firmware-json/firmware.json
         run: |
           set -euo pipefail
@@ -95,7 +93,14 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add firmware.json
-          git commit --message "$MESSAGE"
+          # The message is rebuilt here from the file being committed, never passed between jobs,
+          # and only tag-shaped names get into it.
+          tags="$(jq -r '.tags | join(", ")' firmware.json)"
+          if ! [[ "$tags" =~ ^[A-Za-z0-9._,\ -]*$ ]]; then
+            echo "::error::unexpected characters in firmware.json tags"
+            exit 1
+          fi
+          git commit --message "chore(firmware): mirror ${tags:-no releases}"
           git push origin HEAD:main
           echo "pushed=true" >> "$GITHUB_OUTPUT"
       # workflow_dispatch on main gives docker.yml github.ref == refs/heads/main, which it tags `latest`.
