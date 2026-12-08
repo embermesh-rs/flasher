@@ -32,6 +32,13 @@ export const BOARD_UI: Readonly<Record<string, BoardUi>> = {
     chipLabel: "nRF52840",
     usb: usb("heltec-t1"),
   },
+  "heltec-t096": {
+    name: "Heltec Mesh Node T096",
+    maker: "Heltec",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("heltec-t096"),
+  },
   "rak3401-1w": {
     name: "RAK3401 + RAK13302 1 W",
     maker: "RAKwireless",

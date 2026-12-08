@@ -21,6 +21,7 @@ no server code, and nothing you do on the page is sent anywhere.
 | Seeed XIAO ESP32-S3    | ESP32-S3 | Web Serial                                  |
 | Seeed XIAO nRF52840    | nRF52840 | Web Serial, plus the bootloader drive       |
 | Heltec Mesh Node T1    | nRF52840 | Web Serial, plus the bootloader drive       |
+| Heltec Mesh Node T096  | nRF52840 | Web Serial, plus the bootloader drive       |
 | LilyGo T-Echo          | nRF52840 | Web Serial, plus the bootloader drive       |
 | RAK3401 + RAK13302 1 W | nRF52840 | Web Serial, plus the bootloader drive       |
 | Seeed XIAO nRF54L15    | nRF54L15 | WebUSB, to the board's on-board debug probe |

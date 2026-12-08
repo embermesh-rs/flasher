@@ -27,10 +27,13 @@ export const USB_IDS = {
   // LilyGo T-Echo bootloader.
   // Source: lyusupov/Adafruit_nRF52_Bootloader src/boards/lilygo_techo/board.h (0x239A, 0x0029); matches xtask/src/backup/nrf52/uf2.rs:384 0x239A_0029.
   techoBootloader: { vid: 0x239a, pid: 0x0029 },
-  // Heltec T1 with the OTAFIX bootloader (UF2 and CDC-only alike).
-  // Source: oltaco/Adafruit_nRF52_Bootloader_OTAFIX tag 0.9.2-OTAFIX2.3-BP1.4 src/boards/heltec_t1/board.h
+  // Heltec T1 and Heltec T096 with the OTAFIX bootloader (UF2 and CDC-only alike). Both boards
+  // use this one id, so the USB id cannot tell them apart; the board the user picked does.
+  // Source: oltaco/Adafruit_nRF52_Bootloader_OTAFIX tag 0.9.2-OTAFIX2.3-BP1.4
+  // src/boards/heltec_t1/board.h and src/boards/heltec_t096/board.h, both:
   // USB_DESC_VID 0x239A, USB_DESC_UF2_PID 0x0071, USB_DESC_CDC_ONLY_PID 0x0071.
-  t1OtafixBootloader: { vid: 0x239a, pid: 0x0071 },
+  // (T1 UF2_BOARD_ID "Heltec-T1"; T096 UF2_BOARD_ID "Heltec-T096-v1", volume "HeltecT096".)
+  heltecOtafixBootloader: { vid: 0x239a, pid: 0x0071 },
   // RAK3401 with the OTAFIX bootloader, UF2 mode (drive and CDC).
   // Source: OTAFIX tag 0.9.2-OTAFIX2.3-BP1.4 src/boards/wiscore_rak3401/board.h USB_DESC_UF2_PID 0x0029.
   rak3401OtafixBootloader: { vid: 0x239a, pid: 0x0029 },
@@ -39,7 +42,7 @@ export const USB_IDS = {
   rak3401OtafixSerialOnly: { vid: 0x239a, pid: 0x002a },
 } as const satisfies Record<string, UsbId>;
 
-// Vendor-only fallbacks for boards whose stock bootloader PID is UNVERIFIED (Heltec T1/T114
+// Vendor-only fallbacks for boards whose stock bootloader PID is UNVERIFIED (Heltec T1/T096/T114
 // HT-n5262 build ships only as a binary; RAK3401 vendor build not found). Their OTAFIX PIDs are
 // known (above) and listed first. Any 239a device is the Adafruit
 // bootloader family (Adafruit USB VID; Adafruit_nRF52_Bootloader boards/*/board.h USB_DESC_VID 0x239A).
@@ -74,7 +77,12 @@ export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
   "lilygo-techo": { app: NRF_APP, bootloader: [f(USB_IDS.techoBootloader)], maint: NRF_MAINT },
   "heltec-t1": {
     app: NRF_APP,
-    bootloader: [f(USB_IDS.t1OtafixBootloader), ADAFRUIT_VENDOR],
+    bootloader: [f(USB_IDS.heltecOtafixBootloader), ADAFRUIT_VENDOR],
+    maint: NRF_MAINT,
+  },
+  "heltec-t096": {
+    app: NRF_APP,
+    bootloader: [f(USB_IDS.heltecOtafixBootloader), ADAFRUIT_VENDOR],
     maint: NRF_MAINT,
   },
   "rak3401-1w": {

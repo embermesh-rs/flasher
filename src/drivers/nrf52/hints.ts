@@ -20,6 +20,8 @@ const HINTS: Readonly<Record<string, NrfBoardHints>> = {
   // README table: Heltec T1 `T1_DFU`. Its reset is a double-click of the power button
   // (embermesh docs/flashing.md, "Double-tap"; this repo docs/using.md).
   "heltec-t1": { reset: "the T1's power button", bleName: "T1_DFU" },
+  // README table: Heltec T096 `T096_DFU`. Its reset control is not confirmed, so the hint is generic.
+  "heltec-t096": { reset: "the T096's reset button", bleName: "T096_DFU" },
   // README table: RAK 3401 `3401_DFU`. The reset button is on the WisBlock base board.
   "rak3401-1w": { reset: "the reset button on the WisBlock base board", bleName: "3401_DFU" },
   // README table: XIAO NRF52 BLE / SENSE `XIAO_DFU`. A tiny button next to the USB-C connector.
