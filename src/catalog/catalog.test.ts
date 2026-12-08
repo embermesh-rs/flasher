@@ -48,6 +48,7 @@ describe("policy", () => {
     expect(names.sort()).toEqual(
       [
         "heltec-t1",
+        "heltec-t096",
         "lilygo-techo",
         "rak3401-1w",
         "xiao-esp32s3",
@@ -78,6 +79,7 @@ describe("policy", () => {
     expect(rolesFor(files, esp)).toEqual(["companion", "repeater"]);
     expect(rolesFor([], esp)).toEqual([]);
     expect(rolesFor(files, { name: "heltec-t1", chip: "nRF52840" })).toEqual([]);
+    expect(rolesFor(files, { name: "heltec-t096", chip: "nRF52840" })).toEqual([]);
   });
   it("never lists observer unless the manifest does", () => {
     const esp = { name: "xiao-esp32s3", chip: "ESP32-S3" } as const;

@@ -39,7 +39,7 @@ node restarts. Connect reads the chip, then restarts the node so it runs its app
 If the page cannot connect, hold the BOOT button while you plug the board in, then connect again.
 This is also what to do when the node runs other firmware that does not show this port.
 
-### nRF52840 (XIAO nRF52840, Heltec T1, LilyGo T-Echo, RAK3401)
+### nRF52840 (XIAO nRF52840, Heltec T1 and T096, LilyGo T-Echo, RAK3401)
 
 These boards have a bootloader that shows a USB drive. **Connect** asks for one thing: the node's
 port (the App port below). It reads only which USB device that is (EmberMesh app, maint tool, other
@@ -258,7 +258,7 @@ Steps the page runs:
 5. Asks you to **double-press reset**: two presses within half a second (on the Heltec T1,
    double-click the power button). Until you do, the node shows nothing on USB. This is expected:
    the update erased the app, and with no app OTAFIX waits in Bluetooth update mode. It advertises
-   as `<BOARD>_DFU` (`T1_DFU`, `3401_DFU`, `XIAO_DFU`, `LGTE_DFU`). The double-press brings the UF2
+   as `<BOARD>_DFU` (`T1_DFU`, `T096_DFU`, `3401_DFU`, `XIAO_DFU`, `LGTE_DFU`). The double-press brings the UF2
    drive and the bootloader port back. If the drive does not appear, the page offers the port
    chooser and then **Try again**.
 6. Asks you to choose the bootloader drive again. It must report the new version.

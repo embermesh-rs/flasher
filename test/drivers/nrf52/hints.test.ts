@@ -12,6 +12,10 @@ describe("nRF52 board hints", () => {
       reset: "the T1's power button",
       bleName: "T1_DFU",
     });
+    expect(nrfBoardHints("heltec-t096")).toEqual({
+      reset: "the T096's reset button",
+      bleName: "T096_DFU",
+    });
     expect(nrfBoardHints("rak3401-1w").bleName).toBe("3401_DFU");
     expect(nrfBoardHints("xiao-nrf52840").reset).toContain("tiny reset button");
     expect(nrfBoardHints("lilygo-techo").bleName).toBe("LGTE_DFU");
