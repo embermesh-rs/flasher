@@ -260,6 +260,35 @@ export function classifyApp(board, app) {
 }
 
 /**
+ * Opens a T-Deck backup file (age v1, one scrypt passphrase stanza, work factor up to 2^18)
+ * and returns its payload (JSON Lines). The passphrase is taken by value and zeroed, and so
+ * is the plaintext once copied out; the returned array is the caller's to drop.
+ * Throws `E_AGE_FORMAT`, `E_AGE_WORK_FACTOR`, `E_AGE_BAD_PASSPHRASE`, `E_AGE_CORRUPT` or
+ * `E_NO_MEMORY`.
+ * @param {Uint8Array} file
+ * @param {string} passphrase
+ * @returns {Uint8Array}
+ */
+export function decryptBackup(file, passphrase) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passArray8ToWasm0(file, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.decryptBackup(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * The 48 bytes of an envelope header (also the AAD of the encryption) for `p`.
  * @param {EnvelopeParams} p
  * @returns {Uint8Array}

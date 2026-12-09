@@ -9,6 +9,7 @@ export const bondFromCurrentUf2: (a: number, b: number, c: number, d: number) =>
 export const checkBootInfo: (a: number, b: number, c: any) => [number, number, number, number];
 export const checkForeign: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const classifyApp: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+export const decryptBackup: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const envelopeHeader: (a: any) => [number, number, number, number];
 export const envelopeParse: (a: number, b: number) => [number, number, number];
 export const espReleaseLayout: (a: number, b: number, c: number, d: number) => [number, number, number];

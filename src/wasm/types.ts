@@ -197,3 +197,7 @@ export interface EnvelopeParams {
 // 48 bytes = AAD
 export declare function envelopeHeader(p: EnvelopeParams): Uint8Array;
 export declare function envelopeParse(file: Uint8Array): EnvelopeParams & { ciphertextOffset: 48 };
+
+// em-age: opens a T-Deck backup file (age v1, passphrase). Throws EmError with E_AGE_FORMAT,
+// E_AGE_WORK_FACTOR, E_AGE_BAD_PASSPHRASE, E_AGE_CORRUPT or E_NO_MEMORY.
+export declare function decryptBackup(file: Uint8Array, passphrase: string): Uint8Array;
