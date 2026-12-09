@@ -68,6 +68,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      pull-requests: write
       actions: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -78,9 +79,10 @@ jobs:
         with:
           name: firmware-json
           path: ${{ runner.temp }}/firmware-json
-      - name: Commit firmware.json to main
+      - name: Merge firmware.json into main through a pull request
         id: commit
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEW_JSON: ${{ runner.temp }}/firmware-json/firmware.json
         run: |
           set -euo pipefail
@@ -100,9 +102,22 @@ jobs:
             echo "::error::unexpected characters in firmware.json tags"
             exit 1
           fi
-          git commit --message "chore(firmware): mirror ${tags:-no releases}"
-          git push origin HEAD:main
-          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          title="chore(firmware): mirror ${tags:-no releases}"
+          git commit --message "$title"
+          # main only takes changes through a pull request (ruleset), and GitHub Actions cannot be
+          # put on a ruleset's bypass list, so the bot opens one and merges it itself. The ruleset
+          # requires no approvals and no status checks; if it ever does, the merge is refused, the
+          # pull request stays open for a person, and no image is built.
+          branch="firmware/${GITHUB_RUN_ID}"
+          git push origin "HEAD:refs/heads/${branch}"
+          url="$(gh pr create --base main --head "$branch" --title "$title" \
+            --body "Opened by the firmware-update workflow (run ${GITHUB_RUN_ID}). Every listed release's signed manifest and files were verified against the pinned keys before this commit.")"
+          if gh pr merge "$url" --merge --delete-branch; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::could not merge ${url}; it is left open for a person to merge"
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
       # workflow_dispatch on main gives docker.yml github.ref == refs/heads/main, which it tags `latest`.
       - name: Start the docker workflow on main (publishes latest)
         if: steps.commit.outputs.pushed == 'true'
