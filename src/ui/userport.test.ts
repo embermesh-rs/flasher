@@ -226,3 +226,16 @@ describe("confirm body", () => {
     expect(await p).toBe(true);
   });
 });
+
+describe("pickDrive", () => {
+  it("offers only the two-files picker, since Chrome refuses a drive root as a folder", async () => {
+    const doc = installFakeDom({});
+    void createUserPort()
+      .pickDrive({ purpose: "Open the drive." })
+      .catch(() => undefined);
+    const dlg = await dialogOf(doc);
+    expect(dlg.byText("BUTTON", "Choose the two files…")).toBeDefined();
+    expect(dlg.byText("BUTTON", "Choose folder…")).toBeUndefined();
+    expect(dlg.textContent).toContain("INFO_UF2.TXT and CURRENT.UF2");
+  });
+});
