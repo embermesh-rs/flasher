@@ -206,6 +206,20 @@ write. Recover cannot clone: it only accepts a node's own backup.
 Neither kind is signed. A restore proves a file is intact, not that it came from you. See
 [security.md](security.md).
 
+## Open a T-Deck backup
+
+The T-Deck writes its backups to the SD card as a `.AGE` file, encrypted with a passphrase of eight
+words. Choose **Open a T-Deck backup** at the top of the page (or go to `#/backup`; it works in any
+browser, not only Chrome or Edge). Pick the file and type the passphrase; spaces and capitals are
+fine. The file is opened in your browser tab and is not uploaded.
+
+The page shows how many contacts, channels and messages the backup holds, and offers
+`messages.csv`, `contacts.csv`, `channels.csv` and the raw `backup.jsonl`. `channels.csv` has no
+secrets unless you switch on **Show channel secrets**. If the backup contains the node's private
+key, the page says so; that key is in `backup.jsonl` only. **Close and clear** (or leaving the page)
+overwrites the opened data in memory. In a CSV, text that starts with `=`, `+`, `-` or `@` gets a
+leading `'` so a spreadsheet does not run it as a formula.
+
 ## Erase
 
 A factory erase of the node's data. The node gets a new identity and forgets its contacts and paired

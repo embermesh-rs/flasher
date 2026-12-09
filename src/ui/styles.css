@@ -709,6 +709,11 @@ code.mono {
   color: var(--ink);
   cursor: pointer;
 }
+a.btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
 .btn.small {
   min-height: 40px;
   padding: 6px 12px;

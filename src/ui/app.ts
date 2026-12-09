@@ -112,7 +112,19 @@ function releaseControls(onSelect: (tag: string) => void): ReleaseControls {
   };
 }
 
-function header(rel: ReleaseControls | null, title: "h1" | "b" = "h1"): HTMLElement {
+/** The link at the right of the header: the page you are not on. */
+export interface HeaderNav {
+  href: string;
+  text: string;
+}
+
+const BACKUP_NAV: HeaderNav = { href: "#/backup", text: "Open a T-Deck backup" };
+
+export function header(
+  rel: ReleaseControls | null,
+  title: "h1" | "b" = "h1",
+  nav: HeaderNav = BACKUP_NAV,
+): HTMLElement {
   return h(
     "header",
     { class: "band" },
@@ -132,6 +144,7 @@ function header(rel: ReleaseControls | null, title: "h1" | "b" = "h1"): HTMLElem
         ),
       ),
       rel?.element ?? null,
+      h("a", { class: "btn small", href: nav.href }, nav.text),
     ),
   );
 }
