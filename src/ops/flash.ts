@@ -186,11 +186,38 @@ function unverifiedAsk(name: string, warnings: Verdict["warnings"]): Ask {
   };
 }
 
-/** What starting fresh does, as part of the install's confirm. */
-export const START_FRESH_ASK: Ask = {
-  title: "Erase contacts and identity",
-  body: "This install also erases the node's keys and contacts. Your session backup is the only copy.",
-};
+/**
+ * What starting fresh does, as part of the install's confirm. `saved`: the session backup was
+ * written to a file, so it is not the only copy.
+ */
+export function startFreshAsk(saved: boolean): Ask {
+  return {
+    title: "Erase contacts and identity",
+    body: saved
+      ? "This install also erases the node's keys and contacts. Your session backup was saved to a file; restore it to get them back."
+      : "This install also erases the node's keys and contacts. Your session backup is the only copy.",
+  };
+}
+
+/**
+ * Keeping data, a local file whose plan writes into the data (or puts it at risk) is refused. Run
+ * before identify, so nothing is asked, restarted or read for a file that cannot go on. The full
+ * plan check follows identify; a file this cannot judge (unreadable, refused, no plan) is left to it.
+ */
+function preflightDataRisk(d: DeviceDriver, r: FlashRequest, s: Session): void {
+  const image = r.image;
+  if (image instanceof VerifiedImage || !r.keepData) return;
+  let verdict: Verdict;
+  try {
+    if (isEsp(d) && ownLayoutEsp(d, image.bytes) !== null) return;
+    const newest = [...s.backups].reverse().find((b) => b.board === d.board.name) ?? null;
+    verdict = opsDeps().em.checkForeign(d.board.name, image.bytes, tableOf(newest));
+  } catch {
+    return;
+  }
+  if (verdict.refusals.length > 0 || verdict.plan === null) return;
+  refuseDataRisk(d, verdict, r.keepData);
+}
 
 /**
  * A local file that is an EmberMesh merged image for this board (its own partition table): the
@@ -660,6 +687,7 @@ export async function flash(
     throw new OpError("E_UNSUPPORTED", `Installing on ${d.board.chip} is not available yet.`);
   }
   checkAcknowledged(r.image);
+  preflightDataRisk(d, r, s);
   // identify only: the one confirm comes after every check, the backup requirement included, so
   // an install that cannot go on is refused before the user is asked anything.
   const id = await identifyBoard(d, ctx);
@@ -689,12 +717,15 @@ export async function flash(
     );
   }
   // One confirm for the one decision: the facts, then each thing the user agrees to.
-  const parts = [...plan.asks, ...(r.keepData ? [] : [START_FRESH_ASK])];
+  const parts = [
+    ...plan.asks,
+    ...(r.keepData ? [] : [startFreshAsk(backup !== null && backup.savedSha256 !== null)]),
+  ];
   await ask(ctx, {
     title: "Install firmware",
     body: [
       `This will write firmware to the ${d.board.name} you connected.`,
-      factsText(id),
+      factsText(id, backup?.deviceId ?? null),
       ...parts.map((a) => `${a.title}: ${a.body}`),
     ].join("\n\n"),
   });

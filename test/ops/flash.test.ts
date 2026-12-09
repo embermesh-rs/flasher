@@ -343,8 +343,54 @@ describe("flash, local image", () => {
     ).catch((x: unknown) => x);
     expect(e).toMatchObject({ code: "E_PLAN_OVERWRITES_DATA" });
     expect(d.reads).toBe(0);
-    expect(d.calls).toEqual(["identify"]);
+    // Refused before the device is even identified (on an nRF52 that restarts it and asks for ports).
+    expect(d.calls).toEqual([]);
     expect(t.ui.titles()).toEqual([]);
+  });
+
+  it("refuses data-overwriting plans with E_PLAN_OVERWRITES_DATA, not E_NO_BACKUP, whatever the session holds", async () => {
+    for (const s of [newSession(), await withBackup(oursFlash())]) {
+      const d = oursFlash();
+      const t = makeCtx();
+      const e = await flash(
+        d,
+        { image: localImage("vendor-full.bin", foreignMerged(), true), role: null, keepData: true },
+        s,
+        t.ctx,
+      ).catch((x: unknown) => x);
+      expect(e).toMatchObject({ code: "E_PLAN_OVERWRITES_DATA" });
+      expect(t.ui.titles()).toEqual([]);
+      expect(d.wrote()).toBe(false);
+    }
+  });
+
+  it("says the session backup is the only copy only when it was not saved to a file", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    expect(s.backups[0]?.savedSha256).not.toBeNull();
+    const saved = makeCtx();
+    await flash(
+      d,
+      { image: localImage("vendor-full.bin", foreignMerged(), true), role: null, keepData: false },
+      s,
+      saved.ctx,
+    );
+    expect(saved.ui.asked[0]?.body).toContain("Your session backup was saved to a file");
+    expect(saved.ui.asked[0]?.body).not.toContain("only copy");
+
+    const d2 = oursFlash();
+    const s2 = await withBackup(d2);
+    const first = s2.backups[0];
+    if (first === undefined) throw new Error("no backup");
+    first.savedSha256 = null;
+    const unsaved = makeCtx();
+    await flash(
+      d2,
+      { image: localImage("vendor-full.bin", foreignMerged(), true), role: null, keepData: false },
+      s2,
+      unsaved.ctx,
+    );
+    expect(unsaved.ui.asked[0]?.body).toContain("Your session backup is the only copy");
   });
 
   it("refuses an unverified install keeping data without a backup, before any confirm", async () => {

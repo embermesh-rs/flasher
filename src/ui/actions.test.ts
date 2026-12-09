@@ -212,6 +212,17 @@ describe("backup", () => {
   });
 });
 
+describe("backup, saved under another name", () => {
+  it("reports the name the save dialog returned, not the suggested one", async () => {
+    const i = {
+      ...input({ enc: true, pw1: "correct horse" }),
+      save: () => Promise.resolve("mine.embackup"),
+    };
+    const r = await runAction("backup", i, fakeOps([]));
+    expect(r.backup?.name).toBe("mine.embackup");
+  });
+});
+
 describe("restore and recover", () => {
   const bytes = new Uint8Array([1, 2]);
   const bk = {
@@ -258,6 +269,22 @@ describe("restore and recover", () => {
     const calls: Call[] = [];
     await runAction("restore", input({ bk }, board("nRF52840", "xiao-nrf52840")), fakeOps(calls));
     expect(calls[0]?.req).toMatchObject({ mode: "data-only", app: "keep" });
+  });
+
+  it("an nRF restore puts the backup's app back when Everything is chosen and it has one", async () => {
+    const calls: Call[] = [];
+    const nrf = board("nRF52840", "xiao-nrf52840");
+    await runAction("restore", input({ bk: { ...bk, hasApp: true } }, nrf), fakeOps(calls));
+    expect(calls[0]?.req).toMatchObject({ mode: "data-only", app: "backup" });
+    // Data only keeps the node's app, and a backup without app.bin cannot put one back.
+    await runAction(
+      "restore",
+      input({ bk: { ...bk, hasApp: true, full: false } }, nrf),
+      fakeOps(calls),
+    );
+    expect(calls[1]?.req).toMatchObject({ app: "keep" });
+    await runAction("restore", input({ bk: { ...bk, hasApp: false } }, nrf), fakeOps(calls));
+    expect(calls[2]?.req).toMatchObject({ app: "keep" });
   });
 
   it("refuses without a chosen file", async () => {

@@ -65,7 +65,13 @@ export interface RestoreFile {
   name: string;
   from: string;
   same: boolean;
+  /**
+   * "Everything" is chosen: the whole flash (ESP32-S3, nRF54L15), or on an nRF52 the app too
+   * (`hasApp`). False: data only.
+   */
   full: boolean;
+  /** nRF52: the backup holds app.bin, so the app can go back with the data. */
+  hasApp?: boolean;
   content: string;
   /** What parseBackup reported; absent until the file has been parsed. */
   parsed?: { unencrypted: boolean; warning: string | null };

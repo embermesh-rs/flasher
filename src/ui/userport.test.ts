@@ -206,3 +206,23 @@ describe("confirm with answer labels", () => {
     expect(await p).toBe(false);
   });
 });
+
+describe("confirm body", () => {
+  it("shows each line of a paragraph on a line of its own, not as one run of text", async () => {
+    const doc = installFakeDom({});
+    const p = createUserPort().confirm({
+      title: "Install an unverified file",
+      body: "Intro.\n\nfirst warning\nsecond warning\nthird warning",
+    });
+    const dlg = await dialogOf(doc);
+    const paragraphs = dlg.all().filter((e) => e.tagName === "P" && e.textContent !== "");
+    expect(paragraphs.map((e) => e.textContent)).toEqual([
+      "Intro.",
+      "first warningsecond warningthird warning",
+    ]);
+    // A line break between every two lines of the second paragraph.
+    expect(paragraphs[1]?.all().filter((e) => e.tagName === "BR")).toHaveLength(2);
+    dlg.byText("BUTTON", "Confirm")?.click();
+    expect(await p).toBe(true);
+  });
+});

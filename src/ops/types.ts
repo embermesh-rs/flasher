@@ -18,9 +18,14 @@ export interface Session {
 }
 
 export type FlashRequest = { image: ImageSource; role: string | null; keepData: boolean };
+/**
+ * Hands a sealed backup file to the user. May resolve with the name the file was saved under when
+ * the user changed it in the save dialog; nothing means the suggested name was kept.
+ */
+export type SaveFile = (name: string, bytes: Uint8Array) => Promise<string> | Promise<void>;
 export type BackupRequest = {
   passphrase: string | null;
-  save: (name: string, bytes: Uint8Array) => Promise<void>;
+  save: SaveFile;
 };
 export type RestoreRequest = {
   archive: Uint8Array;

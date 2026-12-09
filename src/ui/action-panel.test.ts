@@ -29,7 +29,7 @@ const BOARD: UiBoard = {
   otafixImage: null,
 };
 
-function render(patch: Partial<UiState>): FakeElement {
+function render(patch: Partial<UiState>, hasBackup = false): FakeElement {
   installFakeDom({});
   const state = { ...initialState(BOARD.id), ...patch };
   const deps: ActionDeps = {
@@ -38,6 +38,7 @@ function render(patch: Partial<UiState>): FakeElement {
     quiet: () => undefined,
     start: () => undefined,
     connected: () => true,
+    hasBackup: () => hasBackup,
     demo: false,
     releaseTag: () => null,
     loadSampleBackup: () => undefined,
@@ -65,6 +66,37 @@ describe("action panel", () => {
     expect(render({ tab: "install", src: "release" }).textContent).not.toContain(
       "Installing your own file",
     );
+  });
+
+  it("drops the needs-a-backup notes once the session holds a backup of this node", () => {
+    const need = "needs a backup of this node first";
+    expect(render({ tab: "install", src: "local" }, false).textContent).toContain(need);
+    expect(render({ tab: "install", src: "local" }, true).textContent).not.toContain(need);
+    const fresh = { tab: "install" as const, keep: false };
+    expect(render(fresh, false).textContent).toContain("Needs a backup first");
+    expect(render(fresh, false).textContent).toContain("A backup from this session is required");
+    expect(render(fresh, true).textContent).not.toContain("Needs a backup first");
+    expect(render(fresh, true).textContent).not.toContain("is required");
+  });
+
+  it("asks for Everything or Data only on an nRF52 restore when the backup holds an app", () => {
+    const bk = {
+      name: "b.embackup",
+      from: "x",
+      same: true,
+      full: true,
+      hasApp: true,
+      content: "app, lfs",
+      parsed: { unencrypted: false, warning: null },
+    };
+    const withApp = render({ tab: "restore", bk }).textContent;
+    expect(withApp).toContain("Everything");
+    expect(withApp).toContain("App and data, as backed up");
+    expect(withApp).toContain("Keep the node's app");
+    expect(withApp).not.toContain("The app stays as it is on the node");
+    const without = render({ tab: "restore", bk: { ...bk, hasApp: false } }).textContent;
+    expect(without).not.toContain("Everything");
+    expect(without).toContain("The app stays as it is on the node");
   });
 
   it("keeps password managers from offering to save the backup passphrase", () => {

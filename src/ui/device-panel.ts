@@ -13,6 +13,18 @@ export interface Fact {
   badge?: string;
 }
 
+/**
+ * What the node is doing when it is not running its app: in its bootloader or the maint tool, as
+ * an action leaves it. `doing` names the running action ("backup"). Null while the app runs (or
+ * is not known to), so the facts Connect read stand.
+ */
+export function modeFact(mode: string | undefined, doing: string | null): Fact | null {
+  const where =
+    mode === "bootloader" ? "In its bootloader" : mode === "maint" ? "In the maint tool" : null;
+  if (where === null) return null;
+  return { label: "State", value: doing === null ? where : `${where} (${doing} running)` };
+}
+
 /** Where the connection to the chosen board stands, and what is known about the node. */
 export interface ConnectionView {
   status: "disconnected" | "connecting" | "connected";

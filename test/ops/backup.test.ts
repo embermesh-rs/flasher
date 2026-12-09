@@ -49,6 +49,30 @@ describe("backup", () => {
     expect(back.files.get("full.bin")).toEqual(d.flash);
   });
 
+  it("ends the read step before the save dialog opens, and logs the name it chose", async () => {
+    const d = oursFlash();
+    const t = makeCtx();
+    const events: string[] = [];
+    t.ctx.endStep = () => events.push("end step");
+    t.ctx.progress = (p) => events.push(`progress ${p.step}`);
+    await backup(
+      d,
+      {
+        passphrase: PASS,
+        save: () => {
+          events.push("save dialog");
+          return Promise.resolve("my-own-name.embackup");
+        },
+      },
+      newSession(),
+      t.ctx,
+    );
+    expect(events.indexOf("end step")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("end step")).toBeLessThan(events.indexOf("save dialog"));
+    const saved = t.logs.find((l) => l.text.startsWith("Saved "));
+    expect(saved?.text).toMatch(/^Saved my-own-name\.embackup, sha256 [0-9a-f]{64}$/);
+  });
+
   it("refuses when the two reads differ and keeps nothing", async () => {
     const d = oursFlash();
     d.corruptReadNumber = 2;
@@ -101,7 +125,7 @@ describe("backup", () => {
     await expect(
       backup(
         d,
-        { passphrase: null, save: () => Promise.reject(new Error("disk full")) },
+        { passphrase: null, save: () => Promise.reject<undefined>(new Error("disk full")) },
         s,
         makeCtx().ctx,
       ),
