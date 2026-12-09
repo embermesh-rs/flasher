@@ -57,7 +57,7 @@ import {
 import { boardLabel, emCode, isAborted, messageOf, restate, sha256Hex } from "../util";
 import { firmwareText } from "../node-version";
 import { queryAppVersion, type AppQueryOptions } from "./app-query";
-import { DFU_BAUD, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
+import { DFU_BAUD, dfuDurationMs, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
 import { NRF52840_UNLOCK_REV, makeInitPacket, parseInitPacket, readDfuZip } from "./dfupkg";
 import {
   bluetoothDfuText,
@@ -768,7 +768,11 @@ export class Nrf52 implements DeviceDriver {
         `The image there before reaches further than this app: the DFU also clears ${String(Math.ceil((padded.bin.length - pkg.bin.length) / 1024))} KiB past it, so it takes longer.`,
       );
     }
-    ctx.log("info", `Sending ${label} (${String(send.bin.length)} bytes) over serial DFU.`);
+    const secs = Math.max(1, Math.round(dfuDurationMs(send.bin.length, this.#dfuTiming) / 1000));
+    ctx.log(
+      "info",
+      `Sending ${label} (${String(send.bin.length)} bytes) over serial DFU; this takes about ${String(secs)} s.`,
+    );
     const done = { sent: false };
     try {
       await withPort(port, { baudRate: DFU_BAUD, state: this.#state }, async (io) => {

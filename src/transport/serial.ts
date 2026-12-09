@@ -47,6 +47,8 @@ export interface GetOptions extends WaitOptions {
 }
 
 const POLL_MS = 200;
+/** How long releasing a port waits on a write the device never took (see withPort). */
+const STUCK_RELEASE_MS = 2000;
 
 function err(
   code: SerialErrorCode,
@@ -390,6 +392,9 @@ export async function withPort<T>(
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let writer: WritableStreamDefaultWriter<Uint8Array> | undefined;
   const link = { lost: false };
+  // Writes not yet taken by the device. One still pending at the end means the device stopped
+  // reading (fn gave up on it): then the port is released without waiting for it to drain.
+  let writing = 0;
   const onDisc = (): void => {
     link.lost = true;
   };
@@ -469,10 +474,13 @@ export async function withPort<T>(
         return res.value;
       },
       async write(data) {
+        writing++;
         try {
           await w.write(data);
         } catch (e) {
           throw err("SERIAL_LOST", "The device went away while writing.", o.state, e);
+        } finally {
+          writing--;
         }
       },
     };
@@ -481,19 +489,32 @@ export async function withPort<T>(
     result = { ok: false, error: e };
   }
 
+  const stuck = writing > 0;
+  // With a stuck write, abort() and close() may wait for data the device will never take (the
+  // abort waits for the write in flight; the OS close waits for the output to drain). Give each
+  // a short bound and move on; their late outcome is ignored.
+  const settle = async (p: Promise<unknown>): Promise<void> => {
+    if (!stuck) {
+      await p;
+      return;
+    }
+    p.catch(() => undefined);
+    await Promise.race([p, sleep(STUCK_RELEASE_MS)]);
+  };
   let closeError: unknown;
   try {
     // cancel() settles any pending read, so releaseLock() cannot be refused for a pending read.
     await reader?.cancel().catch(() => undefined);
     reader?.releaseLock();
-    await writer?.abort().catch(() => undefined);
+    // abort() discards queued data (Web Serial flushes the transmit buffer) and fails the write.
+    if (writer) await settle(writer.abort().catch(() => undefined));
     writer?.releaseLock();
   } catch (e) {
     closeError = e;
   }
   port.removeEventListener("disconnect", onDisc);
   try {
-    await port.close();
+    await settle(port.close());
   } catch (e) {
     // A vanished device cannot be closed cleanly; that is not worth reporting on top of a failure.
     if (!link.lost) closeError ??= e;

@@ -287,6 +287,36 @@ describe("openPort", () => {
 });
 
 describe("withPort", () => {
+  it("releases the port without waiting for a write the device never takes", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = new FakeSerial();
+      const port = s.add(0x239a, 0x0029);
+      port.stallWrites = true;
+      port.closeHangs = true;
+      const run = withPort(asPort(port), { baudRate: 115200 }, async (io) => {
+        // The caller bounds its write, as dfuSend does, and gives up on it.
+        await Promise.race([
+          io.write(new Uint8Array([1])),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => {
+              reject(new Error("write timed out"));
+            }, 50),
+          ),
+        ]);
+      });
+      const outcome = run.then(
+        () => "resolved",
+        (e: unknown) => (e instanceof Error ? e.message : "?"),
+      );
+      await vi.advanceTimersByTimeAsync(50 + 2000 + 2000);
+      expect(await outcome).toBe("write timed out");
+      expect(port.closeCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reads, writes, then releases locks and closes", async () => {
     const s = new FakeSerial();
     const port = s.add(0x2fe3, 0x0006);
