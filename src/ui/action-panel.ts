@@ -7,7 +7,6 @@ import { espReadSeconds, formatDuration, formatSize } from "./format";
 import {
   canStart,
   confirmCode,
-  newNodeBlank,
   newNodeOffered,
   PASSPHRASE_RULE,
   passphraseProblem,
@@ -216,16 +215,25 @@ function backupBox(
 }
 
 /**
- * A form of its own around passphrase inputs, so a password manager does not take another field
- * of the page (the board search, holding the board name) for a username and offer to save the
- * passphrase under it. With autocomplete="off" here and on the inputs, and nothing to submit.
+ * A plain box around passphrase inputs. Not a <form>: there is nothing to submit, and Chrome
+ * treats a form with a field like a password as a login.
  */
-function passphraseForm(cls: string, ...children: Child[]): HTMLFormElement {
-  const form = h("form", { class: cls, autocomplete: "off" }, ...children);
-  form.addEventListener("submit", (e) => {
-    e.preventDefault();
-  });
-  return form;
+function passphraseForm(cls: string, ...children: Child[]): HTMLElement {
+  return h("div", { class: cls }, ...children);
+}
+
+/**
+ * A passphrase field: type="text" masked by CSS (class "secret"), because Chrome's password
+ * manager offers to save anything of type="password" and autocomplete="off" does not stop it.
+ */
+function secretAttrs(): Record<string, string> {
+  return {
+    type: "text",
+    class: "secret",
+    autocomplete: "off",
+    autocapitalize: "off",
+    spellcheck: "false",
+  };
 }
 
 /**
@@ -248,9 +256,8 @@ function passphraseFields(
     describedBy: string,
   ): HTMLElement => {
     const input = h("input", {
-      type: "password",
+      ...secretAttrs(),
       id,
-      autocomplete: "off",
       value,
       "aria-describedby": describedBy,
       "data-key": id,
@@ -535,12 +542,8 @@ export function renderActionPanel(
             checkbox(
               "new-node",
               skipBackupChosen(board, s, deps.hasBackup()),
-              newNodeBlank(board)
-                ? "This node has no firmware, so there's nothing to back up"
-                : "This is a new node: install without a backup",
-              newNodeBlank(board)
-                ? "Install without a backup. You are asked to confirm before anything is written."
-                : "Anything on this node now, including any identity, contacts and settings, will not be saved and may be lost. You are asked to confirm before anything is written.",
+              "This is a new node: install without a backup",
+              "Anything on this node now, including any identity, contacts and settings, will not be saved and may be lost. You are asked to confirm before anything is written.",
               (c) => {
                 deps.update({ newNode: c });
               },
@@ -659,9 +662,8 @@ export function renderActionPanel(
     let unlock: HTMLElement | null = null;
     if (bk?.encrypted === true && !deps.demo) {
       const pass = h("input", {
-        type: "password",
+        ...secretAttrs(),
         id: "rpass",
-        autocomplete: "off",
         value: s.rpass,
         "data-key": "rpass",
       });

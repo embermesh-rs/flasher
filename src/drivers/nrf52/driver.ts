@@ -54,7 +54,7 @@ import {
   type RunCtx,
   type WriteOptions,
 } from "../types";
-import { emCode, isAborted, messageOf, restate, sha256Hex } from "../util";
+import { boardLabel, emCode, isAborted, messageOf, restate, sha256Hex } from "../util";
 import { firmwareText } from "../node-version";
 import { queryAppVersion, type AppQueryOptions } from "./app-query";
 import { DFU_BAUD, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
@@ -314,7 +314,7 @@ export class Nrf52 implements DeviceDriver {
             this.#usb.bootloader,
             ctx,
             o.purpose ??
-              `Choose the ${this.board.name}'s bootloader port in the list, then press Connect.`,
+              `Choose the ${boardLabel(this.board.name)}'s bootloader port in the list, then press Connect.`,
             this.#tapMs,
           )
         : await waitBack(this.#usb.bootloader, this.#autoWaitMs(ctx), {
@@ -519,7 +519,7 @@ export class Nrf52 implements DeviceDriver {
     const port =
       granted ??
       (await ctx.ui.pickPort({
-        purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
+        purpose: `Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
         filters,
       }));
     this.#checkAbort(ctx);
@@ -556,7 +556,7 @@ export class Nrf52 implements DeviceDriver {
       this.#getPort(
         this.#usb.bootloader,
         ctx,
-        `The ${this.board.name} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, ${lower(doublePressText(this.board.name))}.`,
+        `The ${boardLabel(this.board.name)} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, ${lower(doublePressText(this.board.name))}.`,
       ),
     );
     this.#atBootloader(boot, this.#picked);
@@ -599,7 +599,7 @@ export class Nrf52 implements DeviceDriver {
       this.#getPort(
         this.#drivePortFilters(),
         ctx,
-        `Choose the ${name}'s bootloader port in the list (it came with ${driveText(name)}), then press Connect.`,
+        `Choose the ${boardLabel(name)}'s bootloader port in the list (it came with ${driveText(name)}), then press Connect.`,
         this.#tapMs,
       ),
     );
@@ -663,7 +663,7 @@ export class Nrf52 implements DeviceDriver {
     if (loose.length === 0 || !matchesFilters(port, loose)) return false;
     const yes = await ctx.ui.confirm({
       title: "Is the board in its bootloader?",
-      body: `This port could be the ${this.board.name}'s bootloader or the app running on it. Answer yes only if its bootloader drive (with INFO_UF2.TXT) is showing right now.`,
+      body: `This port could be the ${boardLabel(this.board.name)}'s bootloader or the app running on it. Answer yes only if its bootloader drive (with INFO_UF2.TXT) is showing right now.`,
       action: "Yes, in its bootloader",
       cancel: "No",
     });
@@ -732,7 +732,7 @@ export class Nrf52 implements DeviceDriver {
     return this.#getPort(
       this.#usb.bootloader,
       ctx,
-      `Choose the ${this.board.name}'s bootloader port in the list, then press Connect.`,
+      `Choose the ${boardLabel(this.board.name)}'s bootloader port in the list, then press Connect.`,
     );
   }
 
@@ -967,7 +967,7 @@ export class Nrf52 implements DeviceDriver {
     this.#maintPort ??= await this.#getPort(
       this.#usb.maint,
       ctx,
-      `Choose the maintenance tool's port in the list, then press Connect. The ${this.board.name} now runs the backup tool in place of its app.`,
+      `Choose the maintenance tool's port in the list, then press Connect. The ${boardLabel(this.board.name)} now runs the backup tool in place of its app.`,
     );
     return this.#maintPort;
   }
@@ -1064,7 +1064,7 @@ export class Nrf52 implements DeviceDriver {
       if (!(e instanceof DeviceError && e.code === "MAINT_WRITE_DISABLED")) throw e;
       await ctx.ui.instruct({
         title: "Power-cycle the board",
-        body: `${e.message} Nothing was written. Unplug the ${this.board.name}, plug it back in, then continue.`,
+        body: `${e.message} Nothing was written. Unplug the ${boardLabel(this.board.name)}, plug it back in, then continue.`,
         action: "Continue",
       });
       this.#checkAbort(ctx);
@@ -1102,7 +1102,7 @@ export class Nrf52 implements DeviceDriver {
       const drive = await this.#orWaiting(
         ctx,
         ctx.ui.pickDrive({
-          purpose: `Open the drive that appeared on your computer (${driveText(name)}). Choose its two files, INFO_UF2.TXT and CURRENT.UF2. The flasher only reads them, to confirm the board.\n\nNo drive? ${doublePressText(name)}, then choose it.`,
+          purpose: `Open the drive that appeared on your computer (${driveText(name)}). The flasher only reads its two files, to confirm the board.\n\nNo drive? ${doublePressText(name)}, then choose it.`,
         }),
       );
       this.#checkAbort(ctx);
@@ -1262,7 +1262,7 @@ export class Nrf52 implements DeviceDriver {
       const port =
         granted ??
         (await ctx.ui.pickPort({
-          purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
+          purpose: `Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
           filters: [...this.#usb.app, ...this.#usb.maint, ...this.#usb.bootloader],
         }));
       this.#checkAbort(ctx);
@@ -1575,7 +1575,7 @@ export class Nrf52 implements DeviceDriver {
       if (!this.#appAreaChanged && !this.#broken && this.#mode === "bootloader") {
         await ctx.ui.instruct({
           title: "Restart the board",
-          body: `Press the reset button of the ${this.board.name} once (or unplug it and plug it back in) so it leaves its bootloader and starts its app. Nothing was written to it.`,
+          body: `Press the reset button of the ${boardLabel(this.board.name)} once (or unplug it and plug it back in) so it leaves its bootloader and starts its app. Nothing was written to it.`,
           action: "Done",
         });
         this.#mode = "unknown";

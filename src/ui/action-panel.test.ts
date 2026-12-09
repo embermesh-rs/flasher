@@ -54,7 +54,7 @@ function render(patch: Partial<UiState>, hasBackup = false, board: UiBoard = BOA
 }
 
 function passwordInputs(host: FakeElement): FakeElement[] {
-  return host.all().filter((e) => e.tagName === "INPUT" && e.attrs.get("type") === "password");
+  return host.all().filter((e) => e.tagName === "INPUT" && e.attrs.get("class") === "secret");
 }
 
 describe("action panel", () => {
@@ -68,12 +68,12 @@ describe("action panel", () => {
     expect(render({ tab: "erase" }).textContent).not.toContain("new node");
   });
 
-  it("on a node with no firmware, shows the box ticked with the nothing-to-back-up wording", () => {
-    const blank = { ...BOARD, firmware: "Nothing installed (blank)", nodeBlank: true };
+  it("on a node with no firmware, leaves the box unticked", () => {
+    const blank = { ...BOARD, firmware: "Nothing installed (blank)" };
     const host = render({ tab: "install" }, false, blank);
-    expect(host.textContent).toContain("This node has no firmware, so there's nothing to back up");
+    expect(host.textContent).toContain("This is a new node: install without a backup");
     const box = host.all().find((e) => e.attrs.get("data-key") === "new-node");
-    expect(box?.attrs.has("checked")).toBe(true);
+    expect(box?.attrs.has("checked")).toBe(false);
   });
 
   it("says up front that installing your own file needs a backup of this node", () => {
@@ -122,14 +122,14 @@ describe("action panel", () => {
     const inputs = passwordInputs(host);
     expect(inputs).toHaveLength(2);
     for (const input of inputs) {
+      // type=password makes Chrome offer to save it; the text is masked by CSS instead.
+      expect(input.attrs.get("type")).toBe("text");
       expect(input.attrs.get("autocomplete")).toBe("off");
-      // In a form of their own, with no other text field to take for a username.
-      const form = input.parent?.parent;
-      expect(form?.tagName).toBe("FORM");
-      expect(form?.attrs.get("autocomplete")).toBe("off");
-      const fields = form?.all().filter((e) => e.tagName === "INPUT") ?? [];
-      expect(fields.every((e) => e.attrs.get("type") === "password")).toBe(true);
+      expect(input.attrs.get("autocapitalize")).toBe("off");
+      expect(input.attrs.get("spellcheck")).toBe("false");
     }
+    expect(host.all().some((e) => e.tagName === "FORM")).toBe(false);
+    expect(host.all().some((e) => e.attrs.get("type") === "password")).toBe(false);
   });
 
   it("does the same for the passphrase that opens a backup", () => {
@@ -138,7 +138,8 @@ describe("action panel", () => {
       bk: { name: "b.embackup", from: "x", same: true, full: false, content: "", encrypted: true },
     });
     const [input] = passwordInputs(host);
+    expect(input?.attrs.get("type")).toBe("text");
     expect(input?.attrs.get("autocomplete")).toBe("off");
-    expect(input?.parent?.parent?.tagName).toBe("FORM");
+    expect(host.all().some((e) => e.tagName === "FORM")).toBe(false);
   });
 });

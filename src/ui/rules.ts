@@ -154,14 +154,9 @@ export function newNodeOffered(board: UiBoard, s: UiState, hasBackup: boolean): 
   return board.firmware !== "EmberMesh";
 }
 
-/** True when the box is shown as this node having no firmware (pre-ticked unless unticked). */
-export function newNodeBlank(board: UiBoard): boolean {
-  return board.nodeBlank === true && board.chip !== "nRF54L15";
-}
-
-/** Whether the install skips the backup: offered, and ticked (a blank node starts ticked). */
+/** Whether the install skips the backup: offered, and ticked by the user. */
 export function skipBackupChosen(board: UiBoard, s: UiState, hasBackup: boolean): boolean {
-  return newNodeOffered(board, s, hasBackup) && (s.newNode ?? newNodeBlank(board));
+  return newNodeOffered(board, s, hasBackup) && s.newNode === true;
 }
 
 export function canStart(board: UiBoard, s: UiState): boolean {

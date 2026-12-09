@@ -119,14 +119,31 @@ describe("step counter", () => {
     ).toBe(2);
     expect(portStep("Choose the maintenance tool's port in the list, then press Connect.")).toBe(4);
   });
-  it("words the title with the step and the total, or plainly without", () => {
-    expect(stepTitle(2, ACTION_STEPS)).toBe("Step 1 of 3: choose the bootloader port");
-    expect(stepTitle(3, INSTALL_STEPS)).toBe("Step 2 of 2: choose the bootloader drive");
-    expect(stepTitle(4, ACTION_STEPS)).toBe("Step 3 of 3: choose the maintenance tool's port");
+  it("words the title with the step number only, or plainly without", () => {
+    expect(stepTitle(2, 1)).toBe("Step 1: choose the bootloader port");
+    expect(stepTitle(3, 2)).toBe("Step 2: choose the bootloader drive");
+    expect(stepTitle(4, 3)).toBe("Step 3: choose the maintenance tool's port");
     expect(stepTitle(3, null)).toBe("Choose the bootloader drive");
-    // Connect has one choice: no counting. A step outside the run's list is plain too.
-    expect(stepTitle(1, CONNECT_STEPS)).toBe("Choose the node's port");
-    expect(stepTitle(1, ACTION_STEPS)).toBe("Choose the node's port");
+  });
+  it("counts the pickers actually shown: a reused port leaves the drive as Step 1", async () => {
+    const doc = installFakeDom({ serial: { requestPort: vi.fn() } });
+    const ui = createUserPort();
+    ui.setSteps(INSTALL_STEPS);
+    const p = ui.pickDrive({ purpose: "Open the drive (a drive named X)." });
+    const dlg = await dialogOf(doc);
+    expect(dlg.textContent).toContain("Step 1: choose the bootloader drive");
+    expect(dlg.textContent).not.toContain(" of ");
+    // The instruction is given once: the purpose says to open the drive, the dialog how to pick.
+    expect(dlg.textContent.match(/INFO_UF2\.TXT/g)).toHaveLength(1);
+    dlg.byText("BUTTON", "Cancel")?.click();
+    await expect(p).rejects.toBeInstanceOf(UserCancelledError);
+    // A new run starts counting again.
+    ui.setSteps(ACTION_STEPS);
+    const q = ui.pickDrive({ purpose: "Open the drive." });
+    const dlg2 = await dialogOf(doc);
+    expect(dlg2.textContent).toContain("Step 1: choose the bootloader drive");
+    dlg2.byText("BUTTON", "Cancel")?.click();
+    await expect(q).rejects.toBeInstanceOf(UserCancelledError);
   });
   it("counts in the dialog title and lists the steps before the first pick", async () => {
     const doc = installFakeDom({ serial: { requestPort: vi.fn() } });
@@ -137,7 +154,7 @@ describe("step counter", () => {
       filters: [{ usbVendorId: 1 }],
     });
     const dlg = await dialogOf(doc);
-    expect(dlg.textContent).toContain("Step 1 of 3: choose the bootloader port");
+    expect(dlg.textContent).toContain("Step 1: choose the bootloader port");
     expect(dlg.textContent).toContain("You'll be asked to choose up to 3 things:");
     expect(dlg.textContent).toContain("the maintenance tool's port");
     expect(dlg.textContent).toContain("Nothing is written until you confirm.");

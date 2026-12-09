@@ -284,7 +284,6 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       // connected must not keep the old one); identify gave none.
       deviceId: isNrf(conn.driver) ? (conn.driver.deviceId ?? "") : (conn.identity.deviceId ?? ""),
       firmware: FIRMWARE_LABEL[conn.identity.firmware],
-      nodeBlank: conn.identity.firmware === "blank",
       // What the node reported at Connect; a write since then makes it stale.
       nodeVersion: conn.stale ? null : (conn.identity.version ?? null),
     };

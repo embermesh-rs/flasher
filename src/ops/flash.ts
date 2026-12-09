@@ -724,12 +724,18 @@ export async function flash(
   // Addendum 10: nothing about an nRF54L15's app proves it is EmberMesh, so a backup is always
   // required there, whatever the image and keepData say.
   const skip = r.skipBackup === true && !nrf54;
-  const needed = nrf54 || (!skip && needsBackup(r.image, r.keepData, id));
+  // No app on the node and its data kept: the install writes only the app area and leaves the
+  // data alone, so there is nothing to back up. Start fresh still needs a backup or the box.
+  const blankKept = r.keepData && id.firmware === "blank" && !nrf54;
+  const needed = nrf54 || (!skip && !blankKept && needsBackup(r.image, r.keepData, id));
   if (needed && backup === null) {
     throw new OpError(
       "E_NO_BACKUP",
       "Back up this device first. Installing here can erase its identity and contacts.",
     );
+  }
+  if (blankKept && !skip && backup === null) {
+    ctx.log("info", "No firmware on the node, and its data is kept: no backup needed.");
   }
   // One confirm for the one decision: the facts, then each thing the user agrees to.
   const noBackup = skip && backup === null;
