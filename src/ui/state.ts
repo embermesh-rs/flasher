@@ -59,6 +59,8 @@ export interface UiBoard {
   wipeUf2?: string | null;
   /** The firmware version the connected node reported at Connect (null: not reported). */
   nodeVersion?: NodeVersion | null;
+  /** Identify found no firmware on the connected node (blank flash or app area). */
+  nodeBlank?: boolean;
 }
 
 export interface RestoreFile {
@@ -130,6 +132,11 @@ export interface UiState {
   bkError: string | null;
   /** Erase: also offer to save the safety backup as an encrypted file. */
   saveSafety: boolean;
+  /**
+   * Install: "This is a new node: install without a backup". Null until the user touches it; then
+   * it follows the node (ticked for a node with no firmware).
+   */
+  newNode: boolean | null;
 }
 
 export function initialState(boardId: string | null): UiState {
@@ -156,6 +163,7 @@ export function initialState(boardId: string | null): UiState {
     rpass: "",
     bkError: null,
     saveSafety: false,
+    newNode: null,
   };
 }
 

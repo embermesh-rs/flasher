@@ -99,6 +99,18 @@ writes anything.
 
 A backup taken earlier in the same browser tab counts. Reloading the page loses it.
 
+**A new node.** When a backup would be required (and the node is not an nRF54L15), Install shows
+**This is a new node: install without a backup**. Tick it and the page skips the backup. It asks
+once, before it writes, and says plainly what is at risk: anything on the node now, including any
+identity, contacts and settings, will not be saved and may be lost. If the node has no firmware at
+all (blank), the box starts ticked and reads **This node has no firmware, so there's nothing to back
+up**; you still confirm. The box is only on Install: OTAFIX, Restore, Recover and Erase keep their
+own rules. The other checks stay: the node's device ID, Keep identity against a file that would
+overwrite the data, and the data-window refusals.
+
+If an install stops on a node with no app, the page says the board is waiting in its bootloader with
+no app, and to run Install again.
+
 How it installs:
 
 - ESP32-S3: the app goes into the first app slot and the boot slot is reset. Identity and contacts

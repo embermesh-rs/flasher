@@ -132,6 +132,30 @@ describe("install", () => {
     expect(req.ota.entry.kind).toBe("esp-ota");
   });
 
+  it("passes the new-node box as skipBackup only when it is offered and ticked", async () => {
+    const calls: Call[] = [];
+    const esp = board("ESP32-S3", "xiao-esp32s3");
+    // A running EmberMesh node keeps its data without a backup: the box is not offered.
+    await runAction(
+      "install",
+      input({ newNode: true }, { ...esp, firmware: "EmberMesh" }),
+      fakeOps(calls),
+    );
+    await runAction(
+      "install",
+      input({ newNode: true }, { ...esp, firmware: "Unknown" }),
+      fakeOps(calls),
+    );
+    await runAction("install", input({}, { ...esp, firmware: "Unknown" }), fakeOps(calls));
+    await runAction(
+      "install",
+      input({}, { ...esp, firmware: "Nothing installed (blank)", nodeBlank: true }),
+      fakeOps(calls),
+    );
+    const skips = calls.map((c) => (c.req as { skipBackup: boolean }).skipBackup);
+    expect(skips).toEqual([false, true, false, true]);
+  });
+
   it("uses the default role and passes start fresh as keepData false", async () => {
     const calls: Call[] = [];
     await runAction("install", input({ keep: false }), fakeOps(calls));

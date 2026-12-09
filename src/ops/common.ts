@@ -550,12 +550,9 @@ export class Run {
     } catch (e) {
       if (!this.wrote) journalClear();
       if (this.wrote && e instanceof DeviceError) {
+        // Not logged here: the thrown error is what the caller reports, once.
         const msg = `${e.message} ${advice(this.#op, e.state)}`;
-        this.#ctx.log("error", msg);
         throw new DeviceError(e.code, e.state, msg, { cause: e });
-      }
-      if (this.wrote) {
-        this.#ctx.log("error", `${this.#op} stopped after writing began: ${errText(e)}`);
       }
       throw e;
     }

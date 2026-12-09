@@ -9,10 +9,12 @@ import {
   confirmCode,
   EXT_KEY,
   lightingFor,
+  newNodeOffered,
   passphraseOk,
   passphraseProblem,
   PASSPHRASE_RULE,
   regionOps,
+  skipBackupChosen,
   typedMatches,
 } from "./rules";
 import { initialState, type UiBoard, type UiState } from "./state";
@@ -269,5 +271,37 @@ describe("passphraseProblem", () => {
   });
   it("is empty for a good pair", () => {
     expect(passphraseProblem("1234567890", "1234567890")).toBe("");
+  });
+});
+
+describe("new node: install without a backup", () => {
+  const board = (over: Partial<UiBoard> = {}): UiBoard =>
+    ({ chip: "ESP32-S3", firmware: "EmberMesh", ...over }) as UiBoard;
+  const st = (over: Partial<UiState> = {}): UiState => ({ ...initialState("x"), ...over });
+
+  it("is not offered when a release keeps data on an EmberMesh node, or a backup exists", () => {
+    expect(newNodeOffered(board(), st(), false)).toBe(false);
+    expect(newNodeOffered(board({ firmware: "Other firmware (not EmberMesh)" }), st(), true)).toBe(
+      false,
+    );
+  });
+  it("is offered when a backup would be required, never on an nRF54L15 or off the Install tab", () => {
+    expect(newNodeOffered(board({ firmware: "Unknown" }), st(), false)).toBe(true);
+    expect(newNodeOffered(board(), st({ keep: false }), false)).toBe(true);
+    expect(newNodeOffered(board({ chip: "nRF54L15", firmware: "Unknown" }), st(), false)).toBe(
+      false,
+    );
+    expect(newNodeOffered(board({ firmware: "Unknown" }), st({ tab: "restore" }), false)).toBe(
+      false,
+    );
+    expect(newNodeOffered(board({ firmware: "Unknown" }), st({ tab: "erase" }), false)).toBe(false);
+  });
+  it("starts ticked on a node with no firmware and follows the user after that", () => {
+    const blank = board({ firmware: "Nothing installed (blank)", nodeBlank: true });
+    expect(skipBackupChosen(blank, st(), false)).toBe(true);
+    expect(skipBackupChosen(blank, st({ newNode: false }), false)).toBe(false);
+    const other = board({ firmware: "Unknown" });
+    expect(skipBackupChosen(other, st(), false)).toBe(false);
+    expect(skipBackupChosen(other, st({ newNode: true }), false)).toBe(true);
   });
 });

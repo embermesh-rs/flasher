@@ -1053,3 +1053,58 @@ describe("nRF52 journal and resume", () => {
     expect(journal()).toBeNull();
   });
 });
+
+describe("nRF52 install on a node with no app", () => {
+  it("still requires a backup without the new-node option", async () => {
+    const r = await rig();
+    r.fb.appArea.fill(0xff);
+    const e = await failure(
+      flash(
+        r.driver(),
+        { image: r.images.app, role: "companion", keepData: true },
+        r.session,
+        r.ctx().ctx,
+      ),
+    );
+    expect(e.code).toBe("E_NO_BACKUP");
+  });
+
+  it("skipBackup installs after one confirm that says what is at risk", async () => {
+    const r = await rig();
+    r.fb.appArea.fill(0xff);
+    const t = r.ctx();
+    await flash(
+      r.driver(),
+      { image: r.images.app, role: "companion", keepData: true, skipBackup: true },
+      r.session,
+      t.ctx,
+    );
+    expect(r.confirms.map((c) => c.title)).toEqual(["Install firmware"]);
+    expect(r.bodies[0]).toContain("This node has no firmware, so there's nothing to back up.");
+    expect(startsWith(r.fb.appArea, r.appBin)).toBe(true);
+    expect(r.session.backups).toEqual([]);
+  });
+
+  it("a failed install with no app put back says so once, without claiming the app was put back", async () => {
+    const r = await rig();
+    r.fb.appArea.fill(0xff);
+    r.fb.dfuSilentAfterData = 2;
+    const t = r.ctx();
+    const e = await failure(
+      flash(
+        r.driver(),
+        { image: r.images.app, role: "companion", keepData: true, skipBackup: true },
+        r.session,
+        t.ctx,
+      ),
+    );
+    expect(e.code).toBe("E_INTERRUPTED");
+    expect(e.message).toContain(
+      "The install was interrupted and the board is waiting in its bootloader with no app. Run Install again.",
+    );
+    expect(e.message).not.toContain("put back.");
+    expect(e.message).not.toContain("partly erased");
+    // The thrown error is reported once by the caller; the run does not log it as well.
+    expect(t.logs.filter((l) => l.level === "error")).toEqual([]);
+  });
+});

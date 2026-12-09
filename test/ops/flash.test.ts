@@ -213,7 +213,8 @@ describe("flash, verified image", () => {
     expect(err.state).toBe("interrupted");
     expect(err.code).toBe("ESP_INSTALL_FAILED");
     expect(err.message).toMatch(/may not start.*Recover/);
-    expect(t.logs.some((l) => l.level === "error")).toBe(true);
+    // Reported once, by the caller, from the thrown error: the run does not log it as well.
+    expect(t.logs.some((l) => l.level === "error")).toBe(false);
     expect(JSON.parse(journal() ?? "{}")).toEqual({ op: "flash", board: BOARD, step: "install" });
   });
 
@@ -462,5 +463,95 @@ describe("flash, local image", () => {
       ),
     ).rejects.toMatchObject({ code: "E_REFUSED" });
     expect(d.wrote()).toBe(false);
+  });
+
+  describe("new node: install without a backup", () => {
+    it("installs over a foreign node with no backup after one confirm that says what is at risk", async () => {
+      const d = foreignFlash();
+      const t = makeCtx();
+      await flash(
+        d,
+        { image: await release(), role: null, keepData: true, skipBackup: true },
+        newSession(),
+        t.ctx,
+      );
+      expect(d.calls.slice(-2)).toEqual(["install", "reset"]);
+      expect(t.ui.titles()).toEqual(["Install firmware"]);
+      const body = t.ui.asked[0]?.body ?? "";
+      expect(body).toContain(
+        "Anything on this node now, including any identity, contacts and settings, will not be saved and may be lost.",
+      );
+    });
+
+    it("Start fresh without a backup says there is no backup, not that the session backup is the copy", async () => {
+      const d = foreignFlash();
+      const t = makeCtx();
+      await flash(
+        d,
+        { image: await release(), role: null, keepData: false, skipBackup: true },
+        newSession(),
+        t.ctx,
+      );
+      const body = t.ui.asked[0]?.body ?? "";
+      expect(body).toContain("There is no backup.");
+      expect(body).not.toContain("session backup");
+    });
+
+    it("on a node with no firmware, the confirm says there is nothing to back up", async () => {
+      const d = foreignFlash();
+      d.flash.fill(0xff);
+      const t = makeCtx();
+      await flash(
+        d,
+        { image: await release(), role: null, keepData: true, skipBackup: true },
+        newSession(),
+        t.ctx,
+      );
+      expect(t.ui.titles()).toEqual(["Install firmware"]);
+      expect(t.ui.asked[0]?.body).toContain(
+        "This node has no firmware, so there's nothing to back up.",
+      );
+    });
+
+    it("without the flag a backup is still required, and a declined confirm writes nothing", async () => {
+      const d = foreignFlash();
+      await expect(
+        flash(
+          d,
+          { image: await release(), role: null, keepData: true, skipBackup: false },
+          newSession(),
+          makeCtx().ctx,
+        ),
+      ).rejects.toMatchObject({ code: "E_NO_BACKUP" });
+      const t = makeCtx();
+      t.ui.decline = ["Install firmware"];
+      await expect(
+        flash(
+          d,
+          { image: await release(), role: null, keepData: true, skipBackup: true },
+          newSession(),
+          t.ctx,
+        ),
+      ).rejects.toMatchObject({ code: "E_CANCELLED" });
+      expect(d.wrote()).toBe(false);
+    });
+
+    it("still refuses a whole-flash plan that keeps identity", async () => {
+      const d = oursFlash();
+      const t = makeCtx();
+      const e = await flash(
+        d,
+        {
+          image: localImage("vendor-full.bin", foreignMerged(), true),
+          role: null,
+          keepData: true,
+          skipBackup: true,
+        },
+        newSession(),
+        t.ctx,
+      ).catch((x: unknown) => x);
+      expect(e).toMatchObject({ code: "E_PLAN_OVERWRITES_DATA" });
+      expect(d.wrote()).toBe(false);
+    });
   });
 });

@@ -219,6 +219,7 @@ export class Nrf52 implements DeviceDriver {
    * longer earlier image is left behind.
    */
   #appEnd = 0;
+  #noAppLeft: "bootloader" | "maint" | null = null;
 
   constructor(
     readonly board: BoardInfo,
@@ -1560,7 +1561,12 @@ export class Nrf52 implements DeviceDriver {
     }
   }
 
+  get leftWithoutApp(): "bootloader" | "maint" | null {
+    return this.#noAppLeft;
+  }
+
   async reset(ctx: RunCtx): Promise<void> {
+    this.#noAppLeft = null;
     try {
       if (this.#mode === "app" || this.#mode === "unknown") {
         ctx.log("info", "The board is running its app.");
@@ -1578,6 +1584,7 @@ export class Nrf52 implements DeviceDriver {
       }
       const pkg = await this.#appToRestore();
       if (pkg === null) {
+        this.#noAppLeft = this.#mode === "maint" ? "maint" : "bootloader";
         ctx.log(
           "warn",
           `There is no app to put back, so the board stays ${this.#mode === "maint" ? "in the maint tool" : "in its bootloader"}. Install firmware to finish.`,

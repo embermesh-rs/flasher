@@ -143,6 +143,27 @@ export function passphraseProblem(pw1: string, pw2: string): string {
 }
 
 /** Whether the action button of the current tab is enabled. */
+/**
+ * Install: the box "This is a new node: install without a backup" is offered when a backup would
+ * otherwise be required and this tab has none. Never on an nRF54L15 (its backup is always
+ * required). A release install that keeps data on a node running EmberMesh needs no backup.
+ */
+export function newNodeOffered(board: UiBoard, s: UiState, hasBackup: boolean): boolean {
+  if (s.tab !== "install" || hasBackup || board.chip === "nRF54L15") return false;
+  if (s.src === "local" || !s.keep) return true;
+  return board.firmware !== "EmberMesh";
+}
+
+/** True when the box is shown as this node having no firmware (pre-ticked unless unticked). */
+export function newNodeBlank(board: UiBoard): boolean {
+  return board.nodeBlank === true && board.chip !== "nRF54L15";
+}
+
+/** Whether the install skips the backup: offered, and ticked (a blank node starts ticked). */
+export function skipBackupChosen(board: UiBoard, s: UiState, hasBackup: boolean): boolean {
+  return newNodeOffered(board, s, hasBackup) && (s.newNode ?? newNodeBlank(board));
+}
+
 export function canStart(board: UiBoard, s: UiState): boolean {
   if (s.running) return false;
   switch (s.tab) {
