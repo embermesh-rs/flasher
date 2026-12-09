@@ -45,6 +45,17 @@ export function releaseTools(release: () => Release | null): Nrf52Tools {
       }
       return rel.fetchVerified(entry);
     },
+    async wipe(board: string): Promise<VerifiedImage> {
+      const rel = release();
+      if (rel === null) {
+        throw new Error("No signed release is loaded, so the wipe tool is not available.");
+      }
+      const entry = rel.manifest.files.find((f) => f.kind === "wipe-dfu" && f.board === board);
+      if (entry === undefined) {
+        throw new Error(`Release ${rel.tag} has no wipe tool for ${board}.`);
+      }
+      return rel.fetchVerified(entry);
+    },
   };
 }
 

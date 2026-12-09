@@ -286,6 +286,52 @@ describe("openPort", () => {
   });
 });
 
+describe("busy retry", () => {
+  it("retries a first open that reports busy after re-enumeration, then runs", async () => {
+    const s = new FakeSerial();
+    const port = s.add(0x239a, 0x0029);
+    port.busyOpens = 1;
+    const fn = vi.fn(() => Promise.resolve(7));
+    const p = withPort(asPort(port), { baudRate: 115200, busyRetryMs: 3000 }, fn);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(await p).toBe(7);
+    expect(port.openCalls).toHaveLength(2);
+    expect(port.closeCalls).toBe(1);
+  });
+
+  it("closes a stale open handle (InvalidStateError) before the retry", async () => {
+    const s = new FakeSerial();
+    const port = s.add(0x239a, 0x0029);
+    port.busyOpens = 1;
+    port.busyError = new DOMException("open", "InvalidStateError");
+    const p = openPort(asPort(port), { baudRate: 115200 }, undefined, { ms: 3000 });
+    await vi.advanceTimersByTimeAsync(300);
+    await p;
+    expect(port.closeCalls).toBe(1);
+    expect(port.opened).toBe(true);
+  });
+
+  it("gives up with SERIAL_BUSY after the time is spent", async () => {
+    const s = new FakeSerial();
+    const port = s.add(0x239a, 0x0029);
+    port.busyOpens = 1000;
+    const p = codeOf(openPort(asPort(port), { baudRate: 115200 }, undefined, { ms: 3000 }));
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(await p).toBe("SERIAL_BUSY");
+    expect(port.openCalls.length).toBeGreaterThan(5);
+  });
+
+  it("does not retry other failures", async () => {
+    const s = new FakeSerial();
+    const port = s.add(0x239a, 0x0029);
+    port.openError = new Error("boom");
+    expect(await codeOf(openPort(asPort(port), { baudRate: 1 }, undefined, { ms: 3000 }))).toBe(
+      "SERIAL_OPEN_FAILED",
+    );
+    expect(port.openCalls).toHaveLength(1);
+  });
+});
+
 describe("withPort", () => {
   it("releases the port without waiting for a write the device never takes", async () => {
     vi.useFakeTimers();

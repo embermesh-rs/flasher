@@ -7,6 +7,9 @@ export class FakePort extends EventTarget {
   openCalls: SerialOptions[] = [];
   closeCalls = 0;
   openError: Error | null = null;
+  /** The next this-many opens fail with `busyError` (a port still held after re-enumeration). */
+  busyOpens = 0;
+  busyError: Error = new DOMException("Failed to open serial port.", "NetworkError");
   closeError: Error | null = null;
   readable: ReadableStream<Uint8Array> | null = null;
   writable: WritableStream<Uint8Array> | null = null;
@@ -34,6 +37,10 @@ export class FakePort extends EventTarget {
 
   open(o: SerialOptions): Promise<void> {
     this.openCalls.push(o);
+    if (this.busyOpens > 0) {
+      this.busyOpens--;
+      return Promise.reject(this.busyError);
+    }
     if (this.openError) return Promise.reject(this.openError);
     this.opened = true;
     this.readable = new ReadableStream<Uint8Array>({

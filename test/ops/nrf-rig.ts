@@ -258,7 +258,7 @@ export class NrfRig {
     return new Nrf52(
       this.fb.board,
       em,
-      { maint: () => Promise.resolve(maint) },
+      { maint: () => Promise.resolve(maint), wipe: () => Promise.resolve(this.images.wipe) },
       { ...OPTS(this.fb), ...o },
     );
   }
