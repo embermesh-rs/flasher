@@ -12,6 +12,10 @@ export class FakePort extends EventTarget {
   writable: WritableStream<Uint8Array> | null = null;
   written: Uint8Array[] = [];
   serialNumber: string | undefined;
+  /** The device stops taking data: every write (and so the writer's abort) never settles. */
+  stallWrites = false;
+  /** close() never settles (the OS waits for output that cannot drain). */
+  closeHangs = false;
   #rc: ReadableStreamDefaultController<Uint8Array> | null = null;
 
   constructor(
@@ -39,7 +43,9 @@ export class FakePort extends EventTarget {
     });
     this.writable = new WritableStream<Uint8Array>({
       write: (chunk) => {
+        if (this.stallWrites) return new Promise<void>(() => undefined);
         this.written.push(chunk);
+        return undefined;
       },
     });
     return Promise.resolve();
@@ -48,6 +54,7 @@ export class FakePort extends EventTarget {
   close(): Promise<void> {
     this.closeCalls++;
     if (this.closeError) return Promise.reject(this.closeError);
+    if (this.closeHangs) return new Promise<void>(() => undefined);
     this.opened = false;
     this.readable = null;
     this.writable = null;

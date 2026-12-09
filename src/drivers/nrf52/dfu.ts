@@ -20,6 +20,8 @@ const DFU_DATA_PACKET = 4;
 const DFU_STOP_DATA_PACKET = 5;
 /** A 4-byte SLIP frame that resets an overflowed OTAFIX receiver (see the resend in `dfuSend`). */
 const REVIVE_FRAME = Uint8Array.of(0xc0, 0, 0, 0, 0, 0xc0);
+/** Time for the bootloader's answer to the revive frame to arrive before it is dropped. */
+const REVIVE_SETTLE_MS = 20;
 // Update modes of START (adafruit-nrfutil 0.5.3.post16 nordicsemi/dfu/dfu_transport_serial.py,
 // DFU_UPDATE_MODE_BL = 2 and DFU_UPDATE_MODE_APP = 4; the bootloader's dfu_types.h DFU_UPDATE_BL
 // 0x02 and DFU_UPDATE_APP 0x04 in Adafruit_nRF52_Bootloader_OTAFIX lib/sdk11/.../bootloader_dfu).
@@ -52,6 +54,18 @@ export interface DfuTiming {
   minEraseWaitMs: number;
   /** Per-page write time: 1024 words x 0.1 ms = 102.4 ms (FLASH_PAGE_WRITE_TIME). */
   pageWriteMs: number;
+  /**
+   * Pause before every data frame (and its resends). Adafruit-derived bootloaders (stock 0.4.x,
+   * OTAFIX 0.9.x) ack a frame when it arrives, before it is written to flash, so an unpaced host
+   * runs ahead of the flash writes; the SLIP receiver then overflows, the CDC callback stops
+   * reading, TinyUSB stops arming the OUT endpoint, and the host write never completes. Bench
+   * (lab RAK3401, stock 0.4.3, 39 KB package, 2026-12-09): unpaced, 2 of 5 transfers stalled; 30 ms,
+   * 5 of 18 stalled and 3 more needed a resend, all in the first page; 60 ms, no stall in 12 (one
+   * resend, recovered), and a 472 KB app image went through clean.
+   */
+  frameGapMs: number;
+  /** Longest wait for one write to be taken by the device before giving up (DFU_TIMEOUT). */
+  writeTimeoutMs: number;
 }
 
 export const DFU_TIMING: Readonly<DfuTiming> = {
@@ -61,6 +75,8 @@ export const DFU_TIMING: Readonly<DfuTiming> = {
   pageEraseMs: 89.7,
   minEraseWaitMs: 500,
   pageWriteMs: (FLASH_PAGE_SIZE / 4) * 0.1,
+  frameGapMs: 60,
+  writeTimeoutMs: 5000,
 };
 
 // --- Framing -------------------------------------------------------------------------------
@@ -181,6 +197,25 @@ class FrameReader {
     }
   }
 
+  /**
+   * Drop every frame received so far, and whatever is already waiting on the port. Anything that
+   * arrived before a frame is sent cannot be its ack: it is a late ack of an earlier frame, or the
+   * bootloader's answer to the revive frame, and read as the ack of the next frame it would look
+   * like a refusal (bench, stock 0.4.3: every packet after a resend was "refused" once).
+   */
+  async discard(): Promise<void> {
+    this.#frames.length = 0;
+    for (;;) {
+      try {
+        this.#feed(await this.#io.read({ timeoutMs: 1 }));
+      } catch (e) {
+        if (e instanceof DeviceError && e.code === "SERIAL_TIMEOUT") break;
+        throw e;
+      }
+      this.#frames.length = 0;
+    }
+  }
+
   /** The next frame, or null if none arrives within timeoutMs. */
   async next(deadline: number): Promise<Uint8Array | null> {
     for (;;) {
@@ -241,11 +276,34 @@ export function eraseWaitMs(totalSize: number, t: DfuTiming = DFU_TIMING): numbe
 }
 
 /**
+ * About how long `dfuSend` takes for an image of `totalSize` bytes when every packet is acked at
+ * once: the erase wait, the gap before each data frame, and the page writes.
+ */
+export function dfuDurationMs(totalSize: number, timing: Partial<DfuTiming> = {}): number {
+  const t: DfuTiming = { ...DFU_TIMING, ...timing };
+  const frames = Math.ceil(totalSize / DFU_PACKET_MAX_SIZE);
+  const pages = Math.ceil(frames / FRAMES_PER_PAGE);
+  return eraseWaitMs(totalSize, t) + frames * t.frameGapMs + pages * t.pageWriteMs;
+}
+
+/**
+ * The message for a write the device never took: its USB receiver stopped. `started`: the
+ * bootloader acked START, so it has begun erasing the app area.
+ */
+function stalledMessage(started: boolean): string {
+  return started
+    ? "The bootloader's USB stopped responding during the update. Double-press reset to restart the bootloader, then run this step again."
+    : "The bootloader's USB stopped responding as the update began. If the app area was not changed yet, press reset once to return to the app; otherwise double-press reset to restart the bootloader. Then run this step again.";
+}
+
+/**
  * Send an application (or, with `pkg.kind` "bootloader", a bootloader) over legacy serial DFU. `io` must be open at 115200 baud on the
  * bootloader's port. The device state in a thrown DeviceError is "in-bootloader" until START is
- * first written, and "interrupted" from then on. Codes: DFU_TIMEOUT (no ack after the retries),
- * DFU_NACK (bootloader kept refusing the packet), DFU_ABORTED (ctx.signal, checked between
- * packets), DFU_PACKAGE (bad input); a transport error keeps its own code.
+ * first written, and "interrupted" from then on. Codes: DFU_TIMEOUT (no ack after the retries, or
+ * a write the device did not take within `writeTimeoutMs`; the caller releases the port, which
+ * `withPort` does without waiting for the stuck write), DFU_NACK (bootloader kept refusing the
+ * packet), DFU_ABORTED (ctx.signal, checked between packets), DFU_PACKAGE (bad input); a
+ * transport error keeps its own code.
  */
 export async function dfuSend(
   io: PortIO,
@@ -273,6 +331,23 @@ export async function dfuSend(
     if (ctx.signal.aborted) throw fail("DFU_ABORTED", "Cancelled.");
   };
   const pause = (ms: number): Promise<void> => guard(sleep(ms, ctx.signal, state));
+  /** io.write, bounded: a device whose USB stopped taking data never settles the write. */
+  const write = async (data: Uint8Array): Promise<void> => {
+    const w = io.write(data);
+    // If the timer wins, the write may still settle later; that outcome is not wanted any more.
+    w.catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(fail("DFU_TIMEOUT", stalledMessage(started)));
+      }, t.writeTimeoutMs);
+    });
+    try {
+      await guard(Promise.race([w, timeout]));
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   if (pkg.bin.length === 0) throw fail("DFU_PACKAGE", "The image is empty.");
   const kind = pkg.kind ?? "application";
@@ -282,9 +357,15 @@ export async function dfuSend(
   if (pkg.dat.length < 12) throw fail("DFU_PACKAGE", "The init packet is too short.");
 
   const rd = new FrameReader(io);
+  let started = false; // START acked: the bootloader is erasing the app area
   let seq = 0; // HciPacket.sequence_number: incremented before use, so the first packet is 1
 
-  const send = async (payload: Uint8Array, ackMs: number, what: string): Promise<void> => {
+  const send = async (
+    payload: Uint8Array,
+    ackMs: number,
+    what: string,
+    gapMs = 0,
+  ): Promise<void> => {
     seq = (seq + 1) % 8;
     const frame = hciFrame(seq, payload);
     let last: AckResult = "timeout";
@@ -295,10 +376,18 @@ export async function dfuSend(
       // Before a resend, send one frame of 4 bytes. OTAFIX's SLIP receiver switches to a 5-byte
       // buffer after more than 600 bytes without a frame end (a glitch on the line), and then drops
       // every longer frame without an ack until a frame of at most 5 bytes arrives
-      // (hci_transport.c HCI_SLIP_RX_OVERFLOW / RX_RDY). The bootloader ignores this frame
-      // otherwise (it reads as an ack). Bench: lab RAK3401, OTAFIX 0.9.2, 2026-12-09.
-      if (attempt > 0) await guard(io.write(REVIVE_FRAME));
-      await guard(io.write(frame));
+      // (hci_transport.c HCI_SLIP_RX_OVERFLOW / RX_RDY). It reads as an ack and changes nothing,
+      // but the bootloader may answer it, so that answer is dropped before the frame goes out.
+      // Bench: lab RAK3401, OTAFIX 0.9.2 and stock 0.4.3, 2026-12-09.
+      if (attempt > 0) {
+        await write(REVIVE_FRAME);
+        // The bootloader may answer the revive frame with an ack: let it arrive, then drop it.
+        await pause(Math.max(gapMs, REVIVE_SETTLE_MS));
+      } else if (gapMs > 0) {
+        await pause(gapMs);
+      }
+      await guard(rd.discard());
+      await write(frame);
       last = await guard(waitAck(rd, seq, ackMs));
       if (last === "ok") return;
     }
@@ -312,6 +401,7 @@ export async function dfuSend(
   checkAbort();
   state = "interrupted"; // from the first START byte the bootloader may erase the application
   await send(startPayload(kind, total), t.startAckTimeoutMs, "START");
+  started = true;
   await pause(eraseWaitMs(total, t));
 
   checkAbort();
@@ -325,7 +415,12 @@ export async function dfuSend(
   for (let off = 0, i = 0; off < total; off += DFU_PACKET_MAX_SIZE, i++) {
     checkAbort();
     const chunk = pkg.bin.subarray(off, off + DFU_PACKET_MAX_SIZE);
-    await send(concat(le32(DFU_DATA_PACKET), chunk), t.ackTimeoutMs, `data packet ${String(i)}`);
+    await send(
+      concat(le32(DFU_DATA_PACKET), chunk),
+      t.ackTimeoutMs,
+      `data packet ${String(i)}`,
+      t.frameGapMs,
+    );
     sent += chunk.length;
     if ((i + 1) % FRAMES_PER_PAGE === 0 || sent === total) {
       ctx.progress({ step: "Sending firmware", done: sent, total });

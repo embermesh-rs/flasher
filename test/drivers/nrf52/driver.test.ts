@@ -43,6 +43,7 @@ const OPTS = (b: FakeBoard): Nrf52Options => ({
     pageWriteMs: 0,
     pageEraseMs: 0,
     minEraseWaitMs: 0,
+    frameGapMs: 0,
   },
   maintTimeouts: { replyMs: 150, writeMs: 150, extShaMs: 400, tries: 3, gapMs: 5 },
   touch: { holdMs: 0, settleMs: 0 },
