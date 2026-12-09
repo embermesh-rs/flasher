@@ -4,10 +4,23 @@
 import "./ui/styles.css";
 import { mountBackupViewer } from "./backup-viewer/page";
 import { mountApp, mountUnsupported } from "./ui/app";
+import { skipLabel } from "./ui/skip";
 
 const root = document.getElementById("app");
 if (root === null) {
   throw new Error("missing #app element");
+}
+const skip = document.querySelector(".skip");
+if (skip !== null) {
+  skip.textContent = skipLabel(location.hash);
+  // Following "#main" would change the route (and reload, below); move focus instead.
+  skip.addEventListener("click", (ev) => {
+    const main = document.getElementById("main");
+    if (main === null) return;
+    ev.preventDefault();
+    main.setAttribute("tabindex", "-1");
+    main.focus();
+  });
 }
 addEventListener("hashchange", () => {
   location.reload();

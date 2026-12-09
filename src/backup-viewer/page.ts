@@ -4,11 +4,11 @@
 import { saveFile, FsaError } from "../transport/fsa";
 import { fill, h } from "../ui/dom";
 import { header } from "../ui/app";
-import { initEm } from "../wasm/em";
 import { describeOpenError } from "./errors";
 import { normalizePassphrase } from "./passphrase";
-import { isoTime } from "./payload";
-import { BackupSession, openBackup, type BackupFileKind } from "./session";
+import { openBackupInWorker } from "./open-client";
+import { damagedWarning, isoTime } from "./payload";
+import type { BackupSession, BackupFileKind } from "./session";
 
 /** The biggest backup file accepted. */
 export const MAX_BACKUP_BYTES = 128 * 1024 * 1024;
@@ -107,6 +107,8 @@ export function mountBackupViewer(root: HTMLElement): void {
       fileInput.focus();
     });
 
+    const missing = damagedWarning(sum.damaged);
+
     const heading = h(
       "h2",
       { id: "bv-result-h", tabindex: -1 },
@@ -118,6 +120,7 @@ export function mountBackupViewer(root: HTMLElement): void {
         "section",
         { class: "card", "aria-labelledby": "bv-result-h" },
         heading,
+        missing === null ? null : h("p", { class: "warn", role: "alert" }, missing),
         sum.hasNodeKey
           ? h(
               "p",
@@ -143,7 +146,7 @@ export function mountBackupViewer(root: HTMLElement): void {
         h(
           "div",
           { class: "field" },
-          h("label", { class: "opt", for: "bv-secrets" }, toggle, " Show channel secrets"),
+          h("label", { class: "check", for: "bv-secrets" }, toggle, "Show channel secrets"),
           secretNote,
         ),
         download("channels.csv", "channels.csv", "Channel numbers and names."),
@@ -209,10 +212,8 @@ export function mountBackupViewer(root: HTMLElement): void {
     void (async () => {
       try {
         const bytes = new Uint8Array(await f.arrayBuffer());
-        await initEm();
-        // Let the status line paint before the (blocking) key derivation.
-        await new Promise<void>((resolve) => setTimeout(resolve, 30));
-        const s = openBackup(bytes, passInput.value);
+        // The key derivation runs in a worker, so the status line stays live meanwhile.
+        const s = await openBackupInWorker(bytes, passInput.value);
         // The passphrase is no longer needed.
         passInput.value = "";
         session = s;

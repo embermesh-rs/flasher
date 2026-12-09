@@ -22,6 +22,17 @@ export interface BackupSummary {
   messages: number;
   /** The backup holds the node's private key. */
   hasNodeKey: boolean;
+  /** `damaged` lines by what they say could not be read (data missing from this backup). */
+  damaged: DamagedCounts;
+}
+
+/** How many unreadable ranges the firmware reported (one `damaged` line each). */
+export interface DamagedCounts {
+  contacts: number;
+  channels: number;
+  messages: number;
+  /** A `what` this page does not know. */
+  other: number;
 }
 
 type Line = Record<string, unknown>;
@@ -73,6 +84,7 @@ export function summarize(jsonl: Uint8Array): BackupSummary {
     channels: 0,
     messages: 0,
     hasNodeKey: false,
+    damaged: { contacts: 0, channels: 0, messages: 0, other: 0 },
   };
   const seen = { meta: false };
   eachLine(jsonl, (type, o) => {
@@ -101,12 +113,41 @@ export function summarize(jsonl: Uint8Array): BackupSummary {
       case "identity":
         s.hasNodeKey = true;
         break;
+      case "damaged":
+        switch (str(o, "what")) {
+          case "contacts":
+            s.damaged.contacts++;
+            break;
+          case "channels":
+            s.damaged.channels++;
+            break;
+          case "messages":
+            s.damaged.messages++;
+            break;
+          default:
+            s.damaged.other++;
+        }
+        break;
       default:
         break;
     }
   });
   if (!seen.meta) throw new PayloadError("This file opened, but it is not an EmberMesh backup.");
   return s;
+}
+
+const plural = (n: number, one: string, many: string): string =>
+  `${String(n)} ${n === 1 ? one : many}`;
+
+/** The warning for a backup with unreadable ranges; null when nothing is missing. */
+export function damagedWarning(d: DamagedCounts): string | null {
+  const parts: string[] = [];
+  if (d.messages > 0) parts.push(plural(d.messages, "message range", "message ranges"));
+  if (d.contacts > 0) parts.push(plural(d.contacts, "contacts range", "contacts ranges"));
+  if (d.channels > 0) parts.push(plural(d.channels, "channels range", "channels ranges"));
+  if (d.other > 0) parts.push(plural(d.other, "other range", "other ranges"));
+  if (parts.length === 0) return null;
+  return `Some data on the card could not be read: ${parts.join(", ")}. This backup is missing that data.`;
 }
 
 /** Unix seconds as an ISO 8601 UTC time; empty for 0 (not set). */

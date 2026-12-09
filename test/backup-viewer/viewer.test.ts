@@ -3,7 +3,18 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { describeOpenError } from "../../src/backup-viewer/errors";
 import { csvField, csvRow, csvText } from "../../src/backup-viewer/csv";
 import { normalizePassphrase, wordCount } from "../../src/backup-viewer/passphrase";
-import { PayloadError, summarize } from "../../src/backup-viewer/payload";
+import { OpenFailure, runOpen } from "../../src/backup-viewer/open-job";
+import { openBackupInWorker, type OpenWorkerLike } from "../../src/backup-viewer/open-client";
+import {
+  PayloadError,
+  channelsCsv,
+  contactsCsv,
+  damagedWarning,
+  messagesCsv,
+  summarize,
+} from "../../src/backup-viewer/payload";
+import { skipLabel } from "../../src/ui/skip";
+import { decryptBackup } from "../../src/wasm/em";
 import { openBackup } from "../../src/backup-viewer/session";
 import { loadEm } from "../load-em";
 import { ageEncrypt } from "./age-encrypt";
@@ -86,6 +97,164 @@ describe("payload", () => {
     const text =
       '{"type":"meta","format":1}\r\n\r\n{"type":"channel","idx":0,"name":"a","secret":"00"}\r\n';
     expect(summarize(enc.encode(text)).channels).toBe(1);
+  });
+});
+
+describe("damaged lines", () => {
+  const withDamage = (): Uint8Array => {
+    const extra = [
+      { type: "damaged", what: "messages", segment: 2, from: 0, to: 5 },
+      { type: "damaged", what: "messages", segment: 3, from: 1, to: 2 },
+      { type: "damaged", what: "contacts", from: 3, to: 4 },
+      { type: "damaged", what: "somethingnew", from: 0, to: 1 },
+      { type: "damaged", from: 0, to: 1 },
+    ];
+    const tail = extra.map((l) => JSON.stringify(l)).join("\n") + "\n";
+    return enc.encode(dec.decode(sampleJsonl()) + tail);
+  };
+  it("counts them by what, and a clean backup has none", () => {
+    expect(summarize(sampleJsonl()).damaged).toEqual({
+      contacts: 0,
+      channels: 0,
+      messages: 0,
+      other: 0,
+    });
+    expect(summarize(withDamage()).damaged).toEqual({
+      contacts: 1,
+      channels: 0,
+      messages: 2,
+      other: 2,
+    });
+  });
+  it("words the warning, and says nothing when nothing is missing", () => {
+    expect(damagedWarning({ contacts: 0, channels: 0, messages: 0, other: 0 })).toBeNull();
+    expect(damagedWarning({ contacts: 1, channels: 0, messages: 2, other: 0 })).toBe(
+      "Some data on the card could not be read: 2 message ranges, 1 contacts range. This backup is missing that data.",
+    );
+    expect(damagedWarning({ contacts: 0, channels: 3, messages: 1, other: 1 })).toBe(
+      "Some data on the card could not be read: 1 message range, 3 channels ranges, 1 other range. This backup is missing that data.",
+    );
+  });
+  it("keeps them out of the CSV files", () => {
+    const clean = sampleJsonl();
+    const damaged = withDamage();
+    expect(messagesCsv(damaged)).toBe(messagesCsv(clean));
+    expect(contactsCsv(damaged)).toBe(contactsCsv(clean));
+    expect(channelsCsv(damaged, true)).toBe(channelsCsv(clean, true));
+    expect(messagesCsv(damaged)).not.toMatch(/damaged/);
+  });
+});
+
+describe("skip link", () => {
+  it("names the page it skips to", () => {
+    expect(skipLabel("#/backup")).toBe("Skip to content");
+    expect(skipLabel("")).toBe("Skip to the flasher");
+    expect(skipLabel("#/other")).toBe("Skip to the flasher");
+  });
+});
+
+describe("open job", () => {
+  it("replies with the plaintext and summary, and wipes the file", () => {
+    const file = ageEncrypt(sampleJsonl(), PASS);
+    const r = runOpen({ file, passphrase: PASS }, decryptBackup);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.summary.messages).toBe(2);
+    expect(file.every((b) => b === 0)).toBe(true);
+  });
+  it("keeps the error code of a wrong passphrase", () => {
+    const file = ageEncrypt(sampleJsonl(), PASS);
+    const r = runOpen(
+      { file, passphrase: "abandon-ability-able-about-above-absent-absorb-zoo" },
+      decryptBackup,
+    );
+    expect(r).toMatchObject({ ok: false, kind: "other", code: "E_AGE_BAD_PASSPHRASE" });
+    expect(file.every((b) => b === 0)).toBe(true);
+  });
+  it("wipes plaintext that is not a backup and reports a payload error", () => {
+    let seen: Uint8Array | null = null;
+    const r = runOpen(
+      { file: new Uint8Array(4), passphrase: "x" },
+      () => (seen = enc.encode("nope")),
+    );
+    expect(r).toMatchObject({ ok: false, kind: "payload" });
+    expect((seen as unknown as Uint8Array).every((b) => b === 0)).toBe(true);
+  });
+});
+
+/** A worker that runs the job at once on this thread. */
+function fakeWorker(log: { terminated: number }): OpenWorkerLike {
+  const on: Record<string, ((ev: { data: unknown }) => void)[]> = {};
+  return {
+    addEventListener(type: string, fn: (ev: { data: unknown }) => void) {
+      (on[type] ??= []).push(fn);
+    },
+    postMessage(message) {
+      const reply = runOpen(message, decryptBackup);
+      queueMicrotask(() => {
+        for (const fn of on["message"] ?? []) fn({ data: reply });
+      });
+    },
+    terminate() {
+      log.terminated++;
+    },
+  };
+}
+
+describe("opening through the worker client", () => {
+  it("opens, wipes the file and ends the worker", async () => {
+    const log = { terminated: 0 };
+    const file = ageEncrypt(sampleJsonl(true), PASS);
+    const s = await openBackupInWorker(
+      file,
+      " Abandon ability able about above absent absorb ABSTRACT",
+      () => fakeWorker(log),
+    );
+    expect(s.summary.hasNodeKey).toBe(true);
+    expect(file.every((b) => b === 0)).toBe(true);
+    expect(log.terminated).toBe(1);
+    s.close();
+  });
+  it("rebuilds the wasm error code and the payload error", async () => {
+    const log = { terminated: 0 };
+    const bad = openBackupInWorker(ageEncrypt(sampleJsonl(), PASS), "abandon-zoo", () =>
+      fakeWorker(log),
+    );
+    const e = await bad.catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(OpenFailure);
+    expect(describeOpenError(e)).toMatch(/^Wrong passphrase/);
+    const odd = ageEncrypt(enc.encode("just text\n"), PASS);
+    const p = await openBackupInWorker(odd, PASS, () => fakeWorker(log)).catch((x: unknown) => x);
+    expect(p).toBeInstanceOf(PayloadError);
+    expect(log.terminated).toBe(2);
+  });
+  it("fails plainly when the worker errors or cannot start", async () => {
+    let fire: (ev: { data: unknown }) => void = () => undefined;
+    const log = { terminated: 0 };
+    const crashing: OpenWorkerLike = {
+      addEventListener(type: string, fn: (ev: { data: unknown }) => void) {
+        if (type === "error") fire = fn;
+      },
+      postMessage() {
+        queueMicrotask(() => {
+          fire({ data: null });
+        });
+      },
+      terminate() {
+        log.terminated++;
+      },
+    };
+    const e = await openBackupInWorker(new Uint8Array(8), PASS, () => crashing).catch(
+      (x: unknown) => x,
+    );
+    expect(describeOpenError(e)).toBe("The backup could not be opened.");
+    expect(log.terminated).toBe(1);
+    const f = new Uint8Array([1, 2, 3]);
+    await expect(
+      openBackupInWorker(f, PASS, () => {
+        throw new Error("no workers");
+      }),
+    ).rejects.toThrow(/no workers/);
+    expect([...f]).toEqual([0, 0, 0]);
   });
 });
 
