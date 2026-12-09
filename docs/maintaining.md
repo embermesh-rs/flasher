@@ -114,15 +114,18 @@ here. It runs hourly, on a manual run, and when the embermesh release workflow s
 included) and have `manifest.json` and `manifest.json.sig`. `tools` becomes the newest listed tag that
 has `embermesh-tools-<tag>.tar.gz`. If the list changed, the workflow runs `fetch-firmware.mjs`
 (full verification against the pinned keys; a bad signature or hash fails the run and pushes
-nothing), commits `firmware.json` to `main` as `github-actions[bot]`, and starts `docker.yml` on
-`main` with `gh workflow run`, which publishes `latest`. The explicit start is needed because a push
-made with `GITHUB_TOKEN` does not start other workflows.
+nothing), commits `firmware.json` to a `firmware/<run id>` branch as `github-actions[bot]`, opens a
+pull request and merges it itself (the `main` ruleset requires pull requests, and GitHub Actions cannot
+be on a ruleset's bypass list), then starts `docker.yml` on `main` with `gh workflow run`, which
+publishes `latest`. The explicit start is needed because a merge made with `GITHUB_TOKEN` does not
+start other workflows.
 
 Things to set up or know:
 
-- Branch protection on `main` must let `github-actions[bot]` push (a ruleset bypass for the GitHub
-  Actions app). If you require pull requests for everyone, the alternative is to change the
-  `publish` job to push a branch, open a PR and enable auto-merge; that is not built.
+- The bot merges its own pull request. That works while the `main` ruleset requires no approvals and
+  no status checks, and "Allow GitHub Actions to create and approve pull requests" is on (Settings →
+  Actions → General). If you add required approvals or checks, the merge is refused: the pull request
+  stays open for you to merge, and the image is built when you do.
 - Deploy: in Arcane, turn on the image update watcher and auto-update for the flasher stack, and run
   the stack on `ghcr.io/embermesh-rs/flasher:latest`. Arcane's hourly check then redeploys the new image.
   The digest-pinned `deploy/stack.yml` flow is for manual deploys only.

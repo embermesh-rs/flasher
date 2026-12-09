@@ -59,10 +59,10 @@ Owner: also add a repository tag ruleset for `v*` (restrict creation to maintain
 deletions), so a published tag cannot be moved.
 
 `.github/workflows/firmware-update.yml` (hourly, and on the `embermesh-release` event) mirrors new signed
-firmware releases: it updates `firmware.json`, verifies it, pushes to `main` and starts this workflow with
+firmware releases: it updates `firmware.json`, verifies it, merges it into `main` through its own pull request and starts this workflow with
 `workflow_dispatch` on `main`, which publishes `latest`. See `docs/maintaining.md` ("Automatic updates").
-Owner: branch protection on `main` must allow `github-actions[bot]` to push (or use a PR with auto-merge
-instead). For hands-off deploys, enable Arcane's image update watcher and auto-update on the stack,
+The bot merges that pull request itself while the `main` ruleset requires no approvals or status checks.
+For hands-off deploys, enable Arcane's image update watcher and auto-update on the stack,
 running `ghcr.io/embermesh-rs/flasher:latest`; Arcane checks hourly and redeploys when `latest` changes.
 
 Tags other than `sha-<short>` move or are chosen by hand; deploy by digest, not by tag.
