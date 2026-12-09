@@ -14,30 +14,50 @@ export interface NrfBoardHints {
   reset: string;
   /** The OTAFIX Bluetooth DFU advertising name, or null when unknown. */
   bleName: string | null;
+  /** The bootloader drive's volume label (board.h UF2_VOLUME_LABEL), or null when unknown. */
+  drive: string | null;
 }
 
 const HINTS: Readonly<Record<string, NrfBoardHints>> = {
+  // Drive names are each bootloader's board.h UF2_VOLUME_LABEL.
   // README table: Heltec T1 `T1_DFU`. Its reset is a double-click of the power button
   // (embermesh docs/flashing.md, "Double-tap"; this repo docs/using.md).
-  "heltec-t1": { reset: "the T1's power button", bleName: "T1_DFU" },
+  // Drive: OTAFIX src/boards/heltec_t1/board.h "HeltecT1".
+  "heltec-t1": { reset: "the T1's power button", bleName: "T1_DFU", drive: "HeltecT1" },
   // README table: Heltec T096 `T096_DFU`. Its reset control is not confirmed, so the hint is generic.
-  "heltec-t096": { reset: "the T096's reset button", bleName: "T096_DFU" },
+  // Drive: OTAFIX src/boards/heltec_t096/board.h "HeltecT096".
+  "heltec-t096": { reset: "the T096's reset button", bleName: "T096_DFU", drive: "HeltecT096" },
   // README table: RAK 3401 `3401_DFU`. The reset button is on the WisBlock base board.
-  "rak3401-1w": { reset: "the reset button on the WisBlock base board", bleName: "3401_DFU" },
+  // Drive: OTAFIX src/boards/wiscore_rak3401/board.h "RAK3401".
+  "rak3401-1w": {
+    reset: "the reset button on the WisBlock base board",
+    bleName: "3401_DFU",
+    drive: "RAK3401",
+  },
+  // Dev and test only. Drive: OTAFIX src/boards/wiscore_rak4631_board/board.h "RAK4631".
+  rak4631: {
+    reset: "the reset button on the WisBlock base board",
+    bleName: null,
+    drive: "RAK4631",
+  },
   // README table: XIAO NRF52 BLE / SENSE `XIAO_DFU`. A tiny button next to the USB-C connector.
+  // Drive: Adafruit_nRF52_Bootloader src/boards/xiao_nrf52840_ble/board.h "XIAO-BOOT" (the
+  // Sense build's is "XIAO-SENSE").
   "xiao-nrf52840": {
     reset: "the XIAO's tiny reset button beside the USB-C connector",
     bleName: "XIAO_DFU",
+    drive: "XIAO-BOOT",
   },
   // README table: LILYGO T-Echo `LGTE_DFU`.
-  "lilygo-techo": { reset: "the T-Echo's reset button", bleName: "LGTE_DFU" },
+  // Drive: lyusupov/Adafruit_nRF52_Bootloader src/boards/lilygo_techo/board.h "TECHOBOOT".
+  "lilygo-techo": { reset: "the T-Echo's reset button", bleName: "LGTE_DFU", drive: "TECHOBOOT" },
 };
+
+const GENERIC: NrfBoardHints = { reset: "its reset button", bleName: null, drive: null };
 
 /** The board's hints; a generic text for a board not in the table. */
 export function nrfBoardHints(board: string): NrfBoardHints {
-  return Object.hasOwn(HINTS, board)
-    ? (HINTS[board] ?? { reset: "its reset button", bleName: null })
-    : { reset: "its reset button", bleName: null };
+  return Object.hasOwn(HINTS, board) ? (HINTS[board] ?? GENERIC) : GENERIC;
 }
 
 /** "Double-press the T1's power button quickly (two presses within half a second)". */
@@ -52,6 +72,30 @@ export function doublePressText(board: string): string {
 export function bluetoothDfuText(board: string): string {
   const name = nrfBoardHints(board).bleName;
   return `With the OTAFIX bootloader and no app, the node waits in Bluetooth update mode${name === null ? "" : ` (it advertises as ${name})`} and shows no drive or port on USB. That is safe: it is not broken.`;
+}
+
+/** "a drive named RAK3401", or "its bootloader drive" when the name is not known. */
+export function driveText(board: string): string {
+  const name = nrfBoardHints(board).drive;
+  return name === null ? "its bootloader drive" : `a drive named ${name}`;
+}
+
+/**
+ * The code of the driver's error for a run that stopped (a dialog closed) before any write, with
+ * the board left in its bootloader. Here, not in the driver, so the page can know it without
+ * loading the driver.
+ */
+export const WAITING_IN_BOOTLOADER = "WAITING_IN_BOOTLOADER";
+
+/**
+ * The board left waiting in its bootloader by a run that stopped before writing. One press of
+ * reset starts the app again: with a valid app and no DFU request the Adafruit bootloader boots
+ * it after its 500 ms double-reset window (OTAFIX tag 0.9.2-OTAFIX2.3-BP1.4 src/main.c,
+ * check_dfu_mode(): dfu_start stays false and `if (dfu_start || !valid_app)` is skipped); xtask
+ * says the same ("press reset to start its app", backup/nrf52/mod.rs flash_foreign).
+ */
+export function waitingInBootloaderText(board: string): string {
+  return `The ${board} is waiting in its bootloader; nothing was written to it. Press ${nrfBoardHints(board).reset} once to return to its app.`;
 }
 
 /** A sentence start used mid-sentence: "Double-press ..." to "double-press ...". */

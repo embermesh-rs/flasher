@@ -206,9 +206,23 @@ function backupBox(
 }
 
 /**
+ * A form of its own around passphrase inputs, so a password manager does not take another field
+ * of the page (the board search, holding the board name) for a username and offer to save the
+ * passphrase under it. With autocomplete="off" here and on the inputs, and nothing to submit.
+ */
+function passphraseForm(cls: string, ...children: Child[]): HTMLFormElement {
+  const form = h("form", { class: cls, autocomplete: "off" }, ...children);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+  });
+  return form;
+}
+
+/**
  * The two passphrase inputs, the rule (shown before typing) and a polite live region that says
  * what is wrong as the user types. Both inputs and the disabled action button point at them with
  * aria-describedby; `refresh` is called on every keystroke to update the message and the button.
+ * A backup passphrase is not a site password: nothing offers to save it (passphraseForm).
  */
 function passphraseFields(
   deps: ActionDeps,
@@ -226,7 +240,7 @@ function passphraseFields(
     const input = h("input", {
       type: "password",
       id,
-      autocomplete: "new-password",
+      autocomplete: "off",
       value,
       "aria-describedby": describedBy,
       "data-key": id,
@@ -237,9 +251,8 @@ function passphraseFields(
     });
     return h("div", { class: "field" }, h("label", { for: id }, label), input);
   };
-  return h(
-    "div",
-    { class: "opts pw" },
+  return passphraseForm(
+    "opts pw",
     h("p", { class: "hint", id: "pw-rule" }, PASSPHRASE_RULE),
     mk("pw1", "Passphrase", "pw1", s.pw1, "pw-rule pw-msg"),
     mk("pw2", "Repeat the passphrase", "pw2", s.pw2, "pw-msg"),
@@ -292,6 +305,11 @@ function localFileBox(s: UiState, deps: ActionDeps): HTMLElement {
             h("span", { class: "badge b-bad" }, "Unverified"),
           ),
         ),
+    h(
+      "div",
+      { class: "warn", id: "local-backup" },
+      "Installing your own file needs a backup of this node first; take one on the Back up tab.",
+    ),
     h(
       "div",
       { class: "warn danger" },
@@ -608,7 +626,7 @@ export function renderActionPanel(
       const pass = h("input", {
         type: "password",
         id: "rpass",
-        autocomplete: "current-password",
+        autocomplete: "off",
         value: s.rpass,
         "data-key": "rpass",
       });
@@ -631,9 +649,8 @@ export function renderActionPanel(
         deps.quiet({ rpass: pass.value });
         deps.checkBackup();
       });
-      unlock = h(
-        "div",
-        { class: "field" },
+      unlock = passphraseForm(
+        "field",
         h("label", { for: "rpass" }, "Passphrase of this backup"),
         h("div", { class: "row" }, pass, check),
       );

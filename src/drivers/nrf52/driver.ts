@@ -6,7 +6,9 @@
 //       --DFU app--> app
 // - identify: note the running app's USB ids (EmberMesh is 2fe3:0004/0006), touch, take the
 //   bootloader port, then read INFO_UF2.TXT and CURRENT.UF2 from the bootloader drive. The drive's
-//   Board-ID is the board check; CURRENT.UF2 gives app.bin, kept in memory. No writes.
+//   Board-ID is the board check; CURRENT.UF2 gives app.bin, kept in memory. No writes. An app on
+//   Adafruit's Arduino core (239a:80xx, stock MeshCore) answers the touch with the bootloader's
+//   serial-only mode, which has no drive: the user is asked to double-press reset for it.
 // - read: app.bin from the drive; the other files through maint, entered once per driver session
 //   (DFU maint, INFO checked against the host layout, which also gives the device id).
 // - writeData / eraseData: WRITE_SECTOR of changed sectors only, then a SHA-256 compare.
@@ -34,7 +36,7 @@ import {
   type SerialLike,
   type TouchOptions,
 } from "../../transport/serial";
-import { boardUsb, type BoardUsb } from "../../transport/usb-ids";
+import { ADAFRUIT_VID, boardUsb, isAdafruitApp, type BoardUsb } from "../../transport/usb-ids";
 import type {
   BackupFile,
   BackupFileName,
@@ -57,7 +59,14 @@ import { firmwareText } from "../node-version";
 import { queryAppVersion, type AppQueryOptions } from "./app-query";
 import { DFU_BAUD, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
 import { NRF52840_UNLOCK_REV, makeInitPacket, parseInitPacket, readDfuZip } from "./dfupkg";
-import { bluetoothDfuText, doublePressText, lowerFirst as lower } from "./hints";
+import {
+  bluetoothDfuText,
+  doublePressText,
+  driveText,
+  lowerFirst as lower,
+  WAITING_IN_BOOTLOADER,
+  waitingInBootloaderText,
+} from "./hints";
 import {
   MAINT_BAUD,
   MaintClient,
@@ -132,6 +141,19 @@ function roundUp(n: number, to: number): number {
   return Math.ceil(n / to) * to;
 }
 
+/** The length of `b` without its trailing erased (0xFF) bytes. */
+function dataEnd(b: Uint8Array): number {
+  let end = b.length;
+  while (end > 0 && b[end - 1] === 0xff) end--;
+  return end;
+}
+
+/** Whether a port's USB ids are an app on Adafruit's Arduino core (usb-ids.ts isAdafruitApp). */
+function isArduinoApp(port: SerialPort): boolean {
+  const i = port.getInfo();
+  return isAdafruitApp(i.usbVendorId, i.usbProductId);
+}
+
 interface UsbSeen {
   vid: number | undefined;
   pid: number | undefined;
@@ -190,6 +212,13 @@ export class Nrf52 implements DeviceDriver {
   #appPkg: DfuPackage | null = null;
   /** The last writeData/eraseData issued a WRITE_SECTOR (the data may have changed). */
   #wroteData = false;
+  /**
+   * How far into the app area the board may hold data (bytes from the app base): the app the drive
+   * showed, raised by every image sent since (maint, wipe, an interrupted DFU), set to the new app's
+   * data end by a completed app DFU. An app DFU is padded with 0xFF up to it, so no page of a
+   * longer earlier image is left behind.
+   */
+  #appEnd = 0;
 
   constructor(
     readonly board: BoardInfo,
@@ -479,7 +508,7 @@ export class Nrf52 implements DeviceDriver {
     const port =
       granted ??
       (await ctx.ui.pickPort({
-        purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. If it runs other firmware, or shows no port at all, it is not listed: ${lower(doublePressText(this.board.name))} so its bootloader appears, then choose that port.\n\n${bluetoothDfuText(this.board.name)}`,
+        purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
         filters: [...this.#usb.app, ...this.#usb.bootloader],
       }));
     this.#checkAbort(ctx);
@@ -487,6 +516,8 @@ export class Nrf52 implements DeviceDriver {
     const seen: UsbSeen = { vid: info.usbVendorId, pid: info.usbProductId };
     if (await this.#isBootloader(port, ctx)) {
       this.#atBootloader(port, picked);
+      // Left in the serial-only mode (by an earlier touch of an Arduino-core app): no drive there.
+      if (this.#isSerialOnly(port)) await this.#doublePressForDrive(ctx, port);
       return null; // already in the bootloader: no app was seen
     }
     if (matchesFilters(port, this.#usb.maint)) {
@@ -503,28 +534,127 @@ export class Nrf52 implements DeviceDriver {
     // The touch worked: the board is in its bootloader now, whether or not its port is found.
     this.#atBootloader(null);
     await this.#waitGone(port, ctx);
-    const boot = await this.#getPort(
-      this.#usb.bootloader,
+    if (isAdafruitApp(seen.vid, seen.pid)) {
+      // An Arduino-core app's touch always gives the serial-only mode (usb-ids.ts isAdafruitApp),
+      // whatever id that mode has: go straight to the double-press, no port to choose first.
+      await this.#doublePressForDrive(ctx, port);
+      return seen;
+    }
+    const boot = await this.#orWaiting(
       ctx,
-      `The ${this.board.name} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, ${lower(doublePressText(this.board.name))}.`,
+      this.#getPort(
+        this.#usb.bootloader,
+        ctx,
+        `The ${this.board.name} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, ${lower(doublePressText(this.board.name))}.`,
+      ),
     );
     this.#atBootloader(boot, this.#picked);
+    if (this.#isSerialOnly(boot)) await this.#doublePressForDrive(ctx, boot);
     return seen;
+  }
+
+  /** What the port chooser says about a node running firmware other than EmberMesh. */
+  #otherFirmwareText(): string {
+    const press = lower(doublePressText(this.board.name));
+    // A vendor-only Adafruit filter lists the ports of apps on Adafruit's Arduino core too.
+    const listsArduino = this.#usb.bootloader.some(
+      (f) => f.usbVendorId === ADAFRUIT_VID && f.usbProductId === undefined,
+    );
+    return listsArduino
+      ? `If it runs other firmware built on Adafruit's Arduino core (such as MeshCore), its port is listed too: choose it. If it shows no port at all, ${press} so its bootloader appears, then choose that port.`
+      : `If it runs other firmware, or shows no port at all, it is not listed: ${press} so its bootloader appears, then choose that port.`;
+  }
+
+  /**
+   * The bootloader is in its serial-only mode (no drive): ask for a double press of reset, wait for
+   * the bootloader to come back in its drive mode, and take that port. `old` is the port that goes
+   * away with the press (the app's or the serial-only bootloader's). Cancelling leaves the board
+   * waiting in its bootloader, and the error says how to get back to the app.
+   */
+  async #doublePressForDrive(ctx: RunCtx, old: SerialPort): Promise<void> {
+    const name = this.board.name;
+    await this.#orWaiting(
+      ctx,
+      ctx.ui.instruct({
+        title: "Double-press reset to open the bootloader drive",
+        body: `This firmware's reset only opens a serial updater, without the drive the flasher reads. ${doublePressText(name)} now; ${driveText(name)} will appear. Then continue.`,
+        action: "Continue",
+      }),
+    );
+    this.#checkAbort(ctx);
+    await this.#waitGone(old, ctx);
+    const boot = await this.#orWaiting(
+      ctx,
+      this.#getPort(
+        this.#drivePortFilters(),
+        ctx,
+        `Choose the ${name}'s bootloader port in the list (it came with ${driveText(name)}), then press Connect.`,
+        this.#tapMs,
+      ),
+    );
+    if (this.#isSerialOnly(boot) || isArduinoApp(boot)) {
+      // Still the serial updater (the presses were too slow), or its app started (one press).
+      this.#bootPort = null;
+      throw this.#err(
+        WAITING_IN_BOOTLOADER,
+        `The ${name} did not come back with its drive. ${waitingInBootloaderText(name)} Then run this again and ${lower(doublePressText(name))} when asked.`,
+      );
+    }
+    this.#atBootloader(boot, this.#picked);
+  }
+
+  /** Whether a bootloader port's id is one that only its serial-only mode (no drive) has. */
+  #isSerialOnly(port: SerialPort): boolean {
+    // Guarded: an empty filter list matches every port.
+    return this.#usb.serialOnly.length > 0 && matchesFilters(port, this.#usb.serialOnly);
+  }
+
+  /** The bootloader filters without the ids that only mean the serial-only mode. */
+  #drivePortFilters(): SerialPortFilter[] {
+    const serialOnly = this.#usb.serialOnly;
+    return this.#usb.bootloader.filter(
+      (f) =>
+        !serialOnly.some(
+          (x) => x.usbVendorId === f.usbVendorId && x.usbProductId === f.usbProductId,
+        ),
+    );
+  }
+
+  /**
+   * A dialog shown with the board in its bootloader (after the touch: a port, the double press,
+   * the drive): closing it leaves the board there, so the error says so and how to get back to
+   * the app, instead of a bare "Cancelled". A DeviceError (a Stop, a lost port) passes as it is.
+   */
+  async #orWaiting<T>(ctx: RunCtx, p: Promise<T>): Promise<T> {
+    try {
+      return await p;
+    } catch (e) {
+      this.#checkAbort(ctx);
+      if (e instanceof DeviceError || this.#mode !== "bootloader") throw e;
+      throw this.#err(
+        WAITING_IN_BOOTLOADER,
+        `Stopped. ${waitingInBootloaderText(this.board.name)}`,
+      );
+    }
   }
 
   /**
    * Whether a port the user picked is the bootloader. A bootloader filter with a product id
-   * decides; a vendor-only one (boards whose bootloader PID is unverified) also matches apps that
-   * use the Adafruit VID, so the user is asked.
+   * decides, and an Adafruit-VID id of 0x8000 or more is an app on Adafruit's Arduino core
+   * (usb-ids.ts isAdafruitApp). Any other id that only a vendor-only filter matches (boards whose
+   * stock bootloader PID is unverified) may be either, so the user is asked.
    */
   async #isBootloader(port: SerialPort, ctx: RunCtx): Promise<boolean> {
     const exact = this.#usb.bootloader.filter((f) => f.usbProductId !== undefined);
     if (exact.length > 0 && matchesFilters(port, exact)) return true;
+    if (isArduinoApp(port)) return false;
     const loose = this.#usb.bootloader.filter((f) => f.usbProductId === undefined);
     if (loose.length === 0 || !matchesFilters(port, loose)) return false;
     const yes = await ctx.ui.confirm({
       title: "Is the board in its bootloader?",
       body: `This port could be the ${this.board.name}'s bootloader or the app running on it. Answer yes only if its bootloader drive (with INFO_UF2.TXT) is showing right now.`,
+      action: "Yes, in its bootloader",
+      cancel: "No",
     });
     this.#checkAbort(ctx);
     return yes;
@@ -572,11 +702,13 @@ export class Nrf52 implements DeviceDriver {
   async #bootPortOrDoubleTap(ctx: RunCtx): Promise<SerialPort> {
     this.#picked = false;
     try {
-      return await waitBack(this.#usb.bootloader, this.#autoWaitMs(ctx), {
+      const port = await waitBack(this.#usb.bootloader, this.#autoWaitMs(ctx), {
         serial: this.#serial(),
         signal: ctx.signal,
         state: this.#state,
       });
+      // A vendor-only filter also matches an Arduino-core app (the board was reset into it).
+      if (!isArduinoApp(port)) return port;
     } catch (e) {
       if (!(e instanceof DeviceError && e.code === "SERIAL_TIMEOUT")) throw e;
     }
@@ -617,13 +749,21 @@ export class Nrf52 implements DeviceDriver {
         `The bootloader port had to be chosen by hand, so it cannot be shown to be the board that was backed up (${this.#deviceId ?? this.#expectId ?? "unknown"}). Nothing was sent. Unplug other boards of this kind and run it again.`,
       );
     }
-    ctx.log("info", `Sending ${label} (${String(pkg.bin.length)} bytes) over serial DFU.`);
+    const padded = label === "app" ? this.#coverPrevious(pkg) : null;
+    const send = padded ?? pkg;
+    if (padded !== null) {
+      ctx.log(
+        "info",
+        `The image there before reaches further than this app: the DFU also clears ${String(Math.ceil((padded.bin.length - pkg.bin.length) / 1024))} KiB past it, so it takes longer.`,
+      );
+    }
+    ctx.log("info", `Sending ${label} (${String(send.bin.length)} bytes) over serial DFU.`);
     const done = { sent: false };
     try {
       await withPort(port, { baudRate: DFU_BAUD, state: this.#state }, async (io) => {
         await dfuSend(
           io,
-          { bin: pkg.bin, dat: pkg.dat, kind: label === "otafix" ? "bootloader" : "application" },
+          { bin: send.bin, dat: send.dat, kind: label === "otafix" ? "bootloader" : "application" },
           ctx,
           this.#dfuTiming,
         );
@@ -636,10 +776,16 @@ export class Nrf52 implements DeviceDriver {
           this.#broken = true;
           this.#appAreaChanged = true;
           this.#bootPort = null;
+          // Part of the image may be on the board now.
+          if (label !== "otafix") this.#appEnd = Math.max(this.#appEnd, send.bin.length);
         }
         throw this.#restate(e, "DFU_FAILED", `Sending ${label}`);
       }
+    } finally {
+      padded?.bin.fill(0);
     }
+    if (label === "app") this.#appEnd = dataEnd(pkg.bin);
+    else if (label !== "otafix") this.#appEnd = Math.max(this.#appEnd, pkg.bin.length);
     this.#broken = false;
     this.#appAreaChanged = true;
     this.#bootPort = null;
@@ -668,6 +814,37 @@ export class Nrf52 implements DeviceDriver {
         this.#atBootloader(null);
         await sleep(this.#copyMs, ctx.signal, this.#state);
         break;
+    }
+  }
+
+  /**
+   * An app package padded with 0xFF up to #appEnd (rounded up to a 4 KiB page, at most the app
+   * area), with its init packet made again for the longer image, so the DFU also erases every
+   * page of a longer image that was there before; null when the package covers it already. The
+   * rule of xtask (embermesh-flasher xtask/src/backup/nrf52/mod.rs flash_foreign
+   * `app_to_uf2(&new, current.end_addr())` and restore `cover`; em-backup src/uf2.rs app_to_uf2:
+   * the end is the new app's data end or the old image's, whichever is higher). The cost is DFU
+   * time: about 47 s when it reaches the whole app area.
+   */
+  #coverPrevious(pkg: DfuPackage): DfuPackage | null {
+    const want = Math.min(this.board.app.len, roundUp(this.#appEnd, SECTOR));
+    // The bootloader erases each page the image touches, so its last page is covered whole.
+    if (want <= roundUp(pkg.bin.length, SECTOR)) return null;
+    const bin = new Uint8Array(want).fill(0xff);
+    bin.set(pkg.bin);
+    try {
+      const init = parseInitPacket(pkg.dat);
+      const dat = makeInitPacket({
+        bin,
+        sdReq: init.sdReq,
+        deviceType: init.deviceType,
+        deviceRev: init.deviceRev,
+        appVersion: init.appVersion,
+      });
+      return { bin, dat };
+    } catch (e) {
+      bin.fill(0);
+      throw this.#restate(e, "DFU_PACKAGE", "Padding the app");
     }
   }
 
@@ -910,10 +1087,14 @@ export class Nrf52 implements DeviceDriver {
     try {
       const seen = await this.#reachBootloaderForIdentify(ctx);
 
-      const drive = await ctx.ui.pickDrive({
-        purpose:
-          "Open the drive that appeared on your computer (named like XIAO-BOOT). Choose that folder and press Allow, or choose its two files INFO_UF2.TXT and CURRENT.UF2. The flasher only reads them, to confirm the board.",
-      });
+      const name = this.board.name;
+      const drive = await this.#orWaiting(
+        ctx,
+        ctx.ui.pickDrive({
+          purpose: `Open the drive that appeared on your computer (${driveText(name)}). Choose that folder and press Allow, or choose its two files INFO_UF2.TXT and CURRENT.UF2. The flasher only reads them, to confirm the board.\n\nNo drive? ${doublePressText(name)}, then choose it.`,
+        }),
+      );
+      this.#checkAbort(ctx);
       let info: BootInfo;
       let known: "match" | "unknown";
       let app: Uint8Array;
@@ -1019,8 +1200,9 @@ export class Nrf52 implements DeviceDriver {
           `Board-ID ${info.boardId} is not one known for a ${this.board.name}; check that this is the right board.`,
         );
       }
-      let used = app.length;
-      while (used > 0 && app[used - 1] === 0xff) used--;
+      const used = dataEnd(app);
+      // What the board holds now: a later app DFU covers at least this much.
+      this.#appEnd = used;
       const facts: Identity["facts"] = [
         { label: "Chip", value: "nRF52840" },
         { label: "Bootloader", value: info.version },
@@ -1069,7 +1251,7 @@ export class Nrf52 implements DeviceDriver {
       const port =
         granted ??
         (await ctx.ui.pickPort({
-          purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. If it runs other firmware, or shows no port at all, it is not listed: ${lower(doublePressText(this.board.name))} so its bootloader appears, then choose that port.\n\n${bluetoothDfuText(this.board.name)}`,
+          purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
           filters: [...this.#usb.app, ...this.#usb.maint, ...this.#usb.bootloader],
         }));
       this.#checkAbort(ctx);
@@ -1099,6 +1281,10 @@ export class Nrf52 implements DeviceDriver {
       } else if (matchesFilters(port, this.#usb.maint)) {
         firmware = "maint";
         appFact = "The EmberMesh maint tool (an earlier run did not finish)";
+      } else if (isArduinoApp(port)) {
+        // Before the bootloader check: the vendor-only Adafruit filter matches these apps too.
+        firmware = "foreign";
+        appFact = "Not EmberMesh: other firmware on Adafruit's Arduino core (such as MeshCore)";
       } else if (matchesFilters(port, this.#usb.bootloader)) {
         firmware = "unknown";
         appFact = "Not running: the board is in its bootloader";
@@ -1396,6 +1582,7 @@ export class Nrf52 implements DeviceDriver {
   }
 
   close(): Promise<void> {
+    this.#appEnd = 0;
     this.#deviceId = null;
     this.#expectId = null;
     this.#identity = null;

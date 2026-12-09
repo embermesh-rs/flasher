@@ -173,7 +173,8 @@ export class DevPort extends FakePort {
 export const DEVICE_HEX = "0123456789ABCDEF";
 const DEVICE_ID = Uint8Array.from(Buffer.from(DEVICE_HEX, "hex"));
 
-export type Personality = "app" | "boot" | "maint" | "off";
+/** "serial": the bootloader's serial-only DFU mode (CDC, no drive), as an Arduino-core app's touch gives. */
+export type Personality = "app" | "boot" | "serial" | "maint" | "off";
 
 export interface BoardOptions {
   appVid?: number;
@@ -185,12 +186,18 @@ export interface BoardOptions {
   bootGranted?: boolean;
   maintGranted?: boolean;
   start?: Personality;
+  /** The serial-only bootloader's PID (VID 239a); default 0x002a. */
+  serialOnlyPid?: number;
+  /** Where the 1200-baud touch sends the app: "boot" (EmberMesh) or "serial" (Arduino core). */
+  touchTo?: "boot" | "serial";
+  serialGranted?: boolean;
 }
 
 export class FakeBoard {
   readonly serial = new FakeSerial();
   readonly appPort: DevPort;
   readonly bootPort: DevPort;
+  readonly serialOnlyPort: DevPort;
   readonly maintPort: DevPort;
   now: Personality = "off";
   appArea: Uint8Array;
@@ -237,6 +244,9 @@ export class FakeBoard {
     this.appPort = new DevPort(o.appVid ?? 0x2fe3, o.appPid ?? 0x0006, this.serial);
     this.bootPort = new DevPort(o.bootVid, o.bootPid, this.serial);
     this.maintPort = new DevPort(0x2fe3, 0x0008, this.serial);
+    this.serialOnlyPort = new DevPort(0x239a, o.serialOnlyPid ?? 0x002a, this.serial);
+    if (o.serialGranted === true) this.serial.granted.add(this.serialOnlyPort);
+    const touchTo = o.touchTo ?? "boot";
     if (o.appGranted ?? true) this.serial.granted.add(this.appPort);
     if (o.bootGranted === true) this.serial.granted.add(this.bootPort);
     if (o.maintGranted === true) this.serial.granted.add(this.maintPort);
@@ -256,7 +266,7 @@ export class FakeBoard {
       if (baud === 1200 && this.now === "app") {
         this.touches++;
         setTimeout(() => {
-          this.become("boot");
+          this.become(touchTo);
         }, 1);
       }
     };
@@ -274,9 +284,11 @@ export class FakeBoard {
       ? this.appPort
       : p === "boot"
         ? this.bootPort
-        : p === "maint"
-          ? this.maintPort
-          : null;
+        : p === "serial"
+          ? this.serialOnlyPort
+          : p === "maint"
+            ? this.maintPort
+            : null;
   }
 
   /** Re-enumerate as another personality. */
@@ -301,6 +313,11 @@ export class FakeBoard {
   /** A double-tap of reset: the bootloader. */
   doubleTap(): void {
     this.become("boot");
+  }
+
+  /** One press of reset: the app starts again (it is valid). */
+  resetOnce(): void {
+    this.become(this.runsMaint() ? "maint" : "app");
   }
 
   /** Unplug and plug back: the app area runs (maint if it holds maint), watchdog gone. */
@@ -476,6 +493,8 @@ export class FakeBoard {
   drives = 0;
   instructions: string[] = [];
   confirms: string[] = [];
+  /** Each confirm's button labels: [no, yes] (undefined: the dialog's defaults). */
+  confirmButtons: [string | undefined, string | undefined][] = [];
   confirmAnswer = true;
   /** What the user does when instructed (by title substring). */
   onInstruct: (title: string) => void = (title) => {
@@ -512,6 +531,7 @@ export class FakeBoard {
     },
     confirm: (r) => {
       this.confirms.push(r.title);
+      this.confirmButtons.push([r.cancel, r.action]);
       return Promise.resolve(this.confirmAnswer);
     },
   };

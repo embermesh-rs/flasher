@@ -18,15 +18,20 @@ export const USB_IDS = {
   nrfAppNode: { vid: 0x2fe3, pid: 0x0006 },
   // EmberMesh maint image. Source: embermesh-flasher/fw-nrf/src/maint.rs:51 (USB_PID 0x0008), VID from wired.rs:24.
   nrfMaint: { vid: 0x2fe3, pid: 0x0008 },
-  // Seeed XIAO nRF52840 (non-Sense) UF2/DFU bootloader.
-  // Source: Adafruit_nRF52_Bootloader src/boards/xiao_nrf52840_ble/board.h USB_DESC_VID 0x2886, USB_DESC_UF2_PID 0x0044.
+  // Seeed XIAO nRF52840 (non-Sense) UF2/DFU bootloader, both modes.
+  // Source: Adafruit_nRF52_Bootloader src/boards/xiao_nrf52840_ble/board.h USB_DESC_VID 0x2886,
+  // USB_DESC_UF2_PID 0x0044, USB_DESC_CDC_ONLY_PID 0x0044.
   xiaoBootloader: { vid: 0x2886, pid: 0x0044 },
   // Seeed XIAO nRF52840 Sense bootloader.
-  // Source: Adafruit_nRF52_Bootloader src/boards/xiao_nrf52840_ble_sense/board.h USB_DESC_UF2_PID 0x0045.
+  // Source: Adafruit_nRF52_Bootloader src/boards/xiao_nrf52840_ble_sense/board.h USB_DESC_UF2_PID 0x0045,
+  // USB_DESC_CDC_ONLY_PID 0x0045 (both modes).
   xiaoSenseBootloader: { vid: 0x2886, pid: 0x0045 },
-  // LilyGo T-Echo bootloader.
+  // LilyGo T-Echo bootloader, UF2 mode (drive and CDC).
   // Source: lyusupov/Adafruit_nRF52_Bootloader src/boards/lilygo_techo/board.h (0x239A, 0x0029); matches xtask/src/backup/nrf52/uf2.rs:384 0x239A_0029.
   techoBootloader: { vid: 0x239a, pid: 0x0029 },
+  // LilyGo T-Echo bootloader, serial-only mode (CDC, no drive).
+  // Source: same board.h, USB_DESC_CDC_ONLY_PID 0x002A.
+  techoSerialOnly: { vid: 0x239a, pid: 0x002a },
   // Heltec T1 and Heltec T096 with the OTAFIX bootloader (UF2 and CDC-only alike). Both boards
   // use this one id, so the USB id cannot tell them apart; the board the user picked does.
   // Source: oltaco/Adafruit_nRF52_Bootloader_OTAFIX tag 0.9.2-OTAFIX2.3-BP1.4
@@ -37,16 +42,41 @@ export const USB_IDS = {
   // RAK3401 with the OTAFIX bootloader, UF2 mode (drive and CDC).
   // Source: OTAFIX tag 0.9.2-OTAFIX2.3-BP1.4 src/boards/wiscore_rak3401/board.h USB_DESC_UF2_PID 0x0029.
   rak3401OtafixBootloader: { vid: 0x239a, pid: 0x0029 },
-  // RAK3401 with the OTAFIX bootloader, serial-only mode.
-  // Source: same board.h, USB_DESC_CDC_ONLY_PID 0x002A.
+  // RAK3401 with the OTAFIX bootloader, serial-only mode (CDC, no drive): what a 1200-baud touch
+  // of an Arduino-core app (stock MeshCore, 239a:8029) gives.
+  // Source: same board.h, USB_DESC_CDC_ONLY_PID 0x002A; the RAK4631 the same
+  // (OTAFIX src/boards/wiscore_rak4631_board/board.h 0x0029 / 0x002A).
   rak3401OtafixSerialOnly: { vid: 0x239a, pid: 0x002a },
 } as const satisfies Record<string, UsbId>;
 
 // Vendor-only fallbacks for boards whose stock bootloader PID is UNVERIFIED (Heltec T1/T096/T114
 // HT-n5262 build ships only as a binary; RAK3401 vendor build not found). Their OTAFIX PIDs are
-// known (above) and listed first. Any 239a device is the Adafruit
-// bootloader family (Adafruit USB VID; Adafruit_nRF52_Bootloader boards/*/board.h USB_DESC_VID 0x239A).
+// known (above) and listed first. The Adafruit VID (Adafruit_nRF52_Bootloader boards/*/board.h
+// USB_DESC_VID 0x239A) is shared by the bootloaders and by apps built on Adafruit's Arduino core
+// (stock MeshCore, Meshtastic), so this filter alone does not make a port a bootloader: see
+// `isAdafruitApp`.
 const ADAFRUIT_VENDOR: SerialPortFilter = { usbVendorId: 0x239a };
+
+/** Adafruit's USB vendor id. */
+export const ADAFRUIT_VID = 0x239a;
+
+/**
+ * Whether a USB id is an app built on Adafruit's Arduino core: VID 0x239A with a PID of 0x8000 or
+ * more. Adafruit gives each board a bootloader PID below 0x8000 and its Arduino app the same PID
+ * with bit 15 set. Source: adafruit/Adafruit_nRF52_Arduino boards.txt, e.g. feather52840
+ * pid.0=0x8029 (Arduino), pid.1=0x0029 (bootloader UF2), pid.2=0x002A (bootloader serial-only);
+ * ledglasses_nrf52840 0x810D / 0x010D. Seen on the bench: a RAK running stock MeshCore, 239a:8029.
+ *
+ * Such an app answers the 1200-baud touch with the bootloader's serial-only DFU mode (CDC, no
+ * drive): Adafruit_TinyUSB_Arduino src/arduino/ports/nrf/Adafruit_TinyUSB_nrf.cpp
+ * TinyUSB_Port_EnterDFU() calls enterSerialDfu(), which resets with GPREGRET 0x4E
+ * (Adafruit_nRF52_Arduino cores/nRF5/wiring.c DFU_MAGIC_SERIAL_ONLY_RESET); the bootloader then
+ * starts USB without its mass-storage drive (OTAFIX tag 0.9.2-OTAFIX2.3-BP1.4 src/main.c,
+ * serial_only_dfu, usb_init(serial_only_dfu)). Only a double press of reset gives the drive.
+ */
+export function isAdafruitApp(vid: number | undefined, pid: number | undefined): boolean {
+  return vid === ADAFRUIT_VID && pid !== undefined && pid >= 0x8000;
+}
 
 function f(id: UsbId): SerialPortFilter {
   return { usbVendorId: id.vid, usbProductId: id.pid };
@@ -57,6 +87,12 @@ export interface BoardUsb {
   app: SerialPortFilter[];
   /** Filters for the bootloader port after re-enumeration. */
   bootloader: SerialPortFilter[];
+  /**
+   * The bootloader ids that only ever mean its serial-only DFU mode (no UF2 drive): the board's
+   * USB_DESC_CDC_ONLY_PID where it differs from USB_DESC_UF2_PID. Empty where the two are the
+   * same (XIAO, Heltec OTAFIX): there the mode cannot be told from the id.
+   */
+  serialOnly: SerialPortFilter[];
   /** Filters for the maint image's port. */
   maint: SerialPortFilter[];
 }
@@ -67,22 +103,30 @@ const ESP = [f(USB_IDS.esp32s3UsbJtag)];
 
 // Keyed by the em-flashrules board names (and the xtask board names for nRF52).
 export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
-  "xiao-esp32s3": { app: ESP, bootloader: ESP, maint: [] },
-  rak3112: { app: ESP, bootloader: ESP, maint: [] },
+  "xiao-esp32s3": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
+  rak3112: { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
   "xiao-nrf52840": {
     app: NRF_APP,
     bootloader: [f(USB_IDS.xiaoBootloader), f(USB_IDS.xiaoSenseBootloader)],
+    serialOnly: [],
     maint: NRF_MAINT,
   },
-  "lilygo-techo": { app: NRF_APP, bootloader: [f(USB_IDS.techoBootloader)], maint: NRF_MAINT },
+  "lilygo-techo": {
+    app: NRF_APP,
+    bootloader: [f(USB_IDS.techoBootloader), f(USB_IDS.techoSerialOnly)],
+    serialOnly: [f(USB_IDS.techoSerialOnly)],
+    maint: NRF_MAINT,
+  },
   "heltec-t1": {
     app: NRF_APP,
     bootloader: [f(USB_IDS.heltecOtafixBootloader), ADAFRUIT_VENDOR],
+    serialOnly: [],
     maint: NRF_MAINT,
   },
   "heltec-t096": {
     app: NRF_APP,
     bootloader: [f(USB_IDS.heltecOtafixBootloader), ADAFRUIT_VENDOR],
+    serialOnly: [],
     maint: NRF_MAINT,
   },
   "rak3401-1w": {
@@ -92,6 +136,7 @@ export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
       f(USB_IDS.rak3401OtafixSerialOnly),
       ADAFRUIT_VENDOR,
     ],
+    serialOnly: [f(USB_IDS.rak3401OtafixSerialOnly)],
     maint: NRF_MAINT,
   },
   // The RAK4631 (WisBlock core) shares the RAK3401's bootloader identity. Dev and test only: hidden.
@@ -102,6 +147,7 @@ export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
       f(USB_IDS.rak3401OtafixSerialOnly),
       ADAFRUIT_VENDOR,
     ],
+    serialOnly: [f(USB_IDS.rak3401OtafixSerialOnly)],
     maint: NRF_MAINT,
   },
 };

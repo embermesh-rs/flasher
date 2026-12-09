@@ -42,6 +42,11 @@ describe("describeError", () => {
     );
     expect(describeError(e, true)).toEqual({ kind: "cancelled", text: "Cancelled.", code: null });
   });
+  it("shows a stop with the board waiting in its bootloader, with the way back, as stopped", () => {
+    const msg = "Stopped. The rak3401-1w is waiting in its bootloader; nothing was written to it.";
+    const d = describeError(new DeviceError("WAITING_IN_BOOTLOADER", "in-bootloader", msg), true);
+    expect(d).toEqual({ kind: "stopped", text: msg, code: "WAITING_IN_BOOTLOADER" });
+  });
   it("keeps the advice an op already added to a DeviceError", () => {
     const msg = `Verify failed. ${STATE_ADVICE.interrupted}`;
     const d = describeError(new DeviceError("ESP_VERIFY_FAILED", "interrupted", msg), true);

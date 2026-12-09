@@ -11,7 +11,7 @@ export interface BoardUi {
   usb: BoardUsb;
 }
 
-const NO_USB: BoardUsb = { app: [], bootloader: [], maint: [] };
+const NO_USB: BoardUsb = { app: [], bootloader: [], serialOnly: [], maint: [] };
 
 function usb(key: string): BoardUsb {
   return boardUsb(key) ?? NO_USB;

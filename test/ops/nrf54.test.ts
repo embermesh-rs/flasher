@@ -180,7 +180,8 @@ describe("flash on nRF54L15", () => {
     expect(slice(t.rram, 0, 0x1800)).toEqual(APP_SPAN.data);
     expect(slice(t.rram, BOND, BOND_LEN).every((x) => x === 0xff)).toBe(true);
     expect(slice(t.rram, LFS, LFS_LEN).every((x) => x === 0xff)).toBe(true);
-    expect(tc.ui.titles()).toContain("Erase contacts and identity");
+    expect(tc.ui.titles()).toEqual(["Install firmware"]);
+    expect(tc.ui.asked[0]?.body).toContain("Erase contacts and identity");
   });
 
   it("refuses an image of another kind or board before writing", async () => {
@@ -243,7 +244,8 @@ describe("flash on nRF54L15", () => {
         tc.ctx,
       );
       expect(slice(t.rram, 0, 0x1800)).toEqual(APP_SPAN.data);
-      expect(tc.ui.titles()).toContain("Install an unverified file");
+      expect(tc.ui.titles()).toEqual(["Install firmware"]);
+      expect(tc.ui.asked[0]?.body).toContain("Install an unverified file");
     });
 
     it("overlapping a data window is refused while keeping data", async () => {
@@ -262,7 +264,7 @@ describe("flash on nRF54L15", () => {
       // em-web itself refuses a HEX that reaches the data windows; the ops refuse before any write.
       expect((err as OpError).code).toBe("E_REFUSED");
       expect(t.rram).toEqual(before);
-      expect(tc.ui.titles()).not.toContain("Install an unverified file");
+      expect(tc.ui.titles()).toEqual([]);
     });
 
     it("overlapping a data window is still refused with Start fresh: the driver only writes the app area", async () => {

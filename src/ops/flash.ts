@@ -3,9 +3,11 @@
 // flattened and packaged) sent to the bootloader; with keepData=false the data is erased through
 // maint first, then the app goes on.
 //
-// Order: request and chip checks, identify, every image and plan check (seconds, no device read),
-// the session backup requirement, the user's confirms, then the writes. A backup found on nRF52 by
-// its app.bin is proven to be this node's (maint INFO) before the first write.
+// Order: request and chip checks, identify, every image and plan check (seconds, no device read,
+// nothing asked), the session backup requirement, one confirm, then the writes. The confirm lists
+// everything the user agrees to at once: the node's facts, an unverified file and what em-web asks
+// about it, and erasing the data. A backup found on nRF52 by its app.bin is proven to be this
+// node's (maint INFO) before the first write.
 import { VerifiedImage } from "../catalog/manifest";
 import {
   NRF52840_UNLOCK_REV,
@@ -28,18 +30,21 @@ import {
   OpError,
   Run,
   ask,
-  askPlanConfirms,
-  begin,
+  checkAbort,
   confirmBackupDevice,
   dataRiskError,
+  factsText,
   fromEm,
+  identifyBoard,
   isEsp,
   isNrf,
   isNrf54,
   leaveNrf,
+  planConfirmAsks,
   sessionBackupFor,
   tableOf,
   windowText,
+  type Ask,
   type NrfDriver,
 } from "./common";
 import { opsDeps } from "./deps";
@@ -156,26 +161,36 @@ function refuseDataRisk(d: DeviceDriver, v: Verdict, keepData: boolean): void {
   ]);
 }
 
-/** An install checked and planned (no user asked, nothing read), and the confirms still due. */
+/**
+ * An install checked and planned (no user asked, nothing read), the questions still due, and a
+ * line for the log once they are answered.
+ */
 interface Planned<T> {
   img: T;
-  confirm(): Promise<void>;
+  asks: Ask[];
+  note?: string;
 }
 
-const noConfirm = (): Promise<void> => Promise.resolve();
+/** Ask each of a plan's questions as a confirm of its own (restore and otafix). */
+async function askEach(ctx: RunCtx, p: Planned<unknown>): Promise<void> {
+  for (const a of p.asks) await ask(ctx, a);
+  if (p.note !== undefined) ctx.log("info", p.note);
+}
 
-async function askUnverified(
-  ctx: RunCtx,
-  name: string,
-  warnings: Verdict["warnings"],
-): Promise<void> {
-  await ask(ctx, {
+function unverifiedAsk(name: string, warnings: Verdict["warnings"]): Ask {
+  return {
     title: "Install an unverified file",
     body: `${name} is not from a signed release. Nobody has checked it. It can stop the node from working, erase its contacts or expose its keys.${
       warnings.length > 0 ? `\n\n${warnings.map((w) => w.detail).join("\n")}` : ""
     }`,
-  });
+  };
 }
+
+/** What starting fresh does, as part of the install's confirm. */
+export const START_FRESH_ASK: Ask = {
+  title: "Erase contacts and identity",
+  body: "This install also erases the node's keys and contacts. Your session backup is the only copy.",
+};
 
 /**
  * A local file that is an EmberMesh merged image for this board (its own partition table): the
@@ -225,16 +240,13 @@ function planLocalEsp(
   image: Extract<ImageSource, { verified: false }>,
   backup: SessionBackup | null,
   keepData: boolean,
-  ctx: RunCtx,
 ): Planned<InstallImage> {
   const own = ownLayoutEsp(d, image.bytes);
   if (own !== null) {
     return {
       img: own,
-      confirm: async () => {
-        await askUnverified(ctx, image.name, []);
-        ctx.log("info", `${image.name} carries EmberMesh's own table: installed like a release.`);
-      },
+      asks: [unverifiedAsk(image.name, [])],
+      note: `${image.name} carries EmberMesh's own table: installed like a release.`,
     };
   }
   const v = checkLocal(d, image.bytes, tableOf(backup));
@@ -264,10 +276,10 @@ function planLocalEsp(
   }
   return {
     img: { kind: "esp", writes, blankOtadata },
-    confirm: async () => {
-      await askUnverified(ctx, image.name, v.warnings);
-      await askPlanConfirms(d, v.confirm, "the bootloader and partition table", ctx);
-    },
+    asks: [
+      unverifiedAsk(image.name, v.warnings),
+      ...planConfirmAsks(d, v.confirm, "the bootloader and partition table"),
+    ],
   };
 }
 
@@ -278,13 +290,12 @@ function planEsp(
   ota: VerifiedImage | null,
   backup: SessionBackup | null,
   keepData: boolean,
-  ctx: RunCtx,
 ): Planned<InstallImage> {
   checkAcknowledged(image);
   if (image instanceof VerifiedImage) {
-    return { img: verifiedEsp(d, image, role, ota), confirm: noConfirm };
+    return { img: verifiedEsp(d, image, role, ota), asks: [] };
   }
-  return planLocalEsp(d, image, backup, keepData, ctx);
+  return planLocalEsp(d, image, backup, keepData);
 }
 
 /**
@@ -301,8 +312,8 @@ export async function prepareEspImage(
   keepData: boolean,
   ctx: RunCtx,
 ): Promise<InstallImage> {
-  const p = planEsp(d, image, role, ota, backup, keepData, ctx);
-  await p.confirm();
+  const p = planEsp(d, image, role, ota, backup, keepData);
+  await askEach(ctx, p);
   return p.img;
 }
 
@@ -397,7 +408,6 @@ async function planLocalNrf(
   d: NrfDriver,
   image: Extract<ImageSource, { verified: false }>,
   keepData: boolean,
-  ctx: RunCtx,
 ): Promise<Planned<NrfInstall>> {
   const v = checkLocal(d, image.bytes);
   refusedOrNoPlan(v, "This file has no install plan.");
@@ -410,10 +420,10 @@ async function planLocalNrf(
   refuseDataRisk(d, v, keepData);
   return {
     img: await nrfUf2(d, image.bytes),
-    confirm: async () => {
-      await askUnverified(ctx, image.name, v.warnings);
-      await askPlanConfirms(d, v.confirm, "the bootloader", ctx);
-    },
+    asks: [
+      unverifiedAsk(image.name, v.warnings),
+      ...planConfirmAsks(d, v.confirm, "the bootloader"),
+    ],
   };
 }
 
@@ -422,13 +432,12 @@ async function planNrf(
   image: ImageSource,
   role: string | null,
   keepData: boolean,
-  ctx: RunCtx,
 ): Promise<Planned<NrfInstall>> {
   checkAcknowledged(image);
   if (image instanceof VerifiedImage) {
-    return { img: await verifiedNrf(d, image, role), confirm: noConfirm };
+    return { img: await verifiedNrf(d, image, role), asks: [] };
   }
-  return planLocalNrf(d, image, keepData, ctx);
+  return planLocalNrf(d, image, keepData);
 }
 
 /** Build the install for an nRF52 app. Refuses before any write. Shared with restore and otafix. */
@@ -439,9 +448,9 @@ export async function prepareNrfImage(
   keepData: boolean,
   ctx: RunCtx,
 ): Promise<NrfInstall> {
-  const p = await planNrf(d, image, role, keepData, ctx);
+  const p = await planNrf(d, image, role, keepData);
   try {
-    await p.confirm();
+    await askEach(ctx, p);
   } catch (e) {
     p.img.bin.fill(0);
     throw e;
@@ -513,7 +522,6 @@ function planLocalNrf54(
   d: DeviceDriver,
   image: Extract<ImageSource, { verified: false }>,
   keepData: boolean,
-  ctx: RunCtx,
 ): Planned<Nrf54Install> {
   const v = checkLocal(d, image.bytes);
   refusedOrNoPlan(v, "This file has no install plan.");
@@ -542,10 +550,10 @@ function planLocalNrf54(
   }
   return {
     img: { kind: "nrf54", spans },
-    confirm: async () => {
-      await askUnverified(ctx, image.name, v.warnings);
-      await askPlanConfirms(d, v.confirm, "the bootloader", ctx);
-    },
+    asks: [
+      unverifiedAsk(image.name, v.warnings),
+      ...planConfirmAsks(d, v.confirm, "the bootloader"),
+    ],
   };
 }
 
@@ -554,13 +562,12 @@ function planNrf54(
   image: ImageSource,
   role: string | null,
   keepData: boolean,
-  ctx: RunCtx,
 ): Planned<Nrf54Install> {
   checkAcknowledged(image);
   if (image instanceof VerifiedImage) {
-    return { img: verifiedNrf54(d, image, role, keepData), confirm: noConfirm };
+    return { img: verifiedNrf54(d, image, role, keepData), asks: [] };
   }
-  return planLocalNrf54(d, image, keepData, ctx);
+  return planLocalNrf54(d, image, keepData);
 }
 
 /** Build the install for an nRF54L15 HEX image. Refuses before any write. Shared with restore. */
@@ -571,9 +578,9 @@ export async function prepareNrf54Image(
   keepData: boolean,
   ctx: RunCtx,
 ): Promise<Nrf54Install> {
-  const p = planNrf54(d, image, role, keepData, ctx);
+  const p = planNrf54(d, image, role, keepData);
   try {
-    await p.confirm();
+    await askEach(ctx, p);
   } catch (e) {
     for (const sp of p.img.spans) sp.data.fill(0);
     throw e;
@@ -653,12 +660,9 @@ export async function flash(
     throw new OpError("E_UNSUPPORTED", `Installing on ${d.board.chip} is not available yet.`);
   }
   checkAcknowledged(r.image);
-  const id = await begin(
-    d,
-    "Install firmware",
-    `This will write firmware to the ${d.board.name} you connected.`,
-    ctx,
-  );
+  // identify only: the one confirm comes after every check, the backup requirement included, so
+  // an install that cannot go on is refused before the user is asked anything.
+  const id = await identifyBoard(d, ctx);
   if (nrf54 && id.deviceId === null) {
     throw new OpError(
       "E_NO_DEVICE_ID",
@@ -670,10 +674,10 @@ export async function flash(
   // Every check of the image and its plan comes before the backup requirement, so a file that
   // cannot go on is refused at once, not after the user has taken a backup for it.
   const plan = nrf
-    ? await planNrf(d, r.image, r.role, r.keepData, ctx)
+    ? await planNrf(d, r.image, r.role, r.keepData)
     : nrf54
-      ? planNrf54(d, r.image, r.role, r.keepData, ctx)
-      : planEsp(d, r.image, r.role, r.ota ?? null, backup, r.keepData, ctx);
+      ? planNrf54(d, r.image, r.role, r.keepData)
+      : planEsp(d, r.image, r.role, r.ota ?? null, backup, r.keepData);
   const img = plan.img;
   // Addendum 10: nothing about an nRF54L15's app proves it is EmberMesh, so a backup is always
   // required there, whatever the image and keepData say.
@@ -684,13 +688,18 @@ export async function flash(
       "Back up this device first. Installing here can erase its identity and contacts.",
     );
   }
-  await plan.confirm();
-  if (!r.keepData) {
-    await ask(ctx, {
-      title: "Erase contacts and identity",
-      body: "This install also erases the node's keys and contacts. Your session backup is the only copy.",
-    });
-  }
+  // One confirm for the one decision: the facts, then each thing the user agrees to.
+  const parts = [...plan.asks, ...(r.keepData ? [] : [START_FRESH_ASK])];
+  await ask(ctx, {
+    title: "Install firmware",
+    body: [
+      `This will write firmware to the ${d.board.name} you connected.`,
+      factsText(id),
+      ...parts.map((a) => `${a.title}: ${a.body}`),
+    ].join("\n\n"),
+  });
+  checkAbort(ctx);
+  if (plan.note !== undefined) ctx.log("info", plan.note);
   const run = new Run("flash", d.board.name, ctx);
   await run.exec(async () => {
     if (nrf) {

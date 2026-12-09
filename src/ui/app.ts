@@ -423,12 +423,18 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         simulated: false,
       };
     }
+    // nRF52: maint reports the device id after the facts were taken (identify says it is read
+    // when the maint tool starts); show the id the driver holds now.
+    const liveId = isNrf(conn.driver) ? conn.driver.deviceId : null;
     return {
       status: "connected",
       error: null,
       note: null,
       facts: [
-        ...conn.identity.facts.map((f) => ({ label: f.label, value: f.value })),
+        ...conn.identity.facts.map((f) => ({
+          label: f.label,
+          value: f.label === "Device ID" ? (liveId ?? f.value) : f.value,
+        })),
         // One row for what runs: the driver's own App/Firmware fact when it gave one.
         ...(conn.identity.facts.some((f) => f.label === "App" || f.label === "Firmware")
           ? []
@@ -747,7 +753,21 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           ? `> ${tab} on ${board.name}`
           : `> ${tab} on ${board.name} (${board.idKind} ${board.deviceId})`,
       );
-      const ctx = makeRunCtx(runPanel, controller.signal, ui);
+      const runCtx = makeRunCtx(runPanel, controller.signal, ui);
+      // nRF52: the device id arrives mid-run (maint logs it); show it in the device panel then.
+      const nrfDriver = isNrf(c.driver) ? c.driver : null;
+      let shownId = nrfDriver?.deviceId ?? null;
+      const ctx: typeof runCtx = {
+        ...runCtx,
+        log: (level, text) => {
+          runCtx.log(level, text);
+          const id = nrfDriver?.deviceId ?? null;
+          if (id !== shownId) {
+            shownId = id;
+            renderDevice();
+          }
+        },
+      };
       try {
         const out = await runAction(tab, {
           board,
