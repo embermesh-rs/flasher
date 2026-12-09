@@ -1101,7 +1101,7 @@ export class Nrf52 implements DeviceDriver {
       const drive = await this.#orWaiting(
         ctx,
         ctx.ui.pickDrive({
-          purpose: `Open the drive that appeared on your computer (${driveText(name)}). Choose that folder and press Allow, or choose its two files INFO_UF2.TXT and CURRENT.UF2. The flasher only reads them, to confirm the board.\n\nNo drive? ${doublePressText(name)}, then choose it.`,
+          purpose: `Open the drive that appeared on your computer (${driveText(name)}). Choose its two files, INFO_UF2.TXT and CURRENT.UF2. The flasher only reads them, to confirm the board.\n\nNo drive? ${doublePressText(name)}, then choose it.`,
         }),
       );
       this.#checkAbort(ctx);
