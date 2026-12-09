@@ -1,11 +1,11 @@
 # em-web (vendored)
 
-Release tag: v1.19.0.1-rc.3
-Source commit: 37c1d7f90599ae6126b3f7bfd623fc6b38933305 (embermesh-rs/embermesh)
-Archive tools/em-web.tar.gz sha256: 37b9ea7b1ea18cd6c43073b061830318ed87eabfe7aa49e6bde7e6efcdb901c8
+Release tag: v1.19.0.1-rc.4
+Source commit: 50d1c1c718f6e0d5eeabe4b19a3339e68b517968 (embermesh-rs/embermesh)
+Archive tools/em-web.tar.gz sha256: 785ffb5e0eb75bb640bda62daed39c024f209b02a0279e9cc11b8cf5543ed940
 
 Files:
-- em_web_bg.wasm sha256 6c10da1e192ea4171e251f5c4a9b0829862134bd7817634b2e7f4594fbd4ea39
+- em_web_bg.wasm sha256 649185f2a8bf8dbc7ccb99fbc2f5c0f5196a21c4572d77188828ed159aad67cb
 - em_web_bg.wasm.d.ts sha256 280c8cbb07fd4a9744078262d7858672d91126a03faf973dd6dd071d8fee879b
 - em_web.d.ts sha256 3ab68e73deefeef11fa4673122d1b3e0b1d07b3b3e2ec639542a798c16d9b604
 - em_web.js sha256 f9e567e166ded7ced7a9c1af9559ffe3862332a37fe6c7393f50102ceab7cd5e
