@@ -189,9 +189,12 @@ header.band {
   color: var(--mute);
   font-size: 14px;
 }
+.secret {
+  -webkit-text-security: disc;
+  text-security: disc;
+}
 select,
 input[type="text"],
-input[type="password"],
 input[type="search"] {
   font:
     16px Inter,
@@ -778,6 +781,10 @@ code.mono {
   border-color: var(--vio);
   border-top-color: transparent;
   animation: spin 0.8s linear infinite;
+}
+.steps li.halted .ic {
+  border-color: var(--mute);
+  color: var(--mute);
 }
 .steps li.pending {
   color: var(--mute);

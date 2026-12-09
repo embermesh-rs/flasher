@@ -85,6 +85,17 @@ export function createRunPanel(): RunPanel {
     prog.setAttribute("aria-valuenow", String(pct));
   };
 
+  /** A step cut short by a stop or a failure: no spinner, no check mark. */
+  const haltStep = (i: number): void => {
+    const li = items[i];
+    if (!li) return;
+    li.className = "halted";
+    const ic = li.querySelector(".ic");
+    const t = li.querySelector(".t");
+    if (ic) ic.textContent = "–";
+    if (t) t.textContent = `${((performance.now() - begun) / 1000).toFixed(1)} s`;
+  };
+
   return {
     element,
     onStop(handler) {
@@ -159,6 +170,7 @@ export function createRunPanel(): RunPanel {
     finish(status) {
       if (open !== null) {
         if (status === "done") this.endStep(open, (performance.now() - begun) / 1000);
+        else haltStep(open);
         open = null;
       }
       setBadge(status);

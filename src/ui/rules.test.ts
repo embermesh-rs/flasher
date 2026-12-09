@@ -296,10 +296,10 @@ describe("new node: install without a backup", () => {
     );
     expect(newNodeOffered(board({ firmware: "Unknown" }), st({ tab: "erase" }), false)).toBe(false);
   });
-  it("starts ticked on a node with no firmware and follows the user after that", () => {
-    const blank = board({ firmware: "Nothing installed (blank)", nodeBlank: true });
-    expect(skipBackupChosen(blank, st(), false)).toBe(true);
-    expect(skipBackupChosen(blank, st({ newNode: false }), false)).toBe(false);
+  it("is never pre-ticked, not even on a node with no firmware; it follows the user", () => {
+    const blank = board({ firmware: "Nothing installed (blank)" });
+    expect(skipBackupChosen(blank, st(), false)).toBe(false);
+    expect(skipBackupChosen(blank, st({ newNode: true }), false)).toBe(true);
     const other = board({ firmware: "Unknown" });
     expect(skipBackupChosen(other, st(), false)).toBe(false);
     expect(skipBackupChosen(other, st({ newNode: true }), false)).toBe(true);

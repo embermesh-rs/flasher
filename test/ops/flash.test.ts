@@ -513,6 +513,32 @@ describe("flash, local image", () => {
       );
     });
 
+    it("a node with no firmware and kept data needs no backup, and the log says so", async () => {
+      const d = foreignFlash();
+      d.flash.fill(0xff);
+      const t = makeCtx();
+      await flash(d, { image: await release(), role: null, keepData: true }, newSession(), t.ctx);
+      expect(d.calls.slice(-2)).toEqual(["install", "reset"]);
+      expect(t.logs).toContainEqual({
+        level: "info",
+        text: "No firmware on the node, and its data is kept: no backup needed.",
+      });
+    });
+
+    it("a node with no firmware still needs a backup or the box for Start fresh", async () => {
+      const d = foreignFlash();
+      d.flash.fill(0xff);
+      await expect(
+        flash(
+          d,
+          { image: await release(), role: null, keepData: false },
+          newSession(),
+          makeCtx().ctx,
+        ),
+      ).rejects.toMatchObject({ code: "E_NO_BACKUP" });
+      expect(d.wrote()).toBe(false);
+    });
+
     it("without the flag a backup is still required, and a declined confirm writes nothing", async () => {
       const d = foreignFlash();
       await expect(

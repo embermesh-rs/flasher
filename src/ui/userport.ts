@@ -79,14 +79,12 @@ export function portStep(purpose: string): PickStep {
 }
 
 /**
- * "Step 2 of 3: choose the bootloader port" (counted among `steps`), or just "Choose the
- * bootloader port" when the run does not count (or has one step) or the step is not one of its steps.
+ * "Step 2: choose the bootloader drive", where 2 counts the pickers this run has shown so far
+ * (a port the browser already granted is not asked again, so the steps are not a fixed list), or
+ * just "Choose the bootloader drive" when the run does not count (`n` is null).
  */
-export function stepTitle(step: PickStep, steps: readonly PickStep[] | null): string {
-  const at = steps === null ? -1 : steps.indexOf(step);
-  return steps === null || steps.length < 2 || at < 0
-    ? `Choose ${STEP_NOUN[step]}`
-    : `Step ${String(at + 1)} of ${String(steps.length)}: choose ${STEP_NOUN[step]}`;
+export function stepTitle(step: PickStep, n: number | null): string {
+  return n === null ? `Choose ${STEP_NOUN[step]}` : `Step ${String(n)}: choose ${STEP_NOUN[step]}`;
 }
 
 /** The orientation shown before the first pick: what will be asked, and that nothing is written. */
@@ -126,6 +124,11 @@ export function createUserPort(): UserPortUi {
   // One dialog at a time; later requests wait for the earlier one to close.
   let queue: Promise<unknown> = Promise.resolve();
   let steps: readonly PickStep[] | null = null;
+  // How many pickers this run has shown (counted only while the run counts: an nRF52 run).
+  let shown = 0;
+  const nextStep = (): number => ++shown;
+  // A run with a single possible choice (Connect) is not counted.
+  const counted = (n: number): number | null => (steps !== null && steps.length >= 2 ? n : null);
 
   function show<T>(title: string, build: Build<T>, onCancel: (api: Api<T>) => void): Promise<T> {
     const run = (): Promise<T> =>
@@ -188,6 +191,7 @@ export function createUserPort(): UserPortUi {
   return {
     setSteps(next) {
       steps = next;
+      shown = 0;
     },
 
     pickPort(req) {
@@ -196,12 +200,14 @@ export function createUserPort(): UserPortUi {
         return Promise.reject(new Error("pickPort needs at least one device filter"));
       }
       // Only an nRF52 run counts its steps; any other board keeps the plain title.
-      const step = steps === null ? null : portStep(req.purpose);
+      const step = portStep(req.purpose);
+      const n = nextStep();
       return show<SerialPort>(
-        step === null ? "Choose the node's port" : stepTitle(step, steps),
+        steps === null ? "Choose the node's port" : stepTitle(step, counted(n)),
         (api) => {
           api.body.append(...paragraphs(req.purpose));
-          if (steps !== null && step === steps[0]) api.body.append(pickStepList(steps));
+          if (steps !== null && n === 1)
+            api.body.append(pickStepList(steps.filter((x) => x >= step)));
           const choose = button("Choose port…", "btn primary");
           const cancel = button("Cancel");
           cancel.addEventListener("click", () => {
@@ -289,8 +295,9 @@ export function createUserPort(): UserPortUi {
     },
 
     pickDrive(req) {
+      const n = nextStep();
       return show<{ infoUf2: string; currentUf2: Uint8Array }>(
-        stepTitle(3, steps),
+        stepTitle(3, steps === null ? null : counted(n)),
         (api) => {
           api.body.append(...paragraphs(req.purpose));
           // The bootloader drive is always the root of a removable drive, and Chrome refuses a
@@ -300,7 +307,7 @@ export function createUserPort(): UserPortUi {
             h(
               "p",
               {},
-              "Open the drive and select its two files, INFO_UF2.TXT and CURRENT.UF2, together (Ctrl-click or Cmd-click the second one).",
+              "Select its two files, INFO_UF2.TXT and CURRENT.UF2, together (Ctrl-click or Cmd-click the second one).",
             ),
           );
           const files = button("Choose the two files…", "btn primary");

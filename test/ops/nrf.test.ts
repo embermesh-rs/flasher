@@ -1055,13 +1055,29 @@ describe("nRF52 journal and resume", () => {
 });
 
 describe("nRF52 install on a node with no app", () => {
-  it("still requires a backup without the new-node option", async () => {
+  it("keeping data needs no backup on a node with no app, and says so in the log", async () => {
+    const r = await rig();
+    r.fb.appArea.fill(0xff);
+    const t = r.ctx();
+    await flash(
+      r.driver(),
+      { image: r.images.app, role: "companion", keepData: true },
+      r.session,
+      t.ctx,
+    );
+    expect(t.logs).toContainEqual({
+      level: "info",
+      text: "No firmware on the node, and its data is kept: no backup needed.",
+    });
+  });
+
+  it("Start fresh still requires a backup or the new-node option", async () => {
     const r = await rig();
     r.fb.appArea.fill(0xff);
     const e = await failure(
       flash(
         r.driver(),
-        { image: r.images.app, role: "companion", keepData: true },
+        { image: r.images.app, role: "companion", keepData: false },
         r.session,
         r.ctx().ctx,
       ),

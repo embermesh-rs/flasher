@@ -9,6 +9,8 @@
 // UF2/serial/double-reset request; DFU_DBL_RESET_DELAY 500 ms) and README.md ("Device does not
 // appear as a USB drive or serial port"; the "BLE advertising names" table).
 
+import { boardLabel } from "../util";
+
 export interface NrfBoardHints {
   /** The reset control, as a noun phrase: "the RAK's reset button". */
   reset: string;
@@ -16,6 +18,8 @@ export interface NrfBoardHints {
   bleName: string | null;
   /** The bootloader drive's volume label (board.h UF2_VOLUME_LABEL), or null when unknown. */
   drive: string | null;
+  /** The drive name of the board's stock (vendor) bootloader when it differs from `drive`. */
+  stockDrive?: string;
 }
 
 const HINTS: Readonly<Record<string, NrfBoardHints>> = {
@@ -28,11 +32,13 @@ const HINTS: Readonly<Record<string, NrfBoardHints>> = {
   // Drive: OTAFIX src/boards/heltec_t096/board.h "HeltecT096".
   "heltec-t096": { reset: "the T096's reset button", bleName: "T096_DFU", drive: "HeltecT096" },
   // README table: RAK 3401 `3401_DFU`. The reset button is on the WisBlock base board.
-  // Drive: OTAFIX src/boards/wiscore_rak3401/board.h "RAK3401".
+  // Drive: OTAFIX src/boards/wiscore_rak3401/board.h "RAK3401". RAK's stock bootloader 0.4.3
+  // (Board-ID WisBlock-RAK4631-Board) names its drive "RAK4631" (seen on a new RAK3401 bench unit).
   "rak3401-1w": {
     reset: "the reset button on the WisBlock base board",
     bleName: "3401_DFU",
     drive: "RAK3401",
+    stockDrive: "RAK4631",
   },
   // Dev and test only. Drive: OTAFIX src/boards/wiscore_rak4631_board/board.h "RAK4631".
   rak4631: {
@@ -74,10 +80,16 @@ export function bluetoothDfuText(board: string): string {
   return `With the OTAFIX bootloader and no app, the node waits in Bluetooth update mode${name === null ? "" : ` (it advertises as ${name})`} and shows no drive or port on USB. That is safe: it is not broken.`;
 }
 
-/** "a drive named RAK3401", or "its bootloader drive" when the name is not known. */
+/**
+ * "a drive named RAK3401 or RAK4631" (OTAFIX's name, then the stock bootloader's), "a drive named
+ * T1", or "its bootloader drive" when the name is not known.
+ */
 export function driveText(board: string): string {
-  const name = nrfBoardHints(board).drive;
-  return name === null ? "its bootloader drive" : `a drive named ${name}`;
+  const { drive, stockDrive } = nrfBoardHints(board);
+  if (drive === null) return "its bootloader drive";
+  return stockDrive === undefined
+    ? `a drive named ${drive}`
+    : `a drive named ${drive} or ${stockDrive}`;
 }
 
 /**
@@ -95,7 +107,7 @@ export const WAITING_IN_BOOTLOADER = "WAITING_IN_BOOTLOADER";
  * says the same ("press reset to start its app", backup/nrf52/mod.rs flash_foreign).
  */
 export function waitingInBootloaderText(board: string): string {
-  return `The ${board} is waiting in its bootloader; nothing was written to it. Press ${nrfBoardHints(board).reset} once to return to its app.`;
+  return `The ${boardLabel(board)} is waiting in its bootloader; nothing was written to it. Press ${nrfBoardHints(board).reset} once to return to its app.`;
 }
 
 /** A sentence start used mid-sentence: "Double-press ..." to "double-press ...". */

@@ -35,7 +35,7 @@ import {
   type RunCtx,
   type WriteOptions,
 } from "./types";
-import { isAborted, restate, sha256Hex } from "./util";
+import { boardLabel, isAborted, restate, sha256Hex } from "./util";
 
 export const SECTOR = 0x1000;
 export const WINDOW = 0x10_0000; // 1 MiB
@@ -229,7 +229,7 @@ export class Esp32s3 implements DeviceDriver {
     const port =
       this.#port ??
       (await this.#broker.get(this.#filters, ctx, {
-        purpose: `Choose the ${this.board.name} in the browser's list, then press Connect.`,
+        purpose: `Choose the ${boardLabel(this.board.name)} in the browser's list, then press Connect.`,
         state: this.#state,
       }));
     this.#port = port;
@@ -644,7 +644,7 @@ export class Esp32s3 implements DeviceDriver {
         }
       }
       this.#port = await this.#broker.get(this.#filters, ctx, {
-        purpose: `The ${this.board.name} restarted. Choose it again in the list, then press Connect.`,
+        purpose: `The ${boardLabel(this.board.name)} restarted. Choose it again in the list, then press Connect.`,
         graceMs: this.#grace,
         state: this.#state,
       });

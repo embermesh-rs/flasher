@@ -194,6 +194,7 @@ export async function runAction(
             const chosen = await i.save(name, bytes);
             saved.name = typeof chosen === "string" ? chosen : name;
             saved.size = bytes.length;
+            return saved.name;
           },
         },
         session,
@@ -328,6 +329,7 @@ async function otafixRequest(
       const chosen = await i.save(name, bytes);
       saved.name = typeof chosen === "string" ? chosen : name;
       saved.size = bytes.length;
+      return saved.name;
     };
   }
   return req;

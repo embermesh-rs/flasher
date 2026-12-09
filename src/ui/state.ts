@@ -59,8 +59,6 @@ export interface UiBoard {
   wipeUf2?: string | null;
   /** The firmware version the connected node reported at Connect (null: not reported). */
   nodeVersion?: NodeVersion | null;
-  /** Identify found no firmware on the connected node (blank flash or app area). */
-  nodeBlank?: boolean;
 }
 
 export interface RestoreFile {

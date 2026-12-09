@@ -39,7 +39,7 @@ describe("nRF52 board hints", () => {
     );
     expect(bluetoothDfuText("heltec-t1")).toContain("(it advertises as T1_DFU)");
     expect(bluetoothDfuText("heltec-t1")).toContain("not broken");
-    expect(driveText("rak3401-1w")).toBe("a drive named RAK3401");
+    expect(driveText("rak3401-1w")).toBe("a drive named RAK3401 or RAK4631");
     expect(driveText("rak4631")).toBe("a drive named RAK4631");
     expect(waitingInBootloaderText("rak3401-1w")).toContain(
       "Press the reset button on the WisBlock base board once to return to its app.",

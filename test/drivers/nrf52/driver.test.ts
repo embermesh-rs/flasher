@@ -900,7 +900,7 @@ describe("an app on Adafruit's Arduino core (stock MeshCore, 239a:8029)", () => 
     };
     await d.identify(ctx);
     expect(bodies[0]).toContain("This firmware's reset only opens a serial updater");
-    expect(bodies[0]).toContain("a drive named RAK3401 will appear");
+    expect(bodies[0]).toContain("a drive named RAK3401 or RAK4631 will appear");
   });
 
   it("on Cancel at the double press, says the board waits in its bootloader and how to leave", async () => {
