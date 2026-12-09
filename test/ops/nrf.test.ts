@@ -747,6 +747,48 @@ describe("nRF52 OTAFIX update: the board comes back only after a double-press", 
     expect(journal()).toBeNull();
   });
 
+  describe("Finish from the bootloader with a tool in the app area", () => {
+    // The new bootloader is on the drive already; the board was double-pressed into it.
+    async function inBootloader(app: (r: NrfRig) => Uint8Array): Promise<NrfRig> {
+      const r = await rig({ bootVersion: PIN.version, bootBoardId: PIN.boardId });
+      const bin = app(r);
+      r.fb.appArea.fill(0xff);
+      r.fb.appArea.set(bin, 0);
+      r.fb.doubleTap();
+      return r;
+    }
+
+    it("proceeds when the app area holds the maint tool", async () => {
+      const r = await inBootloader((x) => x.fb.maintBin);
+      await otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+      expect(r.fb.now).toBe("app");
+      expect(startsWith(r.fb.appArea, r.appBin)).toBe(true);
+    });
+
+    it("proceeds when the app area holds the wipe tool", async () => {
+      const r = await inBootloader((x) => x.wipeBin);
+      await otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+      expect(r.fb.now).toBe("app");
+    });
+
+    it("still refuses another app, or a tool followed by stray data", async () => {
+      const other = await inBootloader(() => Uint8Array.from({ length: 9000 }, (_, i) => i | 1));
+      const e = await failure(
+        otafixFinish(other.driver(), otafixReq(other), other.session, other.ctx().ctx),
+      );
+      expect(e.code).toBe("E_REFUSED");
+      expect(e.message).toContain("runs an app");
+      expect(other.fb.dfus).toEqual([]);
+
+      const stray = await inBootloader((x) => x.fb.maintBin);
+      stray.fb.appArea[stray.fb.maintBin.length + 10] = 0x42;
+      const e2 = await failure(
+        otafixFinish(stray.driver(), otafixReq(stray), stray.session, stray.ctx().ctx),
+      );
+      expect(e2.code).toBe("E_REFUSED");
+    });
+  });
+
   it("Finish refuses a node that does not have the new bootloader; nothing is written", async () => {
     const r = await rig();
     const e = await failure(otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx));

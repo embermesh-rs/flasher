@@ -91,6 +91,8 @@ export interface Nrf52Em extends MaintCodec {
 /** Where the driver gets the board's maint tool package (a manifest entry of kind maint-dfu). */
 export interface Nrf52Tools {
   maint(board: string): Promise<VerifiedImage>;
+  /** The board's wipe tool package (kind wipe-dfu); without it a wipe tool in the app area reads as foreign. */
+  wipe?(board: string): Promise<VerifiedImage>;
 }
 
 export interface Nrf52Options {
@@ -122,6 +124,9 @@ export interface Nrf52Options {
 
 /** Said while the wipe tool erases a board's external flash (a press then would spoil it). */
 export const WIPE_EXT_TEXT = "Wiping the external flash, about 15 s. Don't press anything.";
+
+/** An open that reports busy (a port just re-enumerated, a stale handle) is retried this long. */
+const OPEN_RETRY_MS = 3000;
 
 type Mode = "unknown" | "app" | "bootloader" | "maint";
 type DfuLabel = Extract<InstallImage, { kind: "nrf-dfu" }>["label"];
@@ -682,21 +687,25 @@ export class Nrf52 implements DeviceDriver {
       ));
     const done = { asked: false };
     try {
-      await withPort(port, { baudRate: MAINT_BAUD, state: this.#state }, async (io) => {
-        const c = new MaintClient(io, this.#em, {
-          timeouts: this.#maintTimeouts,
-          state: this.#state,
-          log: (level, text) => {
-            ctx.log(level, text);
-          },
-        });
-        try {
-          await c.requestBootloader();
-          done.asked = true;
-        } finally {
-          c.dispose();
-        }
-      });
+      await withPort(
+        port,
+        { baudRate: MAINT_BAUD, state: this.#state, busyRetryMs: OPEN_RETRY_MS },
+        async (io) => {
+          const c = new MaintClient(io, this.#em, {
+            timeouts: this.#maintTimeouts,
+            state: this.#state,
+            log: (level, text) => {
+              ctx.log(level, text);
+            },
+          });
+          try {
+            await c.requestBootloader();
+            done.asked = true;
+          } finally {
+            c.dispose();
+          }
+        },
+      );
     } catch (e) {
       // The port vanishing with the reset is the expected outcome, not a failure.
       if (!(done.asked && e instanceof DeviceError && /^SERIAL_(IO|LOST)$/.test(e.code))) {
@@ -775,15 +784,23 @@ export class Nrf52 implements DeviceDriver {
     );
     const done = { sent: false };
     try {
-      await withPort(port, { baudRate: DFU_BAUD, state: this.#state }, async (io) => {
-        await dfuSend(
-          io,
-          { bin: send.bin, dat: send.dat, kind: label === "otafix" ? "bootloader" : "application" },
-          ctx,
-          this.#dfuTiming,
-        );
-        done.sent = true;
-      });
+      await withPort(
+        port,
+        { baudRate: DFU_BAUD, state: this.#state, busyRetryMs: OPEN_RETRY_MS },
+        async (io) => {
+          await dfuSend(
+            io,
+            {
+              bin: send.bin,
+              dat: send.dat,
+              kind: label === "otafix" ? "bootloader" : "application",
+            },
+            ctx,
+            this.#dfuTiming,
+          );
+          done.sent = true;
+        },
+      );
     } catch (e) {
       // After STOP the bootloader resets, so releasing the port may fail; the update is done.
       if (!(done.sent && e instanceof DeviceError && /^SERIAL_(IO|LOST)$/.test(e.code))) {
@@ -861,6 +878,40 @@ export class Nrf52 implements DeviceDriver {
       bin.fill(0);
       throw this.#restate(e, "DFU_PACKAGE", "Padding the app");
     }
+  }
+
+  /**
+   * Whether `app` (the whole app area) is the maint or the wipe tool: it starts with that tool's
+   * app bin and the rest is erased (0xFF). A tool that cannot be fetched or verified is not
+   * matched, so the app stays "foreign" (the safe reading).
+   */
+  async #toolInApp(app: Uint8Array): Promise<"maint" | "wipe" | null> {
+    const holds = (bin: Uint8Array): boolean =>
+      bin.length > 0 &&
+      bin.length <= app.length &&
+      bin.every((b, i) => app[i] === b) &&
+      app.subarray(bin.length).every((b) => b === 0xff);
+    try {
+      if (holds((await this.#maintPackage()).bin)) return "maint";
+    } catch {
+      // No maint tool available: not matched.
+    }
+    try {
+      if (this.#tools.wipe !== undefined) {
+        const img = await this.#tools.wipe(this.board.name);
+        if (
+          VerifiedImage.is(img) &&
+          img.entry.kind === "wipe-dfu" &&
+          img.entry.board === this.board.name
+        ) {
+          const z = readDfuZip(img.bytes);
+          if (z.kind === "application" && holds(z.bin)) return "wipe";
+        }
+      }
+    } catch {
+      // No wipe tool available: not matched.
+    }
+    return null;
   }
 
   async #maintPackage(): Promise<DfuPackage & { sdReq: number[] }> {
@@ -1007,50 +1058,54 @@ export class Nrf52 implements DeviceDriver {
     ) => Promise<T>,
   ): Promise<T> {
     const port = await this.#enterMaint(ctx);
-    return withPort(port, { baudRate: MAINT_BAUD, state: this.#state }, async (io) => {
-      const c = new MaintClient(io, this.#em, {
-        timeouts: this.#maintTimeouts,
-        state: this.#state,
-        log: (level, text) => {
-          ctx.log(level, text);
-        },
-      });
-      try {
-        const payload = await c.info();
-        let checked: MaintChecked;
+    return withPort(
+      port,
+      { baudRate: MAINT_BAUD, state: this.#state, busyRetryMs: OPEN_RETRY_MS },
+      async (io) => {
+        const c = new MaintClient(io, this.#em, {
+          timeouts: this.#maintTimeouts,
+          state: this.#state,
+          log: (level, text) => {
+            ctx.log(level, text);
+          },
+        });
         try {
-          checked = this.#em_(
-            () => this.#em.maintCheckInfo(this.board.name, payload, null),
-            "E_MAINT_INFO",
-            "maint INFO",
-          );
+          const payload = await c.info();
+          let checked: MaintChecked;
+          try {
+            checked = this.#em_(
+              () => this.#em.maintCheckInfo(this.board.name, payload, null),
+              "E_MAINT_INFO",
+              "maint INFO",
+            );
+          } finally {
+            payload.fill(0);
+          }
+          // The device must be the one identified (or the one the caller expects), whatever port
+          // or double-tap brought maint back. A different chip is refused before anything else.
+          const want = this.#deviceId ?? this.#expectId;
+          if (want !== null && checked.deviceId.toUpperCase() !== want.toUpperCase()) {
+            this.#deviceId = null;
+            this.#expectId = null;
+            throw this.#err(
+              "DEVICE_CHANGED",
+              `maint reports device ${checked.deviceId}, but ${want} was expected: a different board answered.`,
+            );
+          }
+          const regions = this.#regions(checked);
+          if (this.#deviceId === null) {
+            ctx.log(
+              "info",
+              `maint: device ${checked.deviceId}${checked.wdtMs > 0 ? `, watchdog ${String(checked.wdtMs)} ms` : ""}.`,
+            );
+          }
+          this.#deviceId = checked.deviceId;
+          return await fn(c, checked, regions);
         } finally {
-          payload.fill(0);
+          c.dispose();
         }
-        // The device must be the one identified (or the one the caller expects), whatever port
-        // or double-tap brought maint back. A different chip is refused before anything else.
-        const want = this.#deviceId ?? this.#expectId;
-        if (want !== null && checked.deviceId.toUpperCase() !== want.toUpperCase()) {
-          this.#deviceId = null;
-          this.#expectId = null;
-          throw this.#err(
-            "DEVICE_CHANGED",
-            `maint reports device ${checked.deviceId}, but ${want} was expected: a different board answered.`,
-          );
-        }
-        const regions = this.#regions(checked);
-        if (this.#deviceId === null) {
-          ctx.log(
-            "info",
-            `maint: device ${checked.deviceId}${checked.wdtMs > 0 ? `, watchdog ${String(checked.wdtMs)} ms` : ""}.`,
-          );
-        }
-        this.#deviceId = checked.deviceId;
-        return await fn(c, checked, regions);
-      } finally {
-        c.dispose();
-      }
-    });
+      },
+    );
   }
 
   /** A maint session that may write. A write-disabled maint gets one power-cycle and a retry. */
@@ -1141,7 +1196,10 @@ export class Nrf52 implements DeviceDriver {
       } finally {
         drive.currentUf2.fill(0);
       }
-      const kind = this.#em_(() => this.#em.classifyApp(this.board.name, app), "E_APP", "app.bin");
+      let kind = this.#em_(() => this.#em.classifyApp(this.board.name, app), "E_APP", "app.bin");
+      // em-web's classifier has no tool images to compare with: a maint or wipe tool in the app
+      // area comes out "foreign". Compare with the verified tool packages here.
+      if (kind === "foreign") kind = (await this.#toolInApp(app)) ?? kind;
 
       const usbText = seen ? `${hex4(seen.vid)}:${hex4(seen.pid)}` : null;
       const wasMaint =
