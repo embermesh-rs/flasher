@@ -18,6 +18,8 @@ const DFU_INIT_PACKET = 1;
 const DFU_START_PACKET = 3;
 const DFU_DATA_PACKET = 4;
 const DFU_STOP_DATA_PACKET = 5;
+/** A 4-byte SLIP frame that resets an overflowed OTAFIX receiver (see the resend in `dfuSend`). */
+const REVIVE_FRAME = Uint8Array.of(0xc0, 0, 0, 0, 0, 0xc0);
 // Update modes of START (adafruit-nrfutil 0.5.3.post16 nordicsemi/dfu/dfu_transport_serial.py,
 // DFU_UPDATE_MODE_BL = 2 and DFU_UPDATE_MODE_APP = 4; the bootloader's dfu_types.h DFU_UPDATE_BL
 // 0x02 and DFU_UPDATE_APP 0x04 in Adafruit_nRF52_Bootloader_OTAFIX lib/sdk11/.../bootloader_dfu).
@@ -290,6 +292,12 @@ export async function dfuSend(
       if (attempt > 0) {
         ctx.log("warn", `DFU: resending ${what} (${last === "nack" ? "refused" : "no ack"}).`);
       }
+      // Before a resend, send one frame of 4 bytes. OTAFIX's SLIP receiver switches to a 5-byte
+      // buffer after more than 600 bytes without a frame end (a glitch on the line), and then drops
+      // every longer frame without an ack until a frame of at most 5 bytes arrives
+      // (hci_transport.c HCI_SLIP_RX_OVERFLOW / RX_RDY). The bootloader ignores this frame
+      // otherwise (it reads as an ack). Bench: lab RAK3401, OTAFIX 0.9.2, 2026-12-09.
+      if (attempt > 0) await guard(io.write(REVIVE_FRAME));
       await guard(io.write(frame));
       last = await guard(waitAck(rd, seq, ackMs));
       if (last === "ok") return;

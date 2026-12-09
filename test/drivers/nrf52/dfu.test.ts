@@ -81,6 +81,13 @@ interface Behaviour {
   failWriteAt?: { n: number; error: Error };
   /** Called after each frame. */
   onFrame?: (n: number) => void;
+  /**
+   * At this frame index the SLIP receiver overflows, as OTAFIX's does on more than 600 bytes
+   * without a frame end (hci_transport.c, HCI_SLIP_RX_OVERFLOW: it then receives into the 5-byte
+   * ack buffer). From then on every longer frame overflows again and is dropped without an ack,
+   * until a frame of at most 5 bytes arrives (RX_RDY re-registers the 600-byte buffer).
+   */
+  overflowAt?: number;
 }
 
 interface Received {
@@ -94,6 +101,7 @@ class FakeBootloader {
   frames = 0;
   #expected = 1;
   #queue: number[] = [];
+  #deaf = false;
   #waiter: (() => void) | null = null;
   readonly #b: Behaviour;
 
@@ -127,6 +135,13 @@ class FakeBootloader {
       this.#b.onFrame?.(n);
       if (this.#b.silentFrom !== undefined && n >= this.#b.silentFrom) return Promise.resolve();
       if (this.#b.dropFrame?.(n) === true) return Promise.resolve();
+      if (n === this.#b.overflowAt) this.#deaf = true;
+      if (this.#deaf) {
+        if (data[0] === 0xc0 && data[data.length - 1] === 0xc0 && data.length - 2 <= 5) {
+          this.#deaf = false;
+        }
+        return Promise.resolve();
+      }
       const rx = this.#parse(data);
       if (rx === null) return Promise.resolve(); // corrupt: bootloader ignores it
       let ack = this.#expected;
@@ -266,7 +281,19 @@ describe("dfuSend", () => {
     const fake = new FakeBootloader({ dropAck: (n) => n === 4 });
     await dfuSend(fake.io, pkg(), makeCtx().ctx, FAST);
     expect(fake.accepted.length).toBe(23);
-    expect(fake.frames).toBe(24);
+    expect(fake.frames).toBe(24 + 1); // plus the 4-byte revive frame before the resend
+  });
+
+  it("revives a bootloader whose SLIP receiver overflowed before resending (OTAFIX deaf state)", async () => {
+    // Bench, lab RAK3401, OTAFIX 0.9.2: after 700 bytes without C0 the bootloader acked none of 4
+    // sends of the next data packet (1 s apart); one C0 00 00 00 00 C0 frame made it ack again.
+    const fake = new FakeBootloader({ overflowAt: 10 });
+    const p = pkg();
+    await dfuSend(fake.io, p, makeCtx().ctx, FAST);
+    expect(fake.accepted.length).toBe(2 + 20 + 1);
+    expect(Buffer.concat(fake.accepted.slice(2, -1).map((r) => r.payload.subarray(4)))).toEqual(
+      Buffer.from(p.bin),
+    );
   });
 
   it("retries after a refusal (ack for the same seq)", async () => {
@@ -280,7 +307,7 @@ describe("dfuSend", () => {
     const e = await failure(dfuSend(fake.io, pkg(), makeCtx().ctx, FAST));
     expect(e.code).toBe("DFU_NACK");
     expect(e.state).toBe("interrupted");
-    expect(fake.frames).toBe(3 + 4); // 3 good, then 1 + 3 retries
+    expect(fake.frames).toBe(3 + 4 + 3); // 3 good, then 1 + 3 retries, each retry after a revive frame
   });
 
   it("fails with DFU_TIMEOUT after the retries when the bootloader goes silent", async () => {
@@ -288,7 +315,7 @@ describe("dfuSend", () => {
     const e = await failure(dfuSend(fake.io, pkg(), makeCtx().ctx, FAST));
     expect(e.code).toBe("DFU_TIMEOUT");
     expect(e.state).toBe("interrupted");
-    expect(fake.frames).toBe(6 + 4);
+    expect(fake.frames).toBe(6 + 4 + 3); // each of the 3 retries follows a revive frame
   });
 
   it("a silent bootloader at START is DFU_TIMEOUT with state interrupted", async () => {
