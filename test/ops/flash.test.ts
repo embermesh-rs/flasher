@@ -150,7 +150,8 @@ describe("flash, verified image", () => {
     expect(d.calls.slice(-3)).toEqual(["install", "eraseData", "reset"]);
     expect(d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len).every((b) => b === 0xff)).toBe(true);
     expect(d.flash.slice(LFS.addr, LFS.addr + LFS.len).every((b) => b === 0xff)).toBe(true);
-    expect(t.ui.titles()).toContain("Erase contacts and identity");
+    expect(t.ui.titles()).toEqual(["Install firmware"]);
+    expect(t.ui.asked[0]?.body).toContain("Erase contacts and identity");
   });
 
   it("refuses a release image for another board or kind", async () => {
@@ -263,8 +264,10 @@ describe("flash, local image", () => {
       s,
       t.ctx,
     );
-    expect(t.ui.titles()).toEqual(["Install firmware", "Install an unverified file"]);
-    expect(t.ui.asked[1]?.body).toContain("not from a signed release");
+    // One confirm: the facts and the unverified file together.
+    expect(t.ui.titles()).toEqual(["Install firmware"]);
+    expect(t.ui.asked[0]?.body).toContain("Install an unverified file");
+    expect(t.ui.asked[0]?.body).toContain("not from a signed release");
     expect(d.installed).toHaveLength(1);
     expect(d.flash.slice(0x10000, 0x10000 + NEW_APP.length)).toEqual(NEW_APP);
     expect(d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len)).toEqual(bonds);
@@ -275,7 +278,7 @@ describe("flash, local image", () => {
     const d = oursFlash();
     const s = await withBackup(d);
     const t = makeCtx();
-    t.ui.decline = ["Install an unverified file"];
+    t.ui.decline = ["Install firmware"];
     await expect(
       flash(
         d,
@@ -301,8 +304,8 @@ describe("flash, local image", () => {
     expect((e as Error).message).toContain("Start fresh");
     expect((e as Error).message).toContain("W_OVERWRITES_DATA");
     expect(d.wrote()).toBe(false);
-    // Refused before any confirm about the file itself.
-    expect(t.ui.titles()).toEqual(["Install firmware"]);
+    // Refused before anything is asked.
+    expect(t.ui.titles()).toEqual([]);
   });
 
   it("installs that foreign image only with Start fresh, after its confirms", async () => {
@@ -315,13 +318,17 @@ describe("flash, local image", () => {
       s,
       t.ctx,
     );
-    expect(t.ui.titles()).toEqual([
-      "Install firmware",
+    // One confirm listing the facts and everything the user agrees to.
+    expect(t.ui.titles()).toEqual(["Install firmware"]);
+    const body = t.ui.asked[0]?.body ?? "";
+    for (const part of [
       "Install an unverified file",
       "Replace the bootloader",
       "Board not confirmed",
       "Erase contacts and identity",
-    ]);
+    ]) {
+      expect(body).toContain(part);
+    }
     expect(d.installed).toHaveLength(1);
   });
 
@@ -337,10 +344,25 @@ describe("flash, local image", () => {
     expect(e).toMatchObject({ code: "E_PLAN_OVERWRITES_DATA" });
     expect(d.reads).toBe(0);
     expect(d.calls).toEqual(["identify"]);
-    expect(t.ui.titles()).toEqual(["Install firmware"]);
+    expect(t.ui.titles()).toEqual([]);
   });
 
-  it("asks for the backup only after the plan checks pass, and before the file's confirms", async () => {
+  it("refuses an unverified install keeping data without a backup, before any confirm", async () => {
+    const d = oursFlash();
+    const t = makeCtx();
+    const e = await flash(
+      d,
+      { image: localImage("mine.bin", MERGED, true), role: null, keepData: true },
+      newSession(),
+      t.ctx,
+    ).catch((x: unknown) => x);
+    expect(e).toMatchObject({ code: "E_NO_BACKUP" });
+    expect(d.calls).toEqual(["identify"]);
+    expect(t.ui.titles()).toEqual([]);
+    expect(d.wrote()).toBe(false);
+  });
+
+  it("asks for the backup only after the plan checks pass, and before any confirm", async () => {
     const d = oursFlash();
     const t = makeCtx();
     const e = await flash(
@@ -351,7 +373,8 @@ describe("flash, local image", () => {
     ).catch((x: unknown) => x);
     expect(e).toMatchObject({ code: "E_NO_BACKUP" });
     expect(d.reads).toBe(0);
-    expect(t.ui.titles()).toEqual(["Install firmware"]);
+    // Regression: no confirm before the refusal (the bench saw it after the facts confirm).
+    expect(t.ui.titles()).toEqual([]);
   });
 
   it("Start fresh keeps what a foreign plan writes into a data window and blanks the rest", async () => {

@@ -6,7 +6,7 @@ import {
   type Nrf52Options,
   type Nrf52Tools,
 } from "../../../src/drivers/nrf52/driver";
-import { parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
+import { crc16, parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
 import { DeviceError, type DeviceState, type RunCtx } from "../../../src/drivers/types";
 import { boardUsb } from "../../../src/transport/usb-ids";
 import type { BoardInfo } from "../../../src/wasm/types";
@@ -205,6 +205,8 @@ describe("identify", () => {
     const { fb, d, ctx } = await setup(RAK, { start: "boot" });
     const id = await d.identify(ctx);
     expect(fb.confirms).toEqual(["Is the board in its bootloader?"]);
+    // Its no is an answer, not a cancel.
+    expect(fb.confirmButtons).toEqual([["No", "Yes, in its bootloader"]]);
     expect(fb.touches).toBe(0);
     expect(id.firmware).toBe("unknown");
   });
@@ -648,8 +650,34 @@ describe("install and reset", () => {
     await d.install({ kind: "nrf-dfu", ...a, label: "app" }, ctx);
     expect(fb.requests.at(-1)).toEqual({ cmd: 5 });
     expect(fb.touches).toBe(1);
-    expect(fb.dfus.at(-1)?.bin).toEqual(a.bin);
+    // Padded over the 50000-byte app the drive showed (13 pages), as xtask does.
+    expect(fb.dfus.at(-1)?.bin.length).toBe(53_248);
+    expect(fb.dfus.at(-1)?.bin.subarray(0, a.bin.length)).toEqual(a.bin);
     expect(fb.now).toBe("app");
+  });
+
+  it("clears the tail of a longer app it installs over (xtask's cover rule)", async () => {
+    const { fb, d, ctx, t } = await setup();
+    await d.identify(ctx); // the drive shows a 50000-byte app
+    const a = app(); // 20000 bytes
+    await d.install({ kind: "nrf-dfu", ...a, label: "app" }, ctx);
+    const sent = fb.dfus.at(-1);
+    expect(sent?.bin.length).toBe(53_248);
+    expect(sent?.bin.subarray(a.bin.length).every((b) => b === 0xff)).toBe(true);
+    // The init packet was made again for the longer image (the bootloader checks its CRC).
+    expect(parseInitPacket(sent?.dat ?? new Uint8Array(0)).crc16).toBe(
+      crc16(sent?.bin ?? new Uint8Array(0)),
+    );
+    expect(parseInitPacket(sent?.dat ?? new Uint8Array(0)).sdReq).toEqual(
+      parseInitPacket(a.dat).sdReq,
+    );
+    // Nothing of the old app is left past the new one.
+    expect(fb.appArea.subarray(a.bin.length).every((b) => b === 0xff)).toBe(true);
+    expect(t.logs.some((l) => l.text.includes("also clears"))).toBe(true);
+    // A second install of the same app has nothing longer to cover.
+    await d.identify(ctx);
+    await d.install({ kind: "nrf-dfu", ...a, label: "app" }, ctx);
+    expect(fb.dfus.at(-1)?.bin.length).toBe(a.bin.length);
   });
 
   it("asks for a double-tap when maint does not go to the bootloader", async () => {
@@ -686,8 +714,9 @@ describe("install and reset", () => {
     await d.eraseData(["bond.bin"], ctx);
     expect(fb.touches).toBe(2); // the new app was touched to reach maint again
     await d.reset(ctx);
-    // Put back padded with 0xFF over every page maint (30000 bytes) used: 8 pages.
-    expect(fb.dfus.map((x) => x.bin.length)).toEqual([20_000, 30_000, 32_768]);
+    // The install covers the 50000-byte app the drive showed (13 pages); the put back is padded
+    // with 0xFF over every page maint (30000 bytes) used: 8 pages.
+    expect(fb.dfus.map((x) => x.bin.length)).toEqual([53_248, 30_000, 32_768]);
     expect(fb.dfus[2]?.bin.subarray(0, 20_000)).toEqual(a.bin);
     expect(fb.dfus[2]?.bin.subarray(20_000).every((b) => b === 0xff)).toBe(true);
     expect(fb.now).toBe("app");
@@ -833,5 +862,102 @@ describe("after the wipe tool", () => {
     const { fb, d, ctx, t } = await wiped(RAK);
     expect(await waitWith(fb, d, ctx, 13_000, 4_100)).toBe(false);
     expect(t.logs.some((l) => l.text === WIPE_EXT_TEXT)).toBe(false);
+  });
+});
+
+describe("an app on Adafruit's Arduino core (stock MeshCore, 239a:8029)", () => {
+  // The RAK's OTAFIX ids: UF2 mode 239a:0029, serial-only mode 239a:002a (usb-ids.ts).
+  const MESHCORE = {
+    appVid: 0x239a,
+    appPid: 0x8029,
+    appGranted: false,
+    bootPid: 0x0029,
+    serialOnlyPid: 0x002a,
+    touchTo: "serial" as const,
+  };
+
+  it("is touched as an app, not asked about, and the double press gives the drive", async () => {
+    const { fb, d, ctx } = await setup(RAK, MESHCORE);
+    const id = await d.identify(ctx);
+    // Never "Is the board in its bootloader?": 0x8029 is an app id.
+    expect(fb.confirms).toEqual([]);
+    expect(fb.touches).toBe(1);
+    expect(fb.instructions).toEqual(["Double-press reset to open the bootloader drive"]);
+    expect(fb.picks[0]?.purpose).toContain("Adafruit's Arduino core");
+    expect(fb.picks.map((p) => p.got)).toEqual(["app", "boot"]);
+    expect(fb.drives).toBe(1);
+    expect(id.firmware).toBe("foreign");
+    expect(id.facts).toContainEqual({ label: "App", value: "Not EmberMesh (USB 239a:8029)" });
+  });
+
+  it("says what the double press does and which drive appears", async () => {
+    const { fb, d, ctx } = await setup(RAK, MESHCORE);
+    const bodies: string[] = [];
+    const instruct = fb.ui.instruct.bind(fb.ui);
+    fb.ui.instruct = (r) => {
+      bodies.push(r.body);
+      return instruct(r);
+    };
+    await d.identify(ctx);
+    expect(bodies[0]).toContain("This firmware's reset only opens a serial updater");
+    expect(bodies[0]).toContain("a drive named RAK3401 will appear");
+  });
+
+  it("on Cancel at the double press, says the board waits in its bootloader and how to leave", async () => {
+    const { fb, d, ctx } = await setup(RAK, MESHCORE);
+    fb.ui.instruct = () => Promise.reject(new Error("Cancelled by the user"));
+    const e = await failure(d.identify(ctx));
+    expect(e.code).toBe("WAITING_IN_BOOTLOADER");
+    expectState(e, "in-bootloader");
+    expect(e.message).toContain("waiting in its bootloader");
+    expect(e.message).toContain(
+      "Press the reset button on the WisBlock base board once to return to its app.",
+    );
+    // Not a cancel underneath, so the page shows this text rather than a bare "Cancelled".
+    expect(e.cause).toBeUndefined();
+    expect(fb.now).toBe("serial");
+    expect(fb.drives).toBe(0);
+    expect(fb.dfus).toHaveLength(0);
+    // One press of reset and it runs its app again (the Adafruit bootloader boots a valid app).
+    fb.resetOnce();
+    expect(fb.now).toBe("app");
+  });
+
+  it("on Cancel at the drive, says the same", async () => {
+    const { fb, d, ctx } = await setup(RAK, MESHCORE);
+    fb.ui.pickDrive = () => Promise.reject(new Error("Cancelled by the user"));
+    const e = await failure(d.identify(ctx));
+    expect(e.code).toBe("WAITING_IN_BOOTLOADER");
+    expect(e.message).toContain("once to return to its app");
+  });
+
+  it("refuses the serial updater's port when the presses did not give the drive", async () => {
+    const { fb, d, ctx } = await setup(RAK, MESHCORE);
+    fb.onInstruct = () => undefined; // the user did not double-press
+    const e = await failure(d.identify(ctx));
+    expect(e.code).toBe("WAITING_IN_BOOTLOADER");
+    expect(e.message).toContain("did not come back with its drive");
+    expect(fb.drives).toBe(0);
+  });
+
+  it("takes a board left in the serial-only mode through the double press too", async () => {
+    const { fb, d, ctx } = await setup(RAK, { ...MESHCORE, start: "serial" });
+    const id = await d.identify(ctx);
+    expect(fb.touches).toBe(0);
+    expect(fb.confirms).toEqual([]);
+    expect(fb.instructions).toEqual(["Double-press reset to open the bootloader drive"]);
+    expect(id.firmware).toBe("unknown");
+  });
+
+  it("Connect calls it other firmware, not a board in its bootloader", async () => {
+    const { fb, d, ctx } = await setup(RAK, MESHCORE);
+    const id = await d.connect(ctx);
+    expect(id.firmware).toBe("foreign");
+    expect(id.facts).toContainEqual({
+      label: "Firmware",
+      value: "Not EmberMesh: other firmware on Adafruit's Arduino core (such as MeshCore)",
+    });
+    expect(fb.picks[0]?.purpose).not.toContain("it is not listed");
+    expect(fb.touches).toBe(0);
   });
 });

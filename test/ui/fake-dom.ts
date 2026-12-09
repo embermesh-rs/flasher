@@ -36,6 +36,9 @@ export class FakeElement {
   setAttribute(name: string, value: string): void {
     this.attrs.set(name, value);
   }
+  removeAttribute(name: string): void {
+    this.attrs.delete(name);
+  }
   append(...nodes: (FakeElement | string)[]): void {
     for (const n of nodes) {
       if (typeof n !== "string") n.parent = this;

@@ -189,3 +189,20 @@ describe("typed confirmation", () => {
     expect(await p).toBe(true);
   });
 });
+
+describe("confirm with answer labels", () => {
+  it("labels both buttons for a yes/no question, and No answers false", async () => {
+    const doc = installFakeDom({});
+    const p = createUserPort().confirm({
+      title: "Is the board in its bootloader?",
+      body: "x",
+      action: "Yes, in its bootloader",
+      cancel: "No",
+    });
+    const dlg = await dialogOf(doc);
+    expect(dlg.byText("BUTTON", "Yes, in its bootloader")).toBeDefined();
+    expect(dlg.byText("BUTTON", "Cancel")).toBeUndefined();
+    dlg.byText("BUTTON", "No")?.click();
+    expect(await p).toBe(false);
+  });
+});

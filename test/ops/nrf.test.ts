@@ -120,7 +120,11 @@ describe("nRF52 flash", () => {
       r.ctx().ctx,
     );
     expect(r.dfuNames()).toEqual(["release-app"]);
-    expect(r.fb.dfus[0]?.bin).toEqual(r.appBin);
+    // The release app, padded with 0xFF over the longer app that was there (50000 bytes).
+    const sent = r.fb.dfus[0]?.bin ?? new Uint8Array(0);
+    expect(sent.subarray(0, r.appBin.length)).toEqual(r.appBin);
+    expect(sent.length).toBe(53_248);
+    expect(blank(sent.subarray(r.appBin.length))).toBe(true);
     expect(r.fb.requests).toEqual([]);
     expect(r.regions()).toEqual(before);
     expect(r.fb.now).toBe("app");
@@ -179,7 +183,8 @@ describe("nRF52 flash", () => {
     expect(r.dfuNames()).toEqual(["maint", "release-app"]);
     for (const reg of r.fb.regions.values()) expect(blank(reg)).toBe(true);
     expect(r.fb.now).toBe("app");
-    expect(r.confirms.map((c) => c.title)).toContain("Erase contacts and identity");
+    expect(r.confirms.map((c) => c.title)).toContain("Install firmware");
+    expect(r.bodies.at(-1)).toContain("Erase contacts and identity");
   });
 
   it("a local UF2 needs this device's backup (matched by app.bin on a new connection) and confirms; data kept", async () => {
@@ -202,13 +207,12 @@ describe("nRF52 flash", () => {
     // and maint INFO must then prove it is this node's before the install.
     const d2 = r.driver();
     await flash(d2, { image, role: null, keepData: true }, r.session, r.ctx().ctx);
-    expect(r.confirms.map((c) => c.title)).toEqual([
-      "Install firmware",
-      "Install an unverified file",
-      "Board not confirmed",
-    ]);
+    // One confirm: the facts, the unverified file and em-web's question together.
+    expect(r.confirms.map((c) => c.title)).toEqual(["Install firmware"]);
+    expect(r.bodies[0]).toContain("Install an unverified file");
+    expect(r.bodies[0]).toContain("Board not confirmed");
     // W_IDENTITY_AT_RISK is shown in the confirm, not refused.
-    expect(r.bodies[1]).toContain("may erase, reformat or misread the data");
+    expect(r.bodies[0]).toContain("may erase, reformat or misread the data");
     expect(r.dfuNames()).toEqual(["maint", "app"]);
     expect(r.fb.requests.map((q) => q.cmd)).toEqual([1, 5]); // INFO, TO_BOOTLOADER
     expect(r.regions()).toEqual(before);
@@ -229,12 +233,7 @@ describe("nRF52 flash", () => {
     r.confirms.length = 0;
     const image = localImage("other.uf2", appUf2(r), true);
     await flash(r.driver(), { image, role: null, keepData: false }, r.session, r.ctx().ctx);
-    expect(r.confirms.map((c) => c.title)).toEqual([
-      "Install firmware",
-      "Install an unverified file",
-      "Board not confirmed",
-      "Erase contacts and identity",
-    ]);
+    expect(r.confirms.map((c) => c.title)).toEqual(["Install firmware"]);
     expect(r.dfuNames()).toEqual(["maint", "app"]);
     for (const reg of r.fb.regions.values()) expect(blank(reg)).toBe(true);
   });
@@ -244,7 +243,7 @@ describe("nRF52 flash", () => {
     await r.backup(r.driver());
     r.fb.dfus = [];
     const d = r.driver();
-    r.decline = ["Board not confirmed"];
+    r.decline = ["Install firmware"];
     const e1 = await failure(
       flash(
         d,

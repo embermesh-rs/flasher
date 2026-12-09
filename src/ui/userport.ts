@@ -358,7 +358,7 @@ export function createUserPort(): UserPortUi {
         (api) => {
           api.body.append(...paragraphs(req.body));
           const typed = req.typed;
-          const cancel = button("Cancel");
+          const cancel = button(req.cancel ?? "Cancel");
           const ok = button(
             req.action ??
               ((typed !== undefined && CONFIRM_LABEL[typed.toUpperCase()]) || "Confirm"),

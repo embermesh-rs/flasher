@@ -3,7 +3,7 @@ import { BackupError } from "../backup/envelope";
 import { ManifestError } from "../catalog/manifest";
 import { DriverUnavailableError } from "../drivers";
 import { DeviceError, type DeviceState } from "../drivers/types";
-import { bluetoothDfuText, doublePressText } from "../drivers/nrf52/hints";
+import { WAITING_IN_BOOTLOADER, bluetoothDfuText, doublePressText } from "../drivers/nrf52/hints";
 import { OpError } from "../ops/common";
 import { otafixResumable } from "../ops/otafix";
 import type { JournalEntry, JournalOp } from "../ops/session";
@@ -70,6 +70,10 @@ export function describeError(e: unknown, advise = false): Described {
     // The user stopped a bootloader update at the double-press step: safe, and finished later.
     if (e.code === "E_OTAFIX_PAUSED") return { kind: "stopped", text: e.message, code: e.code };
     return { kind: "failed", text: plain(e.message), code: e.code };
+  }
+  // The user closed a dialog with the board in its bootloader: a stop, with the way back.
+  if (e instanceof DeviceError && e.code === WAITING_IN_BOOTLOADER) {
+    return { kind: "stopped", text: e.message, code: e.code };
   }
   if (e instanceof DeviceError) {
     const text =

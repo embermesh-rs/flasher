@@ -138,13 +138,8 @@ export async function ask(
   if (!(await ctx.ui.confirm(r))) throw new OpError("E_CANCELLED", "Cancelled.");
 }
 
-/** identify, check the board, and make the user click through the facts. No writes. */
-export async function begin(
-  d: DeviceDriver,
-  title: string,
-  intro: string,
-  ctx: RunCtx,
-): Promise<Identity> {
+/** identify and check the board. No writes, nothing asked beyond identify's own choices. */
+export async function identifyBoard(d: DeviceDriver, ctx: RunCtx): Promise<Identity> {
   const id = await d.identify(ctx);
   if (id.board !== d.board.name) {
     throw new OpError(
@@ -152,8 +147,23 @@ export async function begin(
       `The device reports ${id.board}, but ${d.board.name} is selected.`,
     );
   }
-  const facts = id.facts.map((f) => `${f.label}: ${f.value}`).join("\n");
-  await ask(ctx, { title, body: `${intro}\n\n${facts}` });
+  return id;
+}
+
+/** The identity's facts, one per line, for a confirm. */
+export function factsText(id: Identity): string {
+  return id.facts.map((f) => `${f.label}: ${f.value}`).join("\n");
+}
+
+/** identify, check the board, and make the user click through the facts. No writes. */
+export async function begin(
+  d: DeviceDriver,
+  title: string,
+  intro: string,
+  ctx: RunCtx,
+): Promise<Identity> {
+  const id = await identifyBoard(d, ctx);
+  await ask(ctx, { title, body: `${intro}\n\n${factsText(id)}` });
   checkAbort(ctx);
   return id;
 }
@@ -270,22 +280,25 @@ export function windowText(w: Region): string {
   return `it writes into the data at 0x${w.addr.toString(16)}..0x${(w.addr + w.len).toString(16)}`;
 }
 
+/** A question for the user: a confirm of its own, or one part of a merged one. */
+export interface Ask {
+  title: string;
+  body: string;
+}
+
 /** The confirms em-web asks for a local file (checkForeign `confirm`). */
-export async function askPlanConfirms(
+export function planConfirmAsks(
   d: DeviceDriver,
   confirms: readonly string[],
   replaces: string,
-  ctx: RunCtx,
-): Promise<void> {
-  for (const c of confirms) {
-    await ask(ctx, {
-      title: c === "ReplaceBootloader" ? "Replace the bootloader" : "Board not confirmed",
-      body:
-        c === "ReplaceBootloader"
-          ? `This file replaces ${replaces}. Your backup is the way back.`
-          : `The file does not say which board it is for. Continue only if it was built for ${d.board.name}.`,
-    });
-  }
+): Ask[] {
+  return confirms.map((c) => ({
+    title: c === "ReplaceBootloader" ? "Replace the bootloader" : "Board not confirmed",
+    body:
+      c === "ReplaceBootloader"
+        ? `This file replaces ${replaces}. Your backup is the way back.`
+        : `The file does not say which board it is for. Continue only if it was built for ${d.board.name}.`,
+  }));
 }
 
 /** The 0x1000 partition table inside a backup's full.bin, when it has one. */
