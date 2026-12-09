@@ -28,11 +28,21 @@ interface Api<T> {
 }
 type Build<T> = (api: Api<T>) => HTMLElement | undefined;
 
-function paragraphs(text: string): HTMLElement[] {
+/** Blank lines separate paragraphs; a single line break inside one stays a line of its own. */
+export function paragraphs(text: string): HTMLElement[] {
   return text
     .split(/\n{2,}/)
     .filter((p) => p.trim() !== "")
-    .map((p) => h("p", {}, p));
+    .map((p) =>
+      h(
+        "p",
+        {},
+        ...p
+          .split("\n")
+          .filter((l) => l.trim() !== "")
+          .flatMap((l, i) => (i === 0 ? [l] : [h("br"), l])),
+      ),
+    );
 }
 
 function button(label: string, cls = "btn"): HTMLButtonElement {

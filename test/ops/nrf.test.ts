@@ -211,6 +211,9 @@ describe("nRF52 flash", () => {
     expect(r.confirms.map((c) => c.title)).toEqual(["Install firmware"]);
     expect(r.bodies[0]).toContain("Install an unverified file");
     expect(r.bodies[0]).toContain("Board not confirmed");
+    // The backup that matched names the device: not "read when the maint tool starts".
+    expect(r.bodies[0]).toContain("Device ID: 0123456789ABCDEF");
+    expect(r.bodies[0]).not.toContain("Read when the maint tool starts");
     // W_IDENTITY_AT_RISK is shown in the confirm, not refused.
     expect(r.bodies[0]).toContain("may erase, reformat or misread the data");
     expect(r.dfuNames()).toEqual(["maint", "app"]);
@@ -291,6 +294,25 @@ describe("nRF52 restore", () => {
     expect(w.lastIndexOf(1)).toBeLessThan(w.indexOf(2));
     expect(r.dfuNames()).toEqual(["maint", "app"]);
     appRunsAgain(r, app);
+    expect(journal()).toBeNull();
+  });
+
+  it('with app "backup" puts the backup\'s own app on the node, after the data', async () => {
+    const r = await rig();
+    const backedUpApp = r.fb.appArea.slice(0, 50_000);
+    const archive = await r.backup(r.driver());
+    // The node now runs another app.
+    r.fb.appArea.fill(0x5a, 0, 50_000);
+    r.fb.dfus = [];
+    r.fb.requests = [];
+    await restore(
+      r.driver(),
+      { archive, passphrase: PASS, mode: "data-only", app: "backup", cloneIdentity: false },
+      r.session,
+      r.ctx().ctx,
+    );
+    expect(r.dfuNames()).toEqual(["maint", "app"]);
+    expect(startsWith(r.fb.appArea, backedUpApp)).toBe(true);
     expect(journal()).toBeNull();
   });
 

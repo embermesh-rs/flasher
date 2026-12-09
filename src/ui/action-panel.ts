@@ -27,6 +27,8 @@ export interface ActionDeps {
   start(): void;
   /** True while a node is connected (or, in the demo build, simulated). */
   connected(): boolean;
+  /** True when this tab holds a backup of the connected node (so Install needs no new one). */
+  hasBackup(): boolean;
   /** The `?demo=1` build: runs are simulated and the sample-file shortcuts show. */
   readonly demo: boolean;
   /** Tag of the release whose manifest verified, or null while none is loaded. */
@@ -305,11 +307,13 @@ function localFileBox(s: UiState, deps: ActionDeps): HTMLElement {
             h("span", { class: "badge b-bad" }, "Unverified"),
           ),
         ),
-    h(
-      "div",
-      { class: "warn", id: "local-backup" },
-      "Installing your own file needs a backup of this node first; take one on the Back up tab.",
-    ),
+    deps.hasBackup()
+      ? null
+      : h(
+          "div",
+          { class: "warn", id: "local-backup" },
+          "Installing your own file needs a backup of this node first; take one on the Back up tab.",
+        ),
     h(
       "div",
       { class: "warn danger" },
@@ -479,7 +483,9 @@ export function renderActionPanel(
             "0",
             !s.keep,
             "Start fresh",
-            "New identity, no contacts. Needs a backup first",
+            deps.hasBackup()
+              ? "New identity, no contacts"
+              : "New identity, no contacts. Needs a backup first",
             () => {
               deps.update({ keep: false });
             },
@@ -501,7 +507,7 @@ export function renderActionPanel(
             { class: "warn" },
             "This node runs ",
             h("b", {}, board.firmware),
-            ". Take a backup first so you can go back.",
+            deps.hasBackup() ? "." : ". Take a backup first so you can go back.",
           )
         : null,
       s.keep
@@ -509,7 +515,9 @@ export function renderActionPanel(
         : h(
             "div",
             { class: "warn danger" },
-            "Starting fresh erases this node's identity and contacts. A backup from this session is required.",
+            deps.hasBackup()
+              ? "Starting fresh erases this node's identity and contacts. Your backup from this session is the way back."
+              : "Starting fresh erases this node's identity and contacts. A backup from this session is required.",
           ),
     );
     const nothing = board.status === "soon" || board.roles.length === 0;
@@ -689,14 +697,14 @@ export function renderActionPanel(
         : null,
       unlock,
       s.bkError === null ? null : h("div", { class: "warn danger", role: "alert" }, s.bkError),
-      nrf52 && !recovering && bk !== null && bk.parsed !== undefined
+      nrf52 && !recovering && bk !== null && bk.parsed !== undefined && bk.hasApp !== true
         ? h(
             "p",
             { class: "lead" },
             "Restores your identity, keys and contacts. The app stays as it is on the node; if the node has none, the app in the backup is put back.",
           )
         : null,
-      bk && !recovering && !nrf52 && bk.parsed !== undefined
+      bk && !recovering && bk.parsed !== undefined && (!nrf52 || bk.hasApp === true)
         ? h(
             "div",
             { class: "field" },
@@ -714,9 +722,16 @@ export function renderActionPanel(
                   deps.update({ bk: { ...bk, full: true } });
                 },
               ),
-              radio("full", "0", !bk.full, "Data only", "Keep the app running now", () => {
-                deps.update({ bk: { ...bk, full: false } });
-              }),
+              radio(
+                "full",
+                "0",
+                !bk.full,
+                "Data only",
+                nrf52 ? "Keep the node's app" : "Keep the app running now",
+                () => {
+                  deps.update({ bk: { ...bk, full: false } });
+                },
+              ),
             ),
           )
         : null,

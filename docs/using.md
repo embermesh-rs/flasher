@@ -171,16 +171,21 @@ Puts a backup back on the node it came from.
 2. Choose **Choose a .embackup file**. If it is encrypted, type its passphrase and choose **Open the
    backup**. The page shows what the file holds, which node it came from, and **Same node** or
    **Another node**.
-3. Choose what to restore (ESP32-S3 and nRF54L15): **Everything** (the whole flash, as backed up)
-   or **Data only** (keeps the app that runs now).
+3. Choose what to restore: **Everything** (ESP32-S3 and nRF54L15: the whole flash, as backed up;
+   nRF52840: the app and the data, as backed up) or **Data only** (keeps the app that runs now). On
+   an nRF52840 the choice shows when the backup holds an app. It starts on **Everything** when the
+   node no longer runs EmberMesh (for example it runs other firmware now), and on **Data only**
+   otherwise.
 4. Choose **Restore** and confirm.
 
 Before it writes, the page takes a safety backup of the node as it is now and keeps it in the tab.
 That backup is lost when the tab closes. Save it if you want it: use **Back up** first.
 
 On an nRF52840, restore writes the data (external flash, bonds, then `/lfs`) and then puts an app
-back: the one already running, or, if the node has none, the one in the backup. If the node does not
-start, double-tap its reset button so the bootloader drive appears, then connect and restore.
+back. With **Everything** that is the app saved in the backup, sent through the bootloader (DFU).
+With **Data only** it is the one already running, or, if the node has none, the one in the backup.
+If the node does not start, double-tap its reset button so the bootloader drive appears, then
+connect and restore.
 
 ### Restore onto another node (clone an identity)
 

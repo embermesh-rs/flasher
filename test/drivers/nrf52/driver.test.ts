@@ -949,6 +949,13 @@ describe("an app on Adafruit's Arduino core (stock MeshCore, 239a:8029)", () => 
     expect(id.firmware).toBe("unknown");
   });
 
+  it("reuses the port Connect was given: no chooser for an app port already granted", async () => {
+    const { fb, d, ctx } = await setup(RAK, { ...MESHCORE, appGranted: true });
+    await d.identify(ctx);
+    // Only the bootloader port (after the touch) is asked for; the app port is not.
+    expect(fb.picks.map((p) => p.got)).toEqual(["boot"]);
+  });
+
   it("Connect calls it other firmware, not a board in its bootloader", async () => {
     const { fb, d, ctx } = await setup(RAK, MESHCORE);
     const id = await d.connect(ctx);

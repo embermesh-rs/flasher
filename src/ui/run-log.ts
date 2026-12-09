@@ -11,6 +11,8 @@ export interface RunView {
   /** A run whose steps are not known up front: close the current step and open this one. */
   step(label: string): void;
   endStep(i: number, seconds: number): void;
+  /** Close the step that is open, if any, with the time it ran so far (no spinner after). */
+  closeStep(): void;
   setProgress(fraction: number): void;
   log(level: "info" | "warn" | "error", text: string): void;
   finish(status: Exclude<RunStatus, "running">): void;
@@ -143,6 +145,11 @@ export function createRunPanel(): RunPanel {
       if (ic) ic.textContent = "✓";
       if (t) t.textContent = `${seconds.toFixed(1)} s`;
     },
+    closeStep() {
+      if (open === null) return;
+      this.endStep(open, (performance.now() - begun) / 1000);
+      open = null;
+    },
     setProgress,
     log(level, text) {
       const line = h("div", { class: level === "info" ? "" : `l-${level}` }, text);
@@ -177,6 +184,10 @@ export function makeRunCtx(view: RunView, signal: AbortSignal, ui: UserPort): Ru
         view.step(p.step);
       }
       view.setProgress(p.total > 0 ? p.done / p.total : 0);
+    },
+    endStep: () => {
+      last = null;
+      view.closeStep();
     },
   };
 }

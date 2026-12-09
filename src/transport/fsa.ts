@@ -39,8 +39,12 @@ function ownBytes(b: Uint8Array): Uint8Array<ArrayBuffer> {
   return o;
 }
 
-/** Save through the save dialog; fall back to a download link. */
-export async function saveFile(name: string, bytes: Uint8Array): Promise<void> {
+/**
+ * Save through the save dialog; fall back to a download link. Resolves with the name the file was
+ * saved under: the one the user chose in the dialog (which may differ from `name`), or `name` for
+ * a download.
+ */
+export async function saveFile(name: string, bytes: Uint8Array): Promise<string> {
   const w = win();
   const blob = new Blob([ownBytes(bytes)], { type: "application/octet-stream" });
   if (w.showSaveFilePicker) {
@@ -52,7 +56,7 @@ export async function saveFile(name: string, bytes: Uint8Array): Promise<void> {
       } finally {
         await ws.close();
       }
-      return;
+      return h.name === "" ? name : h.name;
     } catch (e) {
       if (isAbort(e)) throw new FsaError("E_CANCELLED", "Save cancelled.", { cause: e });
       throw e;
@@ -73,6 +77,7 @@ export async function saveFile(name: string, bytes: Uint8Array): Promise<void> {
       URL.revokeObjectURL(url);
     }, 10_000);
   }
+  return name;
 }
 
 async function readCapped(f: File, cap: number): Promise<Uint8Array> {

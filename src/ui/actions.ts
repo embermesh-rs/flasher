@@ -21,6 +21,7 @@ import type {
   BackupRequest,
   RecoverRequest,
   RestoreRequest,
+  SaveFile,
   Session,
   SessionBackup,
 } from "../ops/types";
@@ -60,7 +61,7 @@ export interface ActionInput {
   session: Session;
   ctx: RunCtx;
   /** Hands a finished backup file to the user (a save dialog or download). */
-  save(name: string, bytes: Uint8Array): Promise<void>;
+  save: SaveFile;
 }
 
 export interface ActionResult {
@@ -181,8 +182,8 @@ export async function runAction(
         {
           passphrase: s.enc ? s.pw1 : null,
           save: async (name, bytes) => {
-            await i.save(name, bytes);
-            saved.name = name;
+            const chosen = await i.save(name, bytes);
+            saved.name = typeof chosen === "string" ? chosen : name;
             saved.size = bytes.length;
           },
         },
@@ -207,15 +208,17 @@ export async function runAction(
     case "restore": {
       const bk = s.bk;
       if (bk === null) throw new OpError("E_BAD_REQUEST", "Choose a backup file first.");
-      // ESP32-S3 and nRF54L15 back up one flat image (full.bin); nRF52 restores data, then an app.
+      // ESP32-S3 and nRF54L15 back up one flat image (full.bin); nRF52 restores data, then an app:
+      // the backup's own (its app.bin, through DFU) when "Everything" is chosen, else the node's.
       const esp = board.chip !== "nRF52840";
+      const withApp = esp ? bk.full : bk.full && bk.hasApp === true;
       await ops.restore(
         driver,
         {
           archive: archiveOf(s),
           passphrase: passOf(s),
           mode: esp && bk.full ? "full" : "data-only",
-          app: esp && bk.full ? "backup" : "keep",
+          app: withApp ? "backup" : "keep",
           cloneIdentity: s.clone,
         },
         session,
@@ -232,7 +235,7 @@ export async function runAction(
       const req: EraseRequestWithSave = { files };
       if (s.saveSafety) {
         req.passphrase = s.pw1;
-        req.save = (name, bytes) => i.save(name, bytes);
+        req.save = i.save;
       }
       await ops.erase(driver, req, session, ctx);
       return { backup: null, wrote: true };
@@ -313,8 +316,8 @@ async function otafixRequest(
   if (s.blSave) {
     req.passphrase = s.enc ? s.pw1 : null;
     req.save = async (name, bytes) => {
-      await i.save(name, bytes);
-      saved.name = name;
+      const chosen = await i.save(name, bytes);
+      saved.name = typeof chosen === "string" ? chosen : name;
       saved.size = bytes.length;
     };
   }

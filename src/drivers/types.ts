@@ -30,6 +30,8 @@ export interface Identity {
 export interface RunCtx {
   signal: AbortSignal; // honoured only between blocks/sectors
   progress(p: { step: string; done: number; total: number }): void;
+  /** The step last reported by `progress` is over (before the user is asked something). */
+  endStep?(): void;
   log(level: "info" | "warn" | "error", text: string): void; // never payload bytes or keys
   ui: UserPort;
 }

@@ -47,7 +47,7 @@ import { nrfZip, prepareNrfImage } from "./flash";
 import { otafixNotApplied, otafixVerdict } from "./otafix-rules";
 import { openBackup } from "./restore";
 import { journalRead, sha256Hex, type JournalEntry } from "./session";
-import type { OtafixRequest, Session } from "./types";
+import type { OtafixRequest, SaveFile, Session } from "./types";
 
 /** The base request plus the board's wipe package and an optional save of the backup. */
 export type OtafixRequestNrf = OtafixRequest & {
@@ -56,7 +56,7 @@ export type OtafixRequestNrf = OtafixRequest & {
   /** With `save`: seal the step-2 backup with this passphrase (null: plaintext, after a warning). */
   passphrase?: string | null;
   /** Save the step-2 backup as a file. Required with `after: "fresh"`. */
-  save?: (name: string, bytes: Uint8Array) => Promise<void>;
+  save?: SaveFile;
 };
 
 /**

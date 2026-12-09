@@ -6,7 +6,7 @@ import { messageOf } from "../drivers/util";
 import type { BackupFileName, BootInfo, Region } from "../wasm/types";
 import { opsDeps } from "./deps";
 import { journalClear, journalWrite, makeBackup, sha256Hex, type JournalOp } from "./session";
-import type { Session, SessionBackup } from "./types";
+import type { SaveFile, Session, SessionBackup } from "./types";
 
 export type OpErrorCode =
   | "E_CANCELLED"
@@ -71,6 +71,8 @@ export function isEsp(d: DeviceDriver): boolean {
 export interface NrfDriver extends DeviceDriver {
   /** The FICR device id, known once maint has run. */
   readonly deviceId: string | null;
+  /** What the board runs now: its app, its bootloader or the maint tool. */
+  readonly mode?: "unknown" | "app" | "bootloader" | "maint";
   /** What the last identify said (with the device id once maint ran), or null before one. */
   readonly identity: Identity | null;
   /** The bond store as CURRENT.UF2 showed it at identify (a copy), or null. */
@@ -151,8 +153,17 @@ export async function identifyBoard(d: DeviceDriver, ctx: RunCtx): Promise<Ident
 }
 
 /** The identity's facts, one per line, for a confirm. */
-export function factsText(id: Identity): string {
-  return id.facts.map((f) => `${f.label}: ${f.value}`).join("\n");
+export function factsText(id: Identity, knownId: string | null = null): string {
+  return id.facts
+    .map((f) => {
+      // nRF52: the id is only read once maint starts, but a session backup of this app names it.
+      const value =
+        knownId !== null && id.deviceId === null && f.label === "Device ID"
+          ? `${knownId} (confirmed when the maint tool starts)`
+          : f.value;
+      return `${f.label}: ${value}`;
+    })
+    .join("\n");
 }
 
 /** identify, check the board, and make the user click through the facts. No writes. */
@@ -445,11 +456,14 @@ export async function leaveNrf(d: DeviceDriver, ctx: RunCtx): Promise<boolean> {
 export async function saveBackup(
   b: SessionBackup,
   passphrase: string | null,
-  save: (name: string, bytes: Uint8Array) => Promise<void>,
+  save: SaveFile,
   source: string,
   ctx: RunCtx,
 ): Promise<void> {
   const deps = opsDeps();
+  // Whatever step was running (the reads) is over: the save dialog waits for the user, and its
+  // time is not the read's.
+  ctx.endStep?.();
   // The archive wants a board.txt next to the data files; add it when the builder did not.
   const codec: ArchiveCodec = {
     ...deps.em,
@@ -471,9 +485,12 @@ export async function saveBackup(
     deps.envelope,
   );
   try {
-    await save(built.name, built.bytes);
+    const chosen = await save(built.name, built.bytes);
     b.savedSha256 = await sha256Hex(built.bytes);
-    ctx.log("info", `Saved ${built.name}, sha256 ${b.savedSha256}`);
+    ctx.log(
+      "info",
+      `Saved ${typeof chosen === "string" ? chosen : built.name}, sha256 ${b.savedSha256}`,
+    );
   } finally {
     built.bytes.fill(0);
   }

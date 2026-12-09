@@ -17,7 +17,7 @@ import {
   takeBackup,
 } from "./common";
 import { putBackAfter } from "./flash";
-import type { EraseRequest, Session } from "./types";
+import type { EraseRequest, SaveFile, Session } from "./types";
 
 /**
  * Optional: a way to also save the safety backup, once the user agrees. With `save`, the copy is
@@ -26,7 +26,7 @@ import type { EraseRequest, Session } from "./types";
  */
 export type EraseRequestWithSave = EraseRequest & {
   passphrase?: string | null;
-  save?: (name: string, bytes: Uint8Array) => Promise<void>;
+  save?: SaveFile;
 };
 
 const ERASABLE: readonly BackupFileName[] = ["lfs.bin", "bond.bin", "ext.bin"];

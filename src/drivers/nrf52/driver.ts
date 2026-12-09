@@ -246,6 +246,11 @@ export class Nrf52 implements DeviceDriver {
     this.#versionQuery = o.versionQuery ?? {};
   }
 
+  /** What the board is running now, as far as this driver knows ("unknown" before it was seen). */
+  get mode(): "unknown" | "app" | "bootloader" | "maint" {
+    return this.#mode;
+  }
+
   /** The FICR device id (16 upper hex), known once maint has answered INFO. */
   get deviceId(): string | null {
     return this.#deviceId;
@@ -503,13 +508,18 @@ export class Nrf52 implements DeviceDriver {
       await this.#maintToBootloader(ctx);
       return { vid: info.usbVendorId, pid: info.usbProductId };
     }
-    const granted = await this.#grantedUnique(this.#usb.app);
+    // The chooser lists the app and bootloader ports: the port Connect used (an app on Adafruit's
+    // Arduino core is only matched by the bootloader's vendor filter) is reused when it is the one
+    // granted port that fits, so the user is not asked for a port already paired.
+    const filters = [...this.#usb.app, ...this.#usb.bootloader];
+    const granted =
+      (await this.#grantedUnique(this.#usb.app)) ?? (await this.#grantedUnique(filters));
     const picked = granted === null;
     const port =
       granted ??
       (await ctx.ui.pickPort({
         purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
-        filters: [...this.#usb.app, ...this.#usb.bootloader],
+        filters,
       }));
     this.#checkAbort(ctx);
     const info = port.getInfo();

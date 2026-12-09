@@ -19,7 +19,7 @@ import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
 import { runAction, runTitle } from "./actions";
-import { renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
+import { modeFact, renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
 import { fill, h, snapshotFocus, svgIcon } from "./dom";
 import { describeError, journalNotice } from "./errors";
 import { pickLocalFirmware, readDropped } from "./files";
@@ -28,7 +28,7 @@ import { formatSize } from "./format";
 import { createPicker } from "./picker";
 import { lightingFor } from "./rules";
 import { createRunPanel, makeRunCtx, type RunView } from "./run-log";
-import { initialState, type TabId, type UiBoard, type UiState } from "./state";
+import { initialState, TAB_NAMES, type TabId, type UiBoard, type UiState } from "./state";
 import { ACTION_STEPS, CONNECT_STEPS, INSTALL_STEPS, createUserPort } from "./userport";
 
 /** `?demo=1`: simulated node and runs, for screenshots. Decided once, at load. */
@@ -60,6 +60,7 @@ const QUIET_VIEW: RunView = {
   startStep: () => undefined,
   step: () => undefined,
   endStep: () => undefined,
+  closeStep: () => undefined,
   setProgress: () => undefined,
   log: () => undefined,
   finish: () => undefined,
@@ -426,15 +427,26 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     // nRF52: maint reports the device id after the facts were taken (identify says it is read
     // when the maint tool starts); show the id the driver holds now.
     const liveId = isNrf(conn.driver) ? conn.driver.deviceId : null;
+    // An action has the board in its bootloader (or the maint tool): the USB ids Connect read
+    // are of the app that is no longer running, so the current state replaces them.
+    const now = modeFact(
+      isNrf(conn.driver) ? conn.driver.mode : undefined,
+      state.running ? TAB_NAMES[state.tab].toLowerCase() : null,
+    );
+    const shown = conn.identity.facts.map((f) => ({
+      label: f.label,
+      value: f.label === "Device ID" ? (liveId ?? f.value) : f.value,
+    }));
     return {
       status: "connected",
       error: null,
       note: null,
       facts: [
-        ...conn.identity.facts.map((f) => ({
-          label: f.label,
-          value: f.label === "Device ID" ? (liveId ?? f.value) : f.value,
-        })),
+        ...(now === null
+          ? shown
+          : shown.some((f) => f.label === "Port")
+            ? shown.map((f) => (f.label === "Port" ? now : f))
+            : [...shown, now]),
         // One row for what runs: the driver's own App/Firmware fact when it gave one.
         ...(conn.identity.facts.some((f) => f.label === "App" || f.label === "Firmware")
           ? []
@@ -554,7 +566,13 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       const later = (nrfDriver !== null && mine === null) || locked54;
       const same =
         later || (device !== null && mine !== null && device.toUpperCase() === mine.toUpperCase());
-      const full = parsed.files.has("full.bin");
+      // ESP32-S3 and nRF54L15: one full image. nRF52: "Everything" means the app too, and is the
+      // default when the node no longer runs EmberMesh (its app differs from the backup's).
+      const hasApp = parsed.files.has("app.bin");
+      const full =
+        nrfDriver !== null
+          ? hasApp && conn?.identity.firmware !== "embermesh"
+          : parsed.files.has("full.bin");
       const info = { unencrypted: parsed.unencrypted, warning: parsed.warning };
       for (const f of parsed.files.values()) f.fill(0);
       if (state.bk !== bk) return;
@@ -570,6 +588,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
             : (device ?? "unknown"),
           same,
           full,
+          hasApp,
           content,
           parsed: info,
         },
@@ -617,6 +636,16 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       void begin();
     },
     connected: isConnected,
+    hasBackup() {
+      const b = current();
+      if (b === null) return false;
+      // nRF52 may not know its id yet (maint reads it); then any backup of the board stands.
+      return session.backups.some(
+        (x) =>
+          x.board === b.id &&
+          (b.deviceId === "" || x.deviceId.toUpperCase() === b.deviceId.toUpperCase()),
+      );
+    },
     demo,
     releaseTag: () => release?.tag ?? null,
     loadSampleBackup(same, fileName) {
@@ -686,13 +715,13 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   };
 
   /** Hand a backup file to the user. The dialog's button gives the save picker a fresh gesture. */
-  async function save(name: string, bytes: Uint8Array): Promise<void> {
+  async function save(name: string, bytes: Uint8Array): Promise<string> {
     await ui.instruct({
       title: "Save the backup file",
       body: `Choose where to keep ${name}. Keep it somewhere you can find again: it is the way back if something goes wrong.`,
       action: "Save file…",
     });
-    await saveFile(name, bytes);
+    return saveFile(name, bytes);
   }
 
   /** nRF52: Connect showed the USB ids only; an action's identify read the drive. Show those facts. */
@@ -757,15 +786,26 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       // nRF52: the device id arrives mid-run (maint logs it); show it in the device panel then.
       const nrfDriver = isNrf(c.driver) ? c.driver : null;
       let shownId = nrfDriver?.deviceId ?? null;
+      let shownMode = nrfDriver?.mode ?? null;
+      // The panel shows the id and what the board is doing now (app, bootloader, maint tool).
+      const syncDevice = (): void => {
+        const id = nrfDriver?.deviceId ?? null;
+        const mode = nrfDriver?.mode ?? null;
+        if (id !== shownId || mode !== shownMode) {
+          shownId = id;
+          shownMode = mode;
+          renderDevice();
+        }
+      };
       const ctx: typeof runCtx = {
         ...runCtx,
         log: (level, text) => {
           runCtx.log(level, text);
-          const id = nrfDriver?.deviceId ?? null;
-          if (id !== shownId) {
-            shownId = id;
-            renderDevice();
-          }
+          syncDevice();
+        },
+        progress: (p) => {
+          runCtx.progress(p);
+          syncDevice();
         },
       };
       try {
