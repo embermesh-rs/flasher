@@ -4,7 +4,15 @@ import { fill, h, svgIcon, type Child } from "./dom";
 import { backupFileName, PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { doublePressText, lowerFirst, nrfBoardHints } from "../drivers/nrf52/hints";
 import { espReadSeconds, formatDuration, formatSize } from "./format";
-import { canStart, confirmCode, PASSPHRASE_RULE, passphraseProblem } from "./rules";
+import {
+  canStart,
+  confirmCode,
+  newNodeBlank,
+  newNodeOffered,
+  PASSPHRASE_RULE,
+  passphraseProblem,
+  skipBackupChosen,
+} from "./rules";
 import { verifyLines } from "./restore-text";
 import { updateHint } from "./update-hint";
 import {
@@ -518,6 +526,25 @@ export function renderActionPanel(
             deps.hasBackup()
               ? "Starting fresh erases this node's identity and contacts. Your backup from this session is the way back."
               : "Starting fresh erases this node's identity and contacts. A backup from this session is required.",
+          ),
+      deps.demo || !newNodeOffered(board, s, deps.hasBackup())
+        ? null
+        : h(
+            "div",
+            { class: "field" },
+            checkbox(
+              "new-node",
+              skipBackupChosen(board, s, deps.hasBackup()),
+              newNodeBlank(board)
+                ? "This node has no firmware, so there's nothing to back up"
+                : "This is a new node: install without a backup",
+              newNodeBlank(board)
+                ? "Install without a backup. You are asked to confirm before anything is written."
+                : "Anything on this node now, including any identity, contacts and settings, will not be saved and may be lost. You are asked to confirm before anything is written.",
+              (c) => {
+                deps.update({ newNode: c });
+              },
+            ),
           ),
     );
     const nothing = board.status === "soon" || board.roles.length === 0;

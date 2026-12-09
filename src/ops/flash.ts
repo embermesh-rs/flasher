@@ -186,6 +186,16 @@ function unverifiedAsk(name: string, warnings: Verdict["warnings"]): Ask {
   };
 }
 
+/** The confirm line for an install without a backup ("This is a new node"). */
+export function skipBackupAsk(blank: boolean): Ask {
+  return {
+    title: "Install without a backup",
+    body: blank
+      ? "This node has no firmware, so there's nothing to back up."
+      : "Anything on this node now, including any identity, contacts and settings, will not be saved and may be lost.",
+  };
+}
+
 /**
  * What starting fresh does, as part of the install's confirm. `saved`: the session backup was
  * written to a file, so it is not the only copy.
@@ -664,15 +674,19 @@ export async function putBackAfter(
   e: unknown,
   note: string,
   ctx: RunCtx,
+  dataTouched = true,
 ): Promise<never> {
   if (!(await leaveNrf(d, ctx))) throw e;
   const aborted = ctx.signal.aborted || (e instanceof OpError && e.code === "E_ABORTED");
   const what = e instanceof DeviceError && e.code === "ABORTED" ? "Stopped." : messageOf(e);
-  throw new OpError(
-    aborted ? "E_ABORTED" : "E_INTERRUPTED",
-    `${aborted ? "Stopped at your request." : what} The app was put back. ${note}`,
-    { cause: e },
-  );
+  const lead = aborted ? "Stopped at your request." : what;
+  // The driver had no app to put back: say where the board waits, not that an app was put back.
+  const where = d.leftWithoutApp ?? null;
+  const rest =
+    where === null
+      ? `The app was put back. ${note}`
+      : `The install was interrupted and the board is waiting in ${where === "maint" ? "the maint tool" : "its bootloader"} with no app. Run Install again.${dataTouched ? ` ${note}` : ""}`;
+  throw new OpError(aborted ? "E_ABORTED" : "E_INTERRUPTED", `${lead} ${rest}`, { cause: e });
 }
 
 export async function flash(
@@ -709,7 +723,8 @@ export async function flash(
   const img = plan.img;
   // Addendum 10: nothing about an nRF54L15's app proves it is EmberMesh, so a backup is always
   // required there, whatever the image and keepData say.
-  const needed = nrf54 || needsBackup(r.image, r.keepData, id);
+  const skip = r.skipBackup === true && !nrf54;
+  const needed = nrf54 || (!skip && needsBackup(r.image, r.keepData, id));
   if (needed && backup === null) {
     throw new OpError(
       "E_NO_BACKUP",
@@ -717,9 +732,20 @@ export async function flash(
     );
   }
   // One confirm for the one decision: the facts, then each thing the user agrees to.
+  const noBackup = skip && backup === null;
   const parts = [
     ...plan.asks,
-    ...(r.keepData ? [] : [startFreshAsk(backup !== null && backup.savedSha256 !== null)]),
+    ...(noBackup ? [skipBackupAsk(id.firmware === "blank")] : []),
+    ...(r.keepData
+      ? []
+      : [
+          noBackup
+            ? {
+                title: "Erase contacts and identity",
+                body: "This install also erases the node's keys and contacts. There is no backup.",
+              }
+            : startFreshAsk(backup !== null && backup.savedSha256 !== null),
+        ]),
   ];
   await ask(ctx, {
     title: "Install firmware",
@@ -754,8 +780,11 @@ export async function flash(
           e,
           r.keepData
             ? "Its data was not touched."
-            : "Its data may be partly erased; your session backup has it.",
+            : backup !== null
+              ? "Its data may be partly erased; your session backup has it."
+              : "Its data may be partly erased; there is no backup of it.",
           ctx,
+          !r.keepData,
         );
       }
     } else {

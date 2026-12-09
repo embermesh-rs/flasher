@@ -27,6 +27,7 @@ import type {
 } from "../ops/types";
 import type { BackupFileName } from "../wasm/types";
 import { formatSize } from "./format";
+import { skipBackupChosen } from "./rules";
 import type { SavedBackup, TabId, UiBoard, UiState } from "./state";
 import { TAB_NAMES } from "./state";
 
@@ -105,6 +106,8 @@ function requireRelease(r: Release | null): Release {
 
 async function installRequest(i: ActionInput): Promise<FlashRequestEsp> {
   const { state: s, board, ctx } = i;
+  const have = i.session.current(board.id, board.deviceId === "" ? null : board.deviceId) !== null;
+  const skipBackup = skipBackupChosen(board, s, have);
   if (s.src === "local") {
     if (s.local === null || !s.localAck) {
       throw new OpError(
@@ -118,6 +121,7 @@ async function installRequest(i: ActionInput): Promise<FlashRequestEsp> {
       role: null,
       keepData: s.keep,
       ota: null,
+      skipBackup,
     };
   }
   const release = requireRelease(i.release);
@@ -129,7 +133,7 @@ async function installRequest(i: ActionInput): Promise<FlashRequestEsp> {
     const ota = entry(release, board.id, "esp-ota", role, files);
     const image = await release.fetchVerified(merged, ctx.signal);
     const otaImage = await release.fetchVerified(ota, ctx.signal);
-    return { image, role, keepData: s.keep, ota: otaImage };
+    return { image, role, keepData: s.keep, ota: otaImage, skipBackup };
   }
   const dfu = installImages(files, { name: board.id, chip: board.chip })[role];
   if (dfu === undefined) {
@@ -138,7 +142,12 @@ async function installRequest(i: ActionInput): Promise<FlashRequestEsp> {
       `Release ${release.tag} has no ${role} image for ${board.name}.`,
     );
   }
-  return { image: await release.fetchVerified(dfu, ctx.signal), role, keepData: s.keep };
+  return {
+    image: await release.fetchVerified(dfu, ctx.signal),
+    role,
+    keepData: s.keep,
+    skipBackup,
+  };
 }
 
 function eraseFiles(board: UiBoard, s: UiState): BackupFileName[] {

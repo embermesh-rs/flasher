@@ -91,6 +91,11 @@ export interface DeviceDriver {
   install(img: InstallImage, ctx: RunCtx): Promise<void>;
   eraseChip?(ctx: RunCtx): Promise<void>; // ESP recover only
   reset(ctx: RunCtx): Promise<void>;
+  /**
+   * nRF52: after `reset`, where the board was left because there was no app to put back
+   * (null or absent: the app is running, or the user was asked to restart the board).
+   */
+  readonly leftWithoutApp?: "bootloader" | "maint" | null;
   close(): Promise<void>;
 }
 

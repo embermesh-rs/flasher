@@ -29,7 +29,7 @@ const BOARD: UiBoard = {
   otafixImage: null,
 };
 
-function render(patch: Partial<UiState>, hasBackup = false): FakeElement {
+function render(patch: Partial<UiState>, hasBackup = false, board: UiBoard = BOARD): FakeElement {
   installFakeDom({});
   const state = { ...initialState(BOARD.id), ...patch };
   const deps: ActionDeps = {
@@ -49,7 +49,7 @@ function render(patch: Partial<UiState>, hasBackup = false): FakeElement {
     copy: () => Promise.resolve(true),
   };
   const host = document.createElement("section") as unknown as FakeElement;
-  renderActionPanel(host as unknown as HTMLElement, BOARD, deps);
+  renderActionPanel(host as unknown as HTMLElement, board, deps);
   return host;
 }
 
@@ -58,6 +58,24 @@ function passwordInputs(host: FakeElement): FakeElement[] {
 }
 
 describe("action panel", () => {
+  it("offers 'new node' on Install when a backup would be required", () => {
+    const host = render({ tab: "install" });
+    expect(host.textContent).toContain("This is a new node: install without a backup");
+    const box = host.all().find((e) => e.attrs.get("data-key") === "new-node");
+    expect(box?.attrs.has("checked")).toBe(false);
+    expect(render({ tab: "install" }, true).textContent).not.toContain("new node");
+    expect(render({ tab: "restore" }).textContent).not.toContain("new node");
+    expect(render({ tab: "erase" }).textContent).not.toContain("new node");
+  });
+
+  it("on a node with no firmware, shows the box ticked with the nothing-to-back-up wording", () => {
+    const blank = { ...BOARD, firmware: "Nothing installed (blank)", nodeBlank: true };
+    const host = render({ tab: "install" }, false, blank);
+    expect(host.textContent).toContain("This node has no firmware, so there's nothing to back up");
+    const box = host.all().find((e) => e.attrs.get("data-key") === "new-node");
+    expect(box?.attrs.has("checked")).toBe(true);
+  });
+
   it("says up front that installing your own file needs a backup of this node", () => {
     const host = render({ tab: "install", src: "local" });
     expect(host.textContent).toContain(
