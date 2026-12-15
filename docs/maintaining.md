@@ -242,6 +242,9 @@ GitHub Pages can host the same `dist/` if the Docker host is unavailable. It has
 - Pages cannot set response headers, so the CSP, Permissions-Policy and HSTS that Caddy sets are
   lost. Put the CSP in a `<meta http-equiv="Content-Security-Policy">` tag in `index.html` for that
   build. `index.html` has no such tag today. (A meta tag cannot carry `frame-ancestors`.)
+- `update.html` (Bluetooth update) must not be published there. With the response headers gone, any
+  site could frame it with `allow="bluetooth"` over the device chooser. The page refuses to run when
+  `top !== self`, which stops that, but leave it out of a Pages build anyway.
 - The page asks for `/assets/...`, `/fonts/...` and `/firmware/...` from the site root, and
   `vite.config.ts` sets no `base`. Serve it from the root of a domain (a custom domain), not from
   `/<repo>/`.

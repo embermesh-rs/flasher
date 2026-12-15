@@ -20,11 +20,12 @@ import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
 import { runAction, runTitle } from "./actions";
 import { modeFact, renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
-import { fill, h, snapshotFocus, svgIcon } from "./dom";
+import { fill, h, snapshotFocus } from "./dom";
 import { describeError, journalNotice } from "./errors";
 import { pickLocalFirmware, readDropped } from "./files";
 import { createFlashMap } from "./flashmap";
 import { formatSize } from "./format";
+import { header } from "./header";
 import { createPicker } from "./picker";
 import { lightingFor } from "./rules";
 import { createRunPanel, makeRunCtx, type RunView } from "./run-log";
@@ -65,9 +66,6 @@ const QUIET_VIEW: RunView = {
   log: () => undefined,
   finish: () => undefined,
 };
-
-const LOGO =
-  '<defs><linearGradient id="fl" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#4C1D95"/><stop offset=".55" stop-color="#7C3AED"/><stop offset="1" stop-color="#C4B5FD"/></linearGradient></defs><path d="M32 3C39 14 52 23 52 40C52 52.2 43.1 61 32 61C20.9 61 12 52.2 12 40C12 30.5 17.2 23.6 21.6 18.4C22.4 25.6 25.6 29.6 29.2 31C27.6 21.8 28.6 11.6 32 3Z" fill="url(#fl)"/><g stroke="#F5F3FF" stroke-width="2.4" stroke-linecap="round" fill="none"><path d="M32 50L22 40L32 33L42 40Z"/><path d="M32 33L32 50"/></g><g fill="#F5F3FF"><circle cx="32" cy="50" r="3.6"/><circle cx="22" cy="40" r="3.2"/><circle cx="42" cy="40" r="3.2"/><circle cx="32" cy="33" r="3.2"/></g>';
 
 /** The release picker and the badge that says whether its manifest was verified. */
 interface ReleaseControls {
@@ -112,35 +110,11 @@ function releaseControls(onSelect: (tag: string) => void): ReleaseControls {
   };
 }
 
-function header(rel: ReleaseControls | null, title: "h1" | "b" = "h1"): HTMLElement {
-  return h(
-    "header",
-    { class: "band" },
-    h(
-      "div",
-      { class: "wrap top" },
-      h(
-        "div",
-        { class: "brand" },
-        svgIcon("0 0 64 64", LOGO),
-        h(
-          "div",
-          {},
-          h(title, { class: "brand-name" }, "EmberMesh Flasher"),
-          h("br"),
-          h("span", {}, "flasher.embermesh.dev"),
-        ),
-      ),
-      rel?.element ?? null,
-    ),
-  );
-}
-
 /** Shown instead of the app when the browser has no Web Serial. */
 export function mountUnsupported(root: HTMLElement): void {
   fill(
     root,
-    header(null, "b"),
+    header(null, "b", "install"),
     h(
       "main",
       { class: "band", id: "main" },
@@ -171,7 +145,7 @@ export function mountUnsupported(root: HTMLElement): void {
 function mountBroken(root: HTMLElement, why: string): void {
   fill(
     root,
-    header(null, "b"),
+    header(null, "b", "install"),
     h(
       "main",
       { class: "band", id: "main" },
@@ -907,7 +881,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
                 chooseBoard(finishBoard, "bootloader");
               },
         );
-  fill(root, header(rel), banner, note, mainEl);
+  fill(root, header(rel, "h1", "install"), banner, note, mainEl);
   renderAll();
   const first = RELEASE_TAGS[0];
   if (first === undefined) rel.show("none");

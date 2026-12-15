@@ -83,6 +83,18 @@ export declare function verifyOta(
   role: string,
   otaPubkey: Uint8Array,
 ): OtaInfo;
+export interface OtaInspect {
+  board: string;
+  role: string;
+  version: string;
+  bodyOffset: 160;
+  bodyLen: number;
+  /** SHA-256 of the app image after the header: 64 lowercase hex characters. */
+  sha256: string;
+  unsigned: boolean;
+}
+/** Structure, size, app prefix and hash like verifyOta, but no signature check (the device does that). */
+export declare function inspectOta(pkg: Uint8Array, board: string, role: string): OtaInspect;
 export declare function verifyManifest(
   pubkey: Uint8Array,
   manifest: Uint8Array,

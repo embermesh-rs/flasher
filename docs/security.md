@@ -123,3 +123,17 @@ The new build no longer contains that release, and the build fails if a stale re
 left over. A removal does not reach a page that someone already has open or cached until they reload
 it. To stop trusting a signing key, remove it from `src/config/keys.ts`
 and deploy. See [maintaining.md](maintaining.md).
+
+## The Bluetooth update page
+
+`update.html` talks to a T-Deck with Web Bluetooth. The page never decides whether an image is
+trusted: the T-Deck checks the signature and asks its owner on its own screen for anything it does
+not already trust. The page's own checks (header, size, hash) only stop obvious mistakes early.
+
+- `deploy/Caddyfile` sets `Permissions-Policy: bluetooth=(self)` (never `*`) and keeps
+  `frame-ancestors 'none'`. Where headers are lost (the Pages fallback) the page refuses to run in a
+  frame.
+- Every string from the device or from the file is shown as text, through the `q()` sanitiser
+  (printable ASCII, at most 40 characters, quoted). Nothing from them is ever parsed as HTML.
+- Once you pair a computer with the T-Deck, any web page you choose it for can reach the update
+  service. Choose the T-Deck only on the official flasher.
