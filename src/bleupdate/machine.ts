@@ -33,7 +33,6 @@ import {
   encodeData,
   headerChunkFor,
   headerPuts,
-  maxChunkFor,
   parseInfo,
   parseStatus,
   reasonName,
@@ -872,14 +871,17 @@ export class UpdateMachine {
     this.#pumping = true;
     try {
       while (!this.#stopPump && this.#sent < this.#total) {
-        const chunk = Math.min(info.maxChunk, maxChunkFor(info.attMtu));
+        // Always full max_chunk chunks except the last: the T-Deck's window guarantee assumes it.
+        const chunk = info.maxChunk;
         const len = Math.min(chunk, this.#total - this.#sent);
         // Credit: what is in the T-Deck's ring is what was sent and not yet acknowledged.
         if (this.#sent - this.#acked + len > info.window) break;
         const frame = encodeData(this.#sent, pkg.subarray(this.#sent, this.#sent + len), chunk);
+        // Counted as in flight before the write resolves, so a browser that queues writes
+        // cannot let us go past the window.
+        this.#sent += len;
         await link.writeData(frame);
         if (epoch !== this.#epoch) return;
-        this.#sent += len;
       }
     } catch (e) {
       if (epoch === this.#epoch) this.#ctrlFailed(epoch, e);

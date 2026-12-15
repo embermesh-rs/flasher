@@ -434,6 +434,40 @@ describe("upload: header, BEGIN, credit-paced DATA", () => {
     expect(r.m.snapshot.progress).toMatchObject({ acked: SIZE, percent: 100 });
   });
 
+  it("uses the per-link window: 768 bytes at MTU 23, full 16-byte chunks except the last", async () => {
+    const SIZE = 5000;
+    const r = rig(withInfo({ attMtu: 23, maxChunk: 16, window: 768 }));
+    await connect(r);
+    await begun(r, SIZE);
+    let acked = 0;
+    for (let guard = 0; guard < 2000 && acked < SIZE; guard++) {
+      const sent = r.dev.data.reduce((n, d) => n + d.length, 0);
+      expect(sent - acked).toBeLessThanOrEqual(768);
+      acked = Math.min(sent, acked + 256, SIZE);
+      r.dev.push({ state: "receiving", mine: true, session: 1, acked, total: SIZE });
+      await tick();
+    }
+    const sizes = r.dev.data.map((d) => d.length);
+    expect(sizes.slice(0, -1).every((n) => n === 16)).toBe(true);
+    expect(sizes.reduce((a, b) => a + b, 0)).toBe(SIZE);
+  });
+
+  it("re-sends the same header bytes between CHECK and BEGIN", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r, 3000);
+    const headerOf = (from: number): string =>
+      r.dev.ops
+        .slice(from)
+        .flatMap((o) => (o.op === "header_put" ? [...o.data] : []))
+        .join(",");
+    const checkAt = r.dev.ops.findIndex((o) => o.op === "check");
+    const first = headerOf(0);
+    await r.m.upload();
+    await tick();
+    expect(headerOf(checkAt + 1)).toBe(first);
+  });
+
   it("stops at the window when the T-Deck acknowledges nothing", async () => {
     const r = rig(withInfo({ window: 8192, maxChunk: 240 }));
     await connect(r);

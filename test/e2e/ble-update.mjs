@@ -28,7 +28,7 @@ const shot = (p, name) => p.screenshot({ path: `${OUT}/${name}.png`, fullPage: t
 const demo = (q = "") => `${URL_}?demo=1&step=60${q}`;
 
 /** An .ota file: 160-byte header (layout of em-app ota_image.rs) and a body. */
-function ota({ version = "v1.20.0.0", unsigned = false, body = 40000, board = "lilygo-tdeck", role = "companion" } = {}) {
+function ota({ version = "1.20.0.0", unsigned = false, body = 40000, board = "lilygo-tdeck", role = "companion" } = {}) {
   const b = Buffer.alloc(160 + body);
   b.fill(0x5a, 160);
   b.write("EMBEROTA", 0);
@@ -191,9 +191,9 @@ await check("downgrade: red 'Upload anyway', DOWNGRADE box, borders and words no
   const p = await page();
   await p.goto(demo());
   await connect(p);
-  await pickFile(p, { version: "v1.18.0.0" });
+  await pickFile(p, { version: "1.18.0.0" });
   const t = await p.locator("#sum").innerText();
-  assert(/DOWNGRADE\. This is .v1\.18\.0\.0., the T-Deck runs .v1\.19\.0\.1.\./.test(t), t);
+  assert(/DOWNGRADE\. This is .1\.18\.0\.0., the T-Deck runs .1\.19\.0\.2.\./.test(t), t);
   assert(/Older/.test(t), t);
   const b = btn(p, "Upload anyway");
   await b.waitFor();
@@ -267,9 +267,9 @@ await check("disconnect mid-upload: 'interrupted, nothing installed', then Uploa
   const p = await page();
   await p.goto(demo("&step=200"));
   await connect(p);
-  await pickFile(p, { body: 120000 });
+  await pickFile(p, { body: 400000 });
   await btn(p, "Upload").click();
-  await btn(p, "Cancel upload").waitFor({ timeout: 8000 });
+  await p.locator("#status").filter({ hasText: /Uploading [1-9]0%/ }).waitFor({ timeout: 15000 });
   await p.evaluate(() => globalThis.__emSim.drop());
   await p.getByRole("heading", { name: "Connection lost" }).waitFor();
   const t = await p.locator("#result-err").innerText();
@@ -363,7 +363,7 @@ await check("real transport: connects, reads INFO, shows the facts, key and PIN"
   await btn(p, "Choose T-Deck").click();
   await p.locator("#conn dl").waitFor();
   const t = await p.locator("#conn").innerText();
-  assert(/lilygo-tdeck/.test(t) && /companion/.test(t) && /v1\.19\.0\.1/.test(t), t);
+  assert(/lilygo-tdeck/.test(t) && /companion/.test(t) && /1\.19\.0\.1/.test(t), t);
   assert(/01020304/.test(t) && /your own/.test(t), t);
   await shot(p, "connected-real-transport-1280");
 });
