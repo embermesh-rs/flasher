@@ -332,6 +332,26 @@ Dropping this file on the node's bootloader drive erases the node with no browse
 file name and your board before you copy it to a drive. Do not use it on a node you have not backed
 up.
 
+## Update a T-Deck over Bluetooth
+
+`update.html` ("Update over Bluetooth" in the header) sends a firmware `.ota` file to a T-Deck over
+Bluetooth, with no cable. It needs Chrome or Edge on a computer, or Chrome on Android; other browsers
+get a page that says so. It never touches a USB port.
+
+1. **Connect.** Choose the T-Deck in the browser's list. The first time, your computer or phone asks
+   for the T-Deck's Bluetooth PIN. Bluetooth updates need a PIN of your own: if the T-Deck still has
+   123456, or was paired while it did, the page tells you how to fix it (Settings, Bluetooth, PIN on the
+   T-Deck, then restart it and pair again).
+2. **Choose the file.** The page checks the file on your computer and asks the T-Deck about its header.
+   A file that is not signed with the T-Deck's key, or is not newer than the running version, is
+   marked, and the T-Deck will ask you to confirm on its own screen.
+3. **Upload.** Cancel is offered while the file is sent. Once the T-Deck is waiting for you, there is
+   no Cancel on the page: choose Discard on the T-Deck.
+4. **Status.** After a signed, newer image the T-Deck offers Restart now or Later. A lost connection
+   during the upload starts again from the beginning; nothing is installed.
+
+Add `?demo=1` to the URL (`update.html?demo=1`) for a simulated T-Deck. It cannot reach a real device.
+
 ## If you closed the page in the middle of a run
 
 When you load the page after a run did not finish, a red banner shows at the top: "A restore on

@@ -1061,3 +1061,162 @@ code.mono {
   padding: 0;
   line-height: 1.5;
 }
+
+/* Links between the flasher and the Bluetooth update page. */
+.pagenav {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.pagenav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 12px;
+  border-bottom: 3px solid transparent;
+  color: var(--mute);
+  font-weight: 600;
+  font-size: 15px;
+  text-decoration: none;
+}
+.pagenav a:hover {
+  color: var(--ink);
+}
+.pagenav a[aria-current="page"] {
+  color: var(--vio);
+  border-bottom-color: var(--vio);
+}
+a:focus-visible {
+  outline: 2px solid var(--vio);
+  outline-offset: 2px;
+}
+
+/* The Bluetooth update page: one column of four cards. */
+.ble {
+  max-width: 760px;
+}
+.ble h1 {
+  font:
+    800 28px/1.2 "Inter Tight",
+    sans-serif;
+  letter-spacing: -0.02em;
+  margin: 0 0 6px;
+}
+.ble .card {
+  margin-top: 18px;
+}
+.ble h2 {
+  font:
+    700 19px/1.3 "Inter Tight",
+    sans-serif;
+  margin: 0 0 8px;
+}
+.ble h3 {
+  font:
+    700 17px/1.3 "Inter Tight",
+    sans-serif;
+  margin: 0 0 6px;
+}
+.ble h3:focus,
+.ble h2:focus {
+  outline: none;
+}
+.ble [tabindex="-1"]:focus-visible {
+  outline: 2px solid var(--vio);
+  outline-offset: 3px;
+}
+.ble .msg {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin: 12px 0;
+  background: var(--bg);
+}
+.ble .msg.bad {
+  border-color: var(--red);
+}
+.ble .gate {
+  font-size: 13px;
+  color: var(--mute);
+  margin: 8px 0 0;
+}
+.ble .btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+  filter: none;
+}
+.ble .btns {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.ble progress {
+  display: block;
+  width: 100%;
+  height: 12px;
+  margin-top: 14px;
+  accent-color: var(--vio);
+}
+.ble .sum {
+  margin-top: 14px;
+}
+.ble .hashline {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  margin: 8px 0 0;
+}
+.ble .hashline strong {
+  border-bottom: 2px solid var(--amber);
+}
+.ble [role="status"],
+.ble [role="alert"] {
+  margin: 8px 0 0;
+}
+.ble [role="alert"]:empty,
+.ble [role="status"]:empty {
+  display: none;
+}
+.ble [role="alert"] {
+  font-weight: 600;
+  color: var(--red);
+}
+.ble input[type="file"] {
+  display: block;
+  max-width: 100%;
+  min-height: 44px;
+  margin-top: 6px;
+}
+.ble label {
+  font-weight: 600;
+}
+.ble .countdown {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.ble .demo-flag {
+  background: var(--amberTint);
+  border-bottom: 2px solid var(--amber);
+  padding: 8px 0;
+  font-weight: 600;
+  font-size: 14px;
+}
+@media (max-width: 600px) {
+  .ble .card {
+    padding: 16px;
+  }
+}
+.ble .badge {
+  white-space: normal;
+}
+.ble .facts {
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+}
+.ble .badge {
+  border-radius: 12px;
+}
+/* The shared --ok on --okTint is 4.48:1 (just under AA); a darker green here. */
+.ble .b-ok {
+  color: light-dark(#166534, #4ade80);
+}

@@ -4,6 +4,7 @@ A web page that installs EmberMesh firmware on a node, backs up and restores its
 contacts, erases them, and updates the bootloader of nRF52840 boards. It is a static site: there is
 no server code, and nothing you do on the page is sent anywhere.
 
+- Updating a T-Deck over Bluetooth: `update.html` (see [docs/using.md](docs/using.md))
 - Using it: [docs/using.md](docs/using.md)
 - How it protects you, and what it does not: [docs/security.md](docs/security.md)
 - Releasing and deploying (maintainers): [docs/maintaining.md](docs/maintaining.md)

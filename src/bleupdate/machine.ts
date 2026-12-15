@@ -1,0 +1,1036 @@
+// The state machine behind "Update a T-Deck over Bluetooth". No DOM: it drives a `Transport`
+// (Web Bluetooth, or a simulated T-Deck in tests and the demo) and publishes immutable snapshots
+// for the view to render.
+//
+// The page never decides trust. The T-Deck checks the header, the signature and the version, and
+// for a custom, unsigned, foreign-key or not-newer image waits for the owner on its own screen;
+// this machine only follows what STATUS says. Rules it enforces:
+//
+//  - Nothing is sent until INFO has been read and STATUS subscribed.
+//  - DATA is credit-paced: never more than `window` bytes unacknowledged, and none before the
+//    device says `receiving` for this session.
+//  - A redacted STATE (`mine` unset) carries no progress: it is never shown as progress.
+//  - A STATE left over from an earlier session on this link is ignored.
+//  - There is no Cancel once the T-Deck is waiting for its owner (`await_decision`).
+//  - An upload never resumes: after a disconnect it starts again from byte 0.
+import type { InspectOta, OtaInspected } from "../wasm/ota-inspect";
+import {
+  fileProblemFor,
+  isBlockReason,
+  type FileProblem,
+  type IdleNote,
+  type LocalFailure,
+  type WrongDeviceKind,
+} from "./messages";
+import {
+  HEADER_LEN,
+  ProtocolError,
+  TDECK_BOARD,
+  UnsupportedProtoError,
+  encodeBegin,
+  encodeCancel,
+  encodeCheck,
+  encodeData,
+  headerChunkFor,
+  headerPuts,
+  maxChunkFor,
+  parseInfo,
+  parseStatus,
+  reasonName,
+  type CheckStatus,
+  type Info,
+  type ReasonName,
+  type StateStatus,
+  type Status,
+} from "./protocol";
+import { TransportError, type Link, type Transport, type UpdateDevice } from "./transport";
+
+export type Phase =
+  | "unsupported"
+  | "idle"
+  | "connecting"
+  | "pairing"
+  | "wrong_device"
+  | "blocked"
+  | "connected"
+  | "uploading"
+  | "verifying"
+  | "await_decision"
+  | "installed"
+  | "restarting"
+  | "failed"
+  | "interrupted";
+
+export type FileView =
+  | { kind: "none" }
+  | { kind: "reading" }
+  | { kind: "bad"; problem: FileProblem }
+  | { kind: "checking"; local: OtaInspected }
+  | { kind: "refused"; reason: ReasonName }
+  | {
+      kind: "ready";
+      local: OtaInspected;
+      verdict: CheckStatus;
+      size: number;
+      /** Older, the same, or of unknown version: the T-Deck will ask its owner. */
+      downgrade: boolean;
+      /** The T-Deck will wait for its owner (not signed by its key, or not newer). */
+      needsConfirm: boolean;
+    };
+
+export type Failure =
+  { kind: "reason"; reason: ReasonName } | { kind: "local"; local: LocalFailure };
+
+export interface Snapshot {
+  phase: Phase;
+  note: IdleNote | null;
+  /** The chosen device's name, sanitised to printable ASCII. Untrusted. */
+  deviceName: string;
+  info: Info | null;
+  wrong: { kind: WrongDeviceKind; detail: string } | null;
+  /** Why the T-Deck cannot take an update now (phase `blocked`). */
+  blocked: ReasonName | null;
+  file: FileView;
+  progress: { acked: number; total: number; percent: number } | null;
+  /** The T-Deck is waiting for its owner and the image is custom (the owner types hash digits). */
+  custom: boolean;
+  /** Seconds left to confirm, counted down once a second between STATE updates. */
+  leftS: number | null;
+  /** 30 or 10 when the countdown has just crossed that mark; for the live region. Null before. */
+  announcedLeftS: number | null;
+  failure: Failure | null;
+  /** Percent reached when the link dropped mid-upload. */
+  interruptedAt: number | null;
+  /** The disconnect happened during the upload itself, so nothing can have been installed. */
+  interruptedUpload: boolean;
+  reconnectFailed: boolean;
+  /** Installed: the version the T-Deck reported in its check. */
+  installedVersion: string;
+  /** The link closed after install without a restart notice; probably the T-Deck restarting. */
+  closedAfterInstall: boolean;
+  /** After a restart notice: the page offers "Connect again" once the T-Deck has had time. */
+  canReconnect: boolean;
+  canCancel: boolean;
+  cancelling: boolean;
+  cancelFailed: boolean;
+}
+
+/** The part of a `File` the machine reads. */
+export interface FileLike {
+  readonly size: number;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export interface MachineDeps {
+  /** Null when the browser has no Web Bluetooth. */
+  transport: Transport | null;
+  inspect: InspectOta;
+}
+
+/** How long to wait for the T-Deck to answer CHECK. */
+export const CHECK_TIMEOUT_MS = 10_000;
+/** The T-Deck allows a new (uncached) CHECK once a second per link. */
+export const CHECK_GAP_MS = 1000;
+/** BEGIN runs a signature check on the T-Deck; give it time. */
+export const BEGIN_TIMEOUT_MS = 15_000;
+/** The T-Deck notifies at least once a second while receiving. */
+export const STALL_TIMEOUT_MS = 15_000;
+/** How long the T-Deck gets to restart before the page offers "Connect again". */
+export const RESTART_WAIT_MS = 20_000;
+
+const NO_PROGRESS: Pick<Snapshot, "progress" | "custom" | "leftS" | "announcedLeftS"> = {
+  progress: null,
+  custom: false,
+  leftS: null,
+  announcedLeftS: null,
+};
+
+const FRESH: Snapshot = {
+  phase: "idle",
+  note: null,
+  deviceName: "",
+  info: null,
+  wrong: null,
+  blocked: null,
+  file: { kind: "none" },
+  ...NO_PROGRESS,
+  failure: null,
+  interruptedAt: null,
+  interruptedUpload: false,
+  reconnectFailed: false,
+  installedVersion: "",
+  closedAfterInstall: false,
+  canReconnect: false,
+  canCancel: false,
+  cancelling: false,
+  cancelFailed: false,
+};
+
+/** What a BEGIN would be refused for, from INFO. The device's own answer wins; flags only add. */
+export function blockerFor(info: Info): ReasonName | null {
+  const r = reasonName(info.refuse);
+  if (r !== null) return r;
+  if (info.flags.pinDefault) return "pin_default";
+  if (info.flags.pinRestart) return "pin_restart";
+  if (info.flags.bleLocked) return "locked";
+  if (!info.flags.bonded) return info.bondStored ? "not_trusted" : "not_bonded";
+  return null;
+}
+
+function cleanName(s: string): string {
+  return s.replace(/[^\x20-\x7e]/g, "?").slice(0, 40);
+}
+
+function errorCode(e: unknown): string {
+  if (typeof e === "object" && e !== null && "code" in e && typeof e.code === "string") {
+    return e.code;
+  }
+  return "";
+}
+
+function percentOf(acked: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.floor((acked / total) * 100)));
+}
+
+type BringUp = { ok: true } | { ok: false; note: IdleNote } | { ok: "stopped" };
+
+const SESSION_PHASES: readonly Phase[] = ["uploading", "verifying", "await_decision"];
+const TERMINAL_PHASES: readonly Phase[] = ["installed", "restarting"];
+
+export class UpdateMachine {
+  readonly #transport: Transport | null;
+  readonly #inspect: InspectOta;
+  readonly #listeners = new Set<(s: Snapshot) => void>();
+  readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  #snap: Snapshot = FRESH;
+  #epoch = 0;
+  #link: Link | null = null;
+  #device: UpdateDevice | null = null;
+  #choosing = false;
+
+  // The chosen file, kept out of the snapshot (it is megabytes).
+  #pkg: Uint8Array | null = null;
+
+  // The upload session.
+  #awaitingBegin = false;
+  #session: number | null = null;
+  /** The session id STATUS showed before BEGIN; a STATE still carrying it is old news. */
+  #staleSession: number | null = null;
+  /** The newest session id seen on this link, for the next upload's stale check. */
+  #lastSession: number | null = null;
+  #sent = 0;
+  #acked = 0;
+  #total = 0;
+  #pumping = false;
+  #stopPump = false;
+
+  #checkWaiter: ((c: CheckStatus) => void) | null = null;
+  #lastCheckAt = 0;
+  #announced30 = false;
+  #announced10 = false;
+
+  constructor(deps: MachineDeps) {
+    this.#transport = deps.transport;
+    this.#inspect = deps.inspect;
+  }
+
+  get snapshot(): Snapshot {
+    return this.#snap;
+  }
+
+  subscribe(fn: (s: Snapshot) => void): () => void {
+    this.#listeners.add(fn);
+    return () => {
+      this.#listeners.delete(fn);
+    };
+  }
+
+  // ---- public actions ----
+
+  /** Decide the first screen. */
+  async start(): Promise<void> {
+    if (this.#transport === null) {
+      this.#set({ phase: "unsupported" });
+      return;
+    }
+    const on = await this.#transport.availability();
+    if (on === false) this.#set({ note: "bluetooth_off" });
+  }
+
+  /** Open the browser's chooser and connect to the T-Deck picked. */
+  async choose(): Promise<void> {
+    const transport = this.#transport;
+    if (transport === null || this.#choosing || !this.#canChoose()) return;
+    this.#choosing = true;
+    let device: UpdateDevice | null;
+    try {
+      device = await transport.request();
+    } catch (e) {
+      const blocked = e instanceof TransportError && e.kind === "blocked";
+      this.#set({ phase: "idle", note: blocked ? "blocked" : "connect_failed" });
+      return;
+    } finally {
+      this.#choosing = false;
+    }
+    // Closing the chooser is not an error: stay where we were.
+    if (device === null) return;
+    this.#pkg = null;
+    this.#device = device;
+    const r = await this.#bringUp(device, false);
+    if (r.ok === false) this.#set({ phase: "idle", note: r.note });
+  }
+
+  /** Re-read INFO on the current link and re-evaluate (also used after a failure or install). */
+  async recheck(): Promise<void> {
+    const link = this.#link;
+    const p = this.#snap.phase;
+    if (!["blocked", "failed", "installed", "connected"].includes(p)) return;
+    if (link === null) {
+      this.#set({ phase: "idle", note: "link_lost", file: { kind: "none" } });
+      return;
+    }
+    const epoch = this.#epoch;
+    try {
+      const info = parseInfo(await link.readInfo());
+      if (epoch !== this.#epoch) return;
+      this.#pkg = null;
+      this.#applyInfo(info);
+    } catch {
+      if (epoch !== this.#epoch) return;
+      this.#dropLink();
+      this.#set({ ...FRESH, deviceName: this.#snap.deviceName, note: this.#pairNote() });
+    }
+  }
+
+  /** The user picked a file (or cleared the choice with null). */
+  async chooseFile(file: FileLike | null): Promise<void> {
+    const info = this.#snap.info;
+    const link = this.#link;
+    if (this.#snap.phase !== "connected" || info === null || link === null) return;
+    const busy = this.#snap.file.kind;
+    if (busy === "reading" || busy === "checking") return;
+    this.#pkg = null;
+    if (file === null) {
+      this.#set({ file: { kind: "none" } });
+      return;
+    }
+    const epoch = this.#epoch;
+    const bad = (problem: FileProblem): void => {
+      if (epoch === this.#epoch) this.#set({ file: { kind: "bad", problem } });
+    };
+    this.#set({ file: { kind: "reading" } });
+    if (file.size < HEADER_LEN) {
+      bad("not_ota");
+      return;
+    }
+    if (file.size > info.slotMax) {
+      bad("too_large");
+      return;
+    }
+    let pkg: Uint8Array;
+    try {
+      pkg = new Uint8Array(await file.arrayBuffer());
+    } catch {
+      bad("unreadable");
+      return;
+    }
+    if (epoch !== this.#epoch) return;
+    let local: OtaInspected;
+    try {
+      local = this.#inspect(pkg, info.board, info.role);
+    } catch (e) {
+      bad(fileProblemFor(errorCode(e)));
+      return;
+    }
+    if (local.bodyLen + HEADER_LEN !== pkg.length) {
+      bad("damaged");
+      return;
+    }
+
+    this.#set({ file: { kind: "checking", local } });
+    // The T-Deck refuses (ATT 0x84) a CHECK that misses its cache within a second of the last one,
+    // so CHECKs are spaced by CHECK_GAP_MS. INFO was read before this point and showed no blocker.
+    const send = async (): Promise<CheckStatus> => {
+      const wait = this.#lastCheckAt + CHECK_GAP_MS - Date.now();
+      if (wait > 0) await new Promise<void>((r) => setTimeout(r, wait));
+      if (epoch !== this.#epoch) throw new Error("stale");
+      this.#lastCheckAt = Date.now();
+      const answer = this.#expectCheck(CHECK_TIMEOUT_MS);
+      answer.catch(() => undefined); // handled by the caller; an early timeout is not "unhandled"
+      for (const frame of headerPuts(pkg.subarray(0, HEADER_LEN), headerChunkFor(info.attMtu))) {
+        await link.writeCtrl(frame);
+      }
+      await link.writeCtrl(encodeCheck(pkg.length));
+      return answer;
+    };
+    let verdict: CheckStatus;
+    try {
+      verdict = await send();
+    } catch (e) {
+      this.#checkWaiter = null;
+      if (epoch !== this.#epoch) return;
+      // A dropped link is reported by its own handler.
+      if (e instanceof TransportError && e.kind === "disconnected") return;
+      if (!(e instanceof TransportError)) {
+        bad("no_answer");
+        return;
+      }
+      // A refused CHECK write (ATT 0x84): the T-Deck's state may have changed under us. Read INFO
+      // again and show the blocker; if there is none, try once more after a second.
+      try {
+        const fresh = parseInfo(await link.readInfo());
+        if (epoch !== this.#epoch) return;
+        const blocker = blockerFor(fresh);
+        if (blocker !== null) {
+          this.#set({
+            ...FRESH,
+            phase: "blocked",
+            deviceName: this.#snap.deviceName,
+            info: fresh,
+            blocked: blocker,
+          });
+          return;
+        }
+        verdict = await send();
+      } catch {
+        this.#checkWaiter = null;
+        if (epoch === this.#epoch) bad("no_answer");
+        return;
+      }
+    }
+    if (epoch !== this.#epoch) return;
+    const reason = reasonName(verdict.reason);
+    if (reason !== null) {
+      if (isBlockReason(reason))
+        this.#set({ phase: "blocked", blocked: reason, file: { kind: "none" } });
+      else this.#set({ file: { kind: "refused", reason } });
+      return;
+    }
+    const downgrade = verdict.newer !== "newer";
+    this.#pkg = pkg;
+    this.#set({
+      file: {
+        kind: "ready",
+        local,
+        verdict,
+        size: pkg.length,
+        downgrade,
+        needsConfirm: downgrade || verdict.trust !== "signed",
+      },
+    });
+  }
+
+  /** Header, BEGIN, then credit-paced DATA. Needs a checked file. */
+  async upload(): Promise<void> {
+    const { phase, info, file } = this.#snap;
+    const link = this.#link;
+    const pkg = this.#pkg;
+    if (phase !== "connected" || info === null || link === null || pkg === null) return;
+    if (file.kind !== "ready") return;
+    const epoch = this.#epoch;
+    this.#sent = 0;
+    this.#acked = 0;
+    this.#total = pkg.length;
+    this.#session = null;
+    this.#staleSession = this.#lastSession;
+    this.#awaitingBegin = true;
+    this.#stopPump = false;
+    this.#set({
+      phase: "uploading",
+      ...NO_PROGRESS,
+      progress: { acked: 0, total: pkg.length, percent: 0 },
+      failure: null,
+      canCancel: false,
+      cancelling: false,
+      cancelFailed: false,
+    });
+    try {
+      // The header is sent again here: the T-Deck zeroes its buffer on link loss and on BEGIN.
+      for (const frame of headerPuts(pkg.subarray(0, HEADER_LEN), headerChunkFor(info.attMtu))) {
+        await link.writeCtrl(frame);
+      }
+      if (epoch !== this.#epoch) return;
+      await link.writeCtrl(encodeBegin(pkg.length));
+    } catch (e) {
+      this.#ctrlFailed(epoch, e);
+      return;
+    }
+    if (epoch !== this.#epoch || !this.#stillAwaitingBegin()) return;
+    this.#timer("begin", BEGIN_TIMEOUT_MS, () => {
+      if (this.#awaitingBegin) this.#failLocal("no_answer");
+    });
+  }
+
+  /** Cancel an upload in progress. Never available once the T-Deck waits for its owner. */
+  async cancel(): Promise<void> {
+    const p = this.#snap.phase;
+    const link = this.#link;
+    const session = this.#session;
+    if ((p !== "uploading" && p !== "verifying") || link === null || session === null) return;
+    if (this.#snap.cancelling) return;
+    this.#stopPump = true;
+    this.#set({ cancelling: true, cancelFailed: false, canCancel: false });
+    try {
+      await link.writeCtrl(encodeCancel(session));
+    } catch {
+      // The T-Deck refuses a CANCEL it cannot honour (for example once it has moved on to
+      // await_decision), and a dropped link is reported by its own handler.
+      if (this.#snap.phase === p) {
+        this.#stopPump = false;
+        this.#set({ cancelling: false, cancelFailed: true, canCancel: true });
+        void this.#pump();
+      }
+    }
+  }
+
+  /** Reconnect to the same T-Deck without the chooser. */
+  async reconnect(): Promise<void> {
+    const device = this.#device;
+    const before = this.#snap;
+    if (device === null || !["interrupted", "restarting", "installed"].includes(before.phase)) {
+      return;
+    }
+    const resumeUpload = before.phase === "interrupted" && before.interruptedUpload;
+    const r = await this.#bringUp(device, true);
+    if (r.ok === false) {
+      this.#set({ ...before, reconnectFailed: true });
+      return;
+    }
+    if (r.ok === true && resumeUpload) await this.upload();
+  }
+
+  /** Tear down: timers, listeners and the link. */
+  dispose(): void {
+    this.#epoch++;
+    for (const t of this.#timers.values()) clearTimeout(t);
+    this.#timers.clear();
+    this.#checkWaiter = null;
+    this.#dropLink();
+    this.#listeners.clear();
+  }
+
+  // ---- connecting ----
+
+  #canChoose(): boolean {
+    return [
+      "idle",
+      "connected",
+      "blocked",
+      "wrong_device",
+      "failed",
+      "installed",
+      "interrupted",
+      "restarting",
+    ].includes(this.#snap.phase);
+  }
+
+  async #bringUp(device: UpdateDevice, keepFile: boolean): Promise<BringUp> {
+    const epoch = ++this.#epoch;
+    this.#clearTimers();
+    this.#dropLink();
+    this.#awaitingBegin = false;
+    this.#session = null;
+    const name = cleanName(device.name);
+    const file = this.#snap.file;
+    const keep = keepFile && this.#pkg !== null && file.kind === "ready" ? file : null;
+    if (keep === null) this.#pkg = null;
+    this.#set({ ...FRESH, phase: "connecting", deviceName: name });
+
+    let link: Link;
+    try {
+      link = await device.connect();
+    } catch (e) {
+      if (epoch !== this.#epoch) return { ok: "stopped" };
+      if (e instanceof TransportError && e.kind === "no_service") {
+        this.#set({
+          ...FRESH,
+          phase: "wrong_device",
+          deviceName: name,
+          wrong: { kind: "no_service", detail: name },
+        });
+        return { ok: "stopped" };
+      }
+      return { ok: false, note: "connect_failed" };
+    }
+    if (epoch !== this.#epoch) {
+      link.close();
+      return { ok: "stopped" };
+    }
+    this.#link = link;
+    link.onDisconnect(() => {
+      this.#linkDown(epoch);
+    });
+
+    // Reading INFO is what makes the OS ask for the PIN: this is the "pairing" wait.
+    this.#set({ phase: "pairing" });
+    let info: Info;
+    try {
+      info = parseInfo(await link.readInfo());
+    } catch (e) {
+      if (epoch !== this.#epoch) return { ok: "stopped" };
+      this.#dropLink();
+      if (e instanceof UnsupportedProtoError) {
+        return this.#wrong(name, "proto", String(e.proto));
+      }
+      if (e instanceof ProtocolError) return this.#wrong(name, "bad_info", "");
+      return { ok: false, note: this.#pairNote() };
+    }
+    if (info.board !== TDECK_BOARD) {
+      this.#dropLink();
+      return this.#wrong(name, "board", info.board);
+    }
+
+    let baseline: StateStatus | null = null;
+    try {
+      await link.subscribe((bytes) => {
+        this.#onStatusBytes(epoch, bytes);
+      });
+      const first = await link.readStatus();
+      try {
+        const st = parseStatus(first);
+        if (st.kind === "state") baseline = st;
+      } catch {
+        // No usable baseline: every later STATE is judged on its own.
+      }
+    } catch {
+      if (epoch !== this.#epoch) return { ok: "stopped" };
+      this.#dropLink();
+      return { ok: false, note: this.#pairNote() };
+    }
+    if (epoch !== this.#epoch) return { ok: "stopped" };
+    this.#lastSession = baseline?.mine === true ? baseline.session : null;
+    this.#applyInfo(info, keep);
+    // A page that reconnects sees its own staged image and countdown.
+    if (baseline?.mine === true && this.#snap.phase === "connected") {
+      if (baseline.state === "await_decision" || baseline.state === "verifying") {
+        this.#session = baseline.session;
+        this.#total = baseline.total;
+        this.#applyDecisionState(baseline);
+      }
+    }
+    return { ok: true };
+  }
+
+  /** Read through a method: TypeScript cannot see that STATUS handlers flip this during an await. */
+  #stillAwaitingBegin(): boolean {
+    return this.#awaitingBegin;
+  }
+
+  #wrong(name: string, kind: WrongDeviceKind, detail: string): BringUp {
+    this.#set({
+      ...FRESH,
+      phase: "wrong_device",
+      deviceName: name,
+      wrong: { kind, detail: cleanName(detail) },
+    });
+    return { ok: "stopped" };
+  }
+
+  /** A failure while pairing or reading: from the user's side it is the same thing. */
+  #pairNote(): IdleNote {
+    return "pair_failed";
+  }
+
+  #applyInfo(info: Info, keep: Extract<FileView, { kind: "ready" }> | null = null): void {
+    const reason = blockerFor(info);
+    if (reason !== null) {
+      this.#set({
+        ...FRESH,
+        phase: "blocked",
+        deviceName: this.#snap.deviceName,
+        info,
+        blocked: reason,
+      });
+      return;
+    }
+    this.#set({
+      ...FRESH,
+      phase: "connected",
+      deviceName: this.#snap.deviceName,
+      info,
+      file: keep ?? { kind: "none" },
+    });
+  }
+
+  // ---- link events ----
+
+  #linkDown(epoch: number): void {
+    if (epoch !== this.#epoch) return;
+    this.#epoch++;
+    this.#link = null;
+    this.#stopPump = true;
+    this.#awaitingBegin = false;
+    this.#checkWaiter = null;
+    this.#clearTimers();
+    const s = this.#snap;
+    switch (s.phase) {
+      case "uploading":
+        this.#set({
+          phase: "interrupted",
+          interruptedAt: s.progress?.percent ?? 0,
+          interruptedUpload: true,
+          canCancel: false,
+          cancelling: false,
+          reconnectFailed: false,
+          ...NO_PROGRESS,
+        });
+        return;
+      case "verifying":
+      case "await_decision":
+        this.#set({
+          phase: "interrupted",
+          interruptedAt: 100,
+          interruptedUpload: false,
+          canCancel: false,
+          cancelling: false,
+          reconnectFailed: false,
+          ...NO_PROGRESS,
+        });
+        return;
+      case "installed":
+        this.#set({ closedAfterInstall: true });
+        return;
+      case "restarting":
+        this.#startRestartTimer();
+        return;
+      case "connected":
+      case "blocked":
+      case "pairing":
+      case "connecting":
+        this.#pkg = null;
+        this.#set({ ...FRESH, deviceName: s.deviceName, note: "link_lost" });
+        return;
+      default:
+        return;
+    }
+  }
+
+  #onStatusBytes(epoch: number, bytes: Uint8Array): void {
+    if (epoch !== this.#epoch) return;
+    let st: Status;
+    try {
+      st = parseStatus(bytes);
+    } catch {
+      // A malformed notification carries nothing we may act on. A device that keeps sending them
+      // during an upload trips the stall timer.
+      return;
+    }
+    if (st.kind === "check") {
+      this.#checkWaiter?.(st);
+      return;
+    }
+    this.#onState(st);
+  }
+
+  #onState(s: StateStatus): void {
+    const phase = this.#snap.phase;
+    const inSession = SESSION_PHASES.includes(phase);
+    const terminal = TERMINAL_PHASES.includes(phase);
+    if (!inSession && !terminal) return;
+
+    if (this.#awaitingBegin) {
+      if (s.refused) {
+        this.#beginRefused(s);
+        return;
+      }
+      // Redacted (not ours) or left over from the previous session: not the answer to our BEGIN.
+      if (!s.mine || s.session === this.#staleSession) return;
+      this.#session = s.session;
+      this.#awaitingBegin = false;
+      this.#clearTimer("begin");
+    } else if (terminal) {
+      // After the end, the only news is the restart notice for the same session.
+      if (s.mine && s.session === this.#session && s.state === "activated" && s.restarting) {
+        this.#enterRestarting();
+      }
+      return;
+    } else if (!s.mine) {
+      this.#failLocal("lost_session");
+      return;
+    } else if (s.session !== this.#session) {
+      return;
+    }
+
+    switch (s.state) {
+      case "checking":
+        this.#timer("stall", STALL_TIMEOUT_MS, () => {
+          this.#failLocal("stalled");
+        });
+        return;
+      case "receiving": {
+        if (phase !== "uploading") return;
+        this.#acked = Math.max(this.#acked, Math.min(s.acked, this.#total));
+        const total = this.#total;
+        this.#set({
+          progress: { acked: this.#acked, total, percent: percentOf(this.#acked, total) },
+          canCancel: !this.#snap.cancelling,
+        });
+        this.#timer("stall", STALL_TIMEOUT_MS, () => {
+          this.#failLocal("stalled");
+        });
+        void this.#pump();
+        return;
+      }
+      case "verifying":
+      case "await_decision":
+        this.#applyDecisionState(s);
+        return;
+      case "activated":
+        this.#finishSession();
+        this.#lastSession = this.#session;
+        if (s.restarting) this.#enterRestarting();
+        else
+          this.#set({
+            ...NO_PROGRESS,
+            phase: "installed",
+            installedVersion: this.#installedVersion(),
+            canCancel: false,
+          });
+        return;
+      case "failed": {
+        const reason = reasonName(s.reason) ?? "other";
+        this.#failReason(reason);
+        return;
+      }
+      case "idle":
+        this.#failLocal("lost_session");
+        return;
+    }
+  }
+
+  #applyDecisionState(s: StateStatus): void {
+    this.#stopPump = true;
+    this.#clearTimer("stall");
+    if (s.state === "verifying") {
+      this.#set({
+        phase: "verifying",
+        progress: { acked: this.#total, total: this.#total, percent: 100 },
+        canCancel: !this.#snap.cancelling,
+        custom: false,
+        leftS: null,
+        announcedLeftS: null,
+      });
+      return;
+    }
+    const entering = this.#snap.phase !== "await_decision";
+    if (entering) {
+      this.#announced30 = false;
+      this.#announced10 = false;
+    }
+    this.#set({
+      phase: "await_decision",
+      custom: s.custom,
+      canCancel: false,
+      cancelling: false,
+      cancelFailed: false,
+      progress: { acked: this.#total, total: this.#total, percent: 100 },
+      announcedLeftS: entering ? null : this.#snap.announcedLeftS,
+    });
+    this.#setLeft(s.leftS);
+    this.#startCountdown();
+  }
+
+  // ---- countdown ----
+
+  #setLeft(left: number | null): void {
+    let announced = this.#snap.announcedLeftS;
+    if (left !== null) {
+      if (left <= 10 && !this.#announced10) {
+        this.#announced10 = true;
+        this.#announced30 = true;
+        announced = 10;
+      } else if (left <= 30 && !this.#announced30) {
+        this.#announced30 = true;
+        announced = 30;
+      }
+    }
+    this.#set({ leftS: left, announcedLeftS: announced });
+  }
+
+  #startCountdown(): void {
+    this.#clearTimer("tick");
+    const tick = (): void => {
+      if (this.#snap.phase !== "await_decision") return;
+      const left = this.#snap.leftS;
+      if (left !== null && left > 0) this.#setLeft(left - 1);
+      this.#timer("tick", 1000, tick);
+    };
+    this.#timer("tick", 1000, tick);
+  }
+
+  // ---- the DATA pump ----
+
+  async #pump(): Promise<void> {
+    const link = this.#link;
+    const info = this.#snap.info;
+    const pkg = this.#pkg;
+    if (this.#pumping || link === null || info === null || pkg === null) return;
+    if (this.#snap.phase !== "uploading" || this.#session === null) return;
+    const epoch = this.#epoch;
+    this.#pumping = true;
+    try {
+      while (!this.#stopPump && this.#sent < this.#total) {
+        const chunk = Math.min(info.maxChunk, maxChunkFor(info.attMtu));
+        const len = Math.min(chunk, this.#total - this.#sent);
+        // Credit: what is in the T-Deck's ring is what was sent and not yet acknowledged.
+        if (this.#sent - this.#acked + len > info.window) break;
+        const frame = encodeData(this.#sent, pkg.subarray(this.#sent, this.#sent + len), chunk);
+        await link.writeData(frame);
+        if (epoch !== this.#epoch) return;
+        this.#sent += len;
+      }
+    } catch (e) {
+      if (epoch === this.#epoch) this.#ctrlFailed(epoch, e);
+    } finally {
+      this.#pumping = false;
+    }
+  }
+
+  // ---- ends ----
+
+  #ctrlFailed(epoch: number, e: unknown): void {
+    if (epoch !== this.#epoch) return;
+    if (e instanceof TransportError && e.kind === "disconnected") return; // the link handler speaks
+    this.#failLocal("write_failed");
+  }
+
+  #beginRefused(s: StateStatus): void {
+    this.#awaitingBegin = false;
+    this.#clearTimer("begin");
+    const code = reasonName(s.reason);
+    if (code !== null) {
+      this.#failReason(code);
+      return;
+    }
+    // A refusal that came back redacted: INFO says what a BEGIN would get now.
+    const link = this.#link;
+    const epoch = this.#epoch;
+    if (link === null) return;
+    void link
+      .readInfo()
+      .then((b) => parseInfo(b))
+      .then(
+        (info) => reasonName(info.refuse) ?? "other",
+        () => "other" as const,
+      )
+      .then((reason) => {
+        if (epoch === this.#epoch) this.#failReason(reason);
+      });
+  }
+
+  #failReason(reason: ReasonName): void {
+    this.#finishSession();
+    this.#lastSession = this.#session ?? this.#lastSession;
+    if (isBlockReason(reason) && this.#snap.info !== null) {
+      this.#set({
+        ...NO_PROGRESS,
+        phase: "blocked",
+        blocked: reason,
+        file: { kind: "none" },
+        canCancel: false,
+        cancelling: false,
+      });
+      return;
+    }
+    this.#set({
+      ...NO_PROGRESS,
+      phase: "failed",
+      failure: { kind: "reason", reason },
+      canCancel: false,
+      cancelling: false,
+    });
+  }
+
+  #failLocal(local: LocalFailure): void {
+    this.#finishSession();
+    this.#set({
+      ...NO_PROGRESS,
+      phase: "failed",
+      failure: { kind: "local", local },
+      canCancel: false,
+      cancelling: false,
+    });
+  }
+
+  #finishSession(): void {
+    this.#stopPump = true;
+    this.#awaitingBegin = false;
+    this.#pkg = null;
+    this.#clearTimer("begin");
+    this.#clearTimer("stall");
+    this.#clearTimer("tick");
+  }
+
+  #installedVersion(): string {
+    const f = this.#snap.file;
+    return f.kind === "ready" ? f.verdict.version : "";
+  }
+
+  #enterRestarting(): void {
+    this.#finishSession();
+    this.#set({
+      ...NO_PROGRESS,
+      phase: "restarting",
+      installedVersion: this.#installedVersion(),
+      canReconnect: false,
+    });
+    this.#startRestartTimer();
+  }
+
+  #startRestartTimer(): void {
+    this.#timer("restart", RESTART_WAIT_MS, () => {
+      this.#set({ canReconnect: true });
+    });
+  }
+
+  // ---- plumbing ----
+
+  #expectCheck(ms: number): Promise<CheckStatus> {
+    return new Promise<CheckStatus>((resolve, reject) => {
+      const t = setTimeout(() => {
+        this.#checkWaiter = null;
+        reject(new Error("no answer to CHECK"));
+      }, ms);
+      this.#checkWaiter = (c) => {
+        clearTimeout(t);
+        this.#checkWaiter = null;
+        resolve(c);
+      };
+    });
+  }
+
+  #timer(name: string, ms: number, fn: () => void): void {
+    this.#clearTimer(name);
+    this.#timers.set(
+      name,
+      setTimeout(() => {
+        this.#timers.delete(name);
+        fn();
+      }, ms),
+    );
+  }
+
+  #clearTimer(name: string): void {
+    const t = this.#timers.get(name);
+    if (t !== undefined) clearTimeout(t);
+    this.#timers.delete(name);
+  }
+
+  #clearTimers(): void {
+    for (const t of this.#timers.values()) clearTimeout(t);
+    this.#timers.clear();
+  }
+
+  #dropLink(): void {
+    const link = this.#link;
+    this.#link = null;
+    link?.close();
+  }
+
+  #set(patch: Partial<Snapshot>): void {
+    this.#snap = { ...this.#snap, ...patch };
+    for (const fn of [...this.#listeners]) fn(this.#snap);
+  }
+}
