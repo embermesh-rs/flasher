@@ -62,6 +62,16 @@ export interface OtaInfo {
     bodyLen: number;
 }
 
+export interface OtaInspect {
+    board: string;
+    role: string;
+    version: string;
+    bodyOffset: 160;
+    bodyLen: number;
+    sha256: string;
+    unsigned: boolean;
+}
+
 export interface BootInfo {
     version: string;
     model: string;
@@ -183,6 +193,15 @@ export function checkForeign(board: string, image: Uint8Array, espTable?: Uint8A
 export function classifyApp(board: string, app: Uint8Array): "embermesh" | "maint" | "wipe" | "foreign" | "blank";
 
 /**
+ * Opens a T-Deck backup file (age v1, one scrypt passphrase stanza, work factor up to 2^18)
+ * and returns its payload (JSON Lines). The passphrase is taken by value and zeroed, and so
+ * is the plaintext once copied out; the returned array is the caller's to drop.
+ * Throws `E_AGE_FORMAT`, `E_AGE_WORK_FACTOR`, `E_AGE_BAD_PASSPHRASE`, `E_AGE_CORRUPT` or
+ * `E_NO_MEMORY`.
+ */
+export function decryptBackup(file: Uint8Array, passphrase: string): Uint8Array;
+
+/**
  * The 48 bytes of an envelope header (also the AAD of the encryption) for `p`.
  */
 export function envelopeHeader(p: EnvelopeParams): Uint8Array;
@@ -203,6 +222,12 @@ export function espReleaseLayout(board: string, merged: Uint8Array): EspReleaseL
  * Whether an ESP32-S3 partition table (0x1000 bytes at 0x8000) is EmberMesh's own for the board.
  */
 export function espTableKind(board: string, table: Uint8Array): TableKind;
+
+/**
+ * Checks an ESP32-S3 OTA package for `board` and `role` (the xtask role name) without its
+ * signature, which the device checks itself: for a page that sends a local file to a device.
+ */
+export function inspectOta(pkg: Uint8Array, board: string, role: string): OtaInspect;
 
 /**
  * Checks the payload of a maint INFO reply against the board's layout. If `expectDevice` is
@@ -296,10 +321,12 @@ export interface InitOutput {
     readonly checkBootInfo: (a: number, b: number, c: any) => [number, number, number, number];
     readonly checkForeign: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly classifyApp: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly decryptBackup: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly envelopeHeader: (a: any) => [number, number, number, number];
     readonly envelopeParse: (a: number, b: number) => [number, number, number];
     readonly espReleaseLayout: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly espTableKind: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly inspectOta: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly maintCheckInfo: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly maintEncode: (a: any, b: any, c: number, d: number) => [number, number, number, number];
     readonly maintReadArgs: (a: any, b: any, c: any) => [number, number, number, number];
