@@ -90,6 +90,13 @@ export const BOARD_UI: Readonly<Record<string, BoardUi>> = {
     chipLabel: "ESP32-S3",
     usb: usb("rak3112"),
   },
+  "lilygo-tdeck": {
+    name: "LilyGo T-Deck",
+    maker: "LilyGo",
+    chip: "ESP32-S3",
+    chipLabel: "ESP32-S3",
+    usb: usb("lilygo-tdeck"),
+  },
 };
 
 /** Display data of a board, or null for a name this table does not know. */

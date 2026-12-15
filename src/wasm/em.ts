@@ -12,9 +12,7 @@ export type * from "./types";
 export type { InspectOta, OtaInspected } from "./ota-inspect";
 
 // Compile-time check that the vendored build still has the API this site declares.
-// `inspectOta` is declared in types.ts but the vendored build does not export it yet (see
-// ./ota-inspect.ts), so it is left out of this check until em-web is re-vendored.
-const api: Omit<typeof Api, "inspectOta"> = raw;
+const api: typeof Api = raw;
 
 export const {
   boards,
@@ -45,8 +43,7 @@ export const {
 } = api;
 
 /**
- * `inspectOta` (design I6). The vendored em-web does not export it yet; see ./ota-inspect.ts for
- * how this is swapped for the real one.
+ * `inspectOta` (design I6): the vendored em-web's, with its result checked by ./ota-inspect.ts.
  */
 export const inspectOta = makeInspectOta(raw);
 
