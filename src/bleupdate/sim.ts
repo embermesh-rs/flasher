@@ -49,7 +49,7 @@ export const HEALTHY_INFO: SimInfo = {
   unconfirmedS: 0,
   board: "lilygo-tdeck",
   role: "companion",
-  version: "v1.19.0.1",
+  version: "1.19.0.2",
   pubkey: Uint8Array.from({ length: 32 }, (_, i) => i + 1),
 };
 
@@ -254,6 +254,7 @@ export class SimDevice implements UpdateDevice {
   #acked = 0;
   #total = 0;
   #custom = false;
+  #draining = false;
   #timers: ReturnType<typeof setTimeout>[] = [];
 
   constructor(opts: SimOptions = {}) {
@@ -376,7 +377,10 @@ export class SimDevice implements UpdateDevice {
 
   /** The device flashes 2 KiB per step out of its ring and acknowledges it. */
   #drain(): void {
+    if (this.#draining) return; // one flash loop, so the pace does not grow with the frame count
+    this.#draining = true;
     this.#later(() => {
+      this.#draining = false;
       if (this.#acked >= this.#received) return; // nothing to flash yet, or all of it is done
       this.#acked = Math.min(this.#received, this.#acked + 2048);
       this.push({
