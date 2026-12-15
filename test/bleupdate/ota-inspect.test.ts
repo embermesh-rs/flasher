@@ -22,9 +22,8 @@ describe("makeInspectOta", () => {
     );
   });
 
-  it("(until em-web is re-vendored) the vendored module has no inspectOta", () => {
-    // When this fails, em-web now exports inspectOta: delete the adapter's fallback and this test.
-    expect("inspectOta" in vendored).toBe(false);
+  it("the vendored module exports inspectOta (em-web v1.19.0.1-rc.5 and later)", () => {
+    expect(typeof (vendored as Record<string, unknown>).inspectOta).toBe("function");
   });
 
   it("calls the module's function and returns its result", () => {

@@ -105,6 +105,7 @@ const ESP = [f(USB_IDS.esp32s3UsbJtag)];
 export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
   "xiao-esp32s3": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
   rak3112: { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
+  "lilygo-tdeck": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
   "xiao-nrf52840": {
     app: NRF_APP,
     bootloader: [f(USB_IDS.xiaoBootloader), f(USB_IDS.xiaoSenseBootloader)],

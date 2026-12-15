@@ -1,13 +1,7 @@
 // `inspectOta` (phase5-design.md, I6): check an OTA package's structure, size, app prefix and
-// hash, the way the device will, without verifying the signature. It is not in the vendored
-// em-web yet. This adapter is the one place that knows that:
-//
-//   - when the vendored wasm exports `inspectOta`, it is used (and its result is normalised);
-//   - until then, calling it throws `E_OTA_UNAVAILABLE`, and the update page says so.
-//
-// To swap in the real one, re-vendor em-web (docs/maintaining.md, "Update em-web"). Nothing here
-// needs to change; once `src/wasm/types.ts` declares `inspectOta`, this file can be deleted and
-// `export const { inspectOta } = api` added to `src/wasm/em.ts`.
+// hash, the way the device will, without verifying the signature. The vendored em-web exports it
+// from v1.19.0.1-rc.5 on; this adapter checks the shape of what the wasm returns, and throws
+// `E_OTA_UNAVAILABLE` for a module without it (a build vendored from an older em-web).
 import type { EmError, OtaInspect } from "./types";
 
 export type OtaInspected = OtaInspect;

@@ -5,12 +5,14 @@ import type { ManifestFile } from "./types";
 
 /**
  * Boards em-web knows that the site never lists, whatever the manifest holds (the RAK3112 and
- * RAK4631 are dev and test boards, never released). The ABLabs LR2021
+ * RAK4631 are dev and test boards, never released, and so is the T-Deck while its display UI is a
+ * prototype: the release workflow refuses `lilygo_tdeck_*` images). The ABLabs LR2021
  * carrier has no flash-map layout entry yet, so it stays out even though its chip has a driver.
  */
 export const HIDDEN_BOARDS: readonly string[] = [
   "rak3112",
   "rak4631",
+  "lilygo-tdeck",
   "ablabs-xiao-nrf54l15-lr2021",
 ];
 
