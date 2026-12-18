@@ -40,23 +40,30 @@ describe("boards-ui parity with em-web", () => {
 });
 
 describe("policy", () => {
-  it("hides rak3112, the T-Deck and the ABLabs carrier, lists the XIAO nRF54L15", () => {
-    const names = listedBoards(emBoards()).map((b) => b.name);
-    expect(names).not.toContain("rak3112");
-    expect(names).not.toContain("rak4631");
-    expect(names).not.toContain("lilygo-tdeck");
+  it("lists the untested boards from em-web's status, hides the unreleased ABLabs carrier", () => {
+    const boards = emBoards();
+    const names = listedBoards(boards).map((b) => b.name);
     expect(names).not.toContain("ablabs-xiao-nrf54l15-lr2021");
     expect(names.sort()).toEqual(
       [
         "heltec-t1",
         "heltec-t096",
         "lilygo-techo",
+        "lilygo-tdeck",
+        "rak3112",
         "rak3401-1w",
+        "rak4631",
         "xiao-esp32s3",
         "xiao-nrf52840",
         "xiao-nrf54l15",
       ].sort(),
     );
+    const status = (n: string) => boards.find((b) => b.name === n)?.status;
+    expect(status("rak3112")).toBe("untested");
+    expect(status("rak4631")).toBe("untested");
+    expect(status("lilygo-tdeck")).toBe("untested");
+    expect(status("ablabs-xiao-nrf54l15-lr2021")).toBe("unreleased");
+    // The fallback for an em-web without a status field.
     expect(HIDDEN_BOARDS).toEqual([
       "rak3112",
       "rak4631",
@@ -99,7 +106,7 @@ describe("policy", () => {
 describe("boards", () => {
   it("builds the listed boards with no roles before a release is loaded", () => {
     const ui = buildBoards(emBoards());
-    expect(ui).toHaveLength(7);
+    expect(ui).toHaveLength(10);
     for (const b of ui) {
       expect(b.roles).toEqual([]);
       expect(b.regions.length).toBeGreaterThan(1);
