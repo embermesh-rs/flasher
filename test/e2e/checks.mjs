@@ -205,8 +205,8 @@ await check("plain backup dialog: Cancel is focused first (safe default)", async
   assert((await p.evaluate(() => document.activeElement?.textContent)) === "Cancel", "Cancel not focused");
 });
 
-// NOT RUN: this checkout has no firmware mirror (src/generated/releases.ts is the empty
-// placeholder), so the OTAFIX pin, power warning and "start fresh needs a backup" path cannot be
+// NOT RUN: this checkout has no firmware mirror (no /firmware/* proxy is
+// running, so the release list is unavailable), so the OTAFIX pin, power warning and "start fresh needs a backup" path cannot be
 // reached: the Go button stays disabled with "No OTAFIX package for this board in this release".
 console.log("SKIP OTAFIX installed-vs-pinned / power warning / start-fresh-needs-backup (needs a signed release)");
 
@@ -270,7 +270,7 @@ await check("run: progress advances, Stop is honoured, final state announced", a
 await check("no firmware for the board: one explanation, no duplicate disabled-button text", async () => {
   const p = await fresh(); await gotoDefault(p); await pickBoard(p, BOARD.esp32s3); await openTab(p, "install");
   const text = await p.locator("#tabpanel").innerText();
-  assert(/No firmware/.test(text), "no explanation");
+  assert(/No release|No firmware/.test(text), "no explanation");
   assert(!/No release for this board yet/.test(text), "old duplicated wording");
   const go = p.locator("[data-key=go]");
   assert((await go.innerText()) === "Install" && (await go.isDisabled()), "button");

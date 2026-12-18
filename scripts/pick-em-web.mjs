@@ -17,7 +17,12 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { resolveKeys } from "./lib/keys.mjs";
 import { assertTag, githubSource, loadVerifiedTag } from "./lib/release.mjs";
-import { eligibleReleases, listGithubReleases, parseList } from "./update-firmware-list.mjs";
+import {
+  eligibleReleases,
+  listGithubReleases,
+  parseFirmwareConfig,
+  releaseRefusal,
+} from "./lib/releases-list.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -85,10 +90,10 @@ async function main() {
   if (requested !== undefined && requested !== "") {
     candidates = [requested];
   } else {
-    const list = parseList(await readFile(path.join(root, "firmware.json"), "utf8"));
+    const list = parseFirmwareConfig(await readFile(path.join(root, "firmware.json"), "utf8"));
     const releases = await listGithubReleases({ repo, ...tokenOpt });
     candidates = eligibleReleases(releases)
-      .filter((c) => c.hasTools && !list.exclude.includes(c.tag))
+      .filter((c) => c.hasTools && releaseRefusal(c.tag, list) === null)
       .map((c) => c.tag);
   }
   const keys = await resolveKeys(root, {}, "pick-em-web");

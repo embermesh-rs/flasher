@@ -20,6 +20,11 @@ export interface BackupFile {
   addr: number;
   size: number;
 }
+/**
+ * How far a board has come, as em-web reports it: "released" is proven on hardware, "untested"
+ * ships but has not been proven on real hardware, "unreleased" is never shipped.
+ */
+export type BoardReleaseStatus = "released" | "untested" | "unreleased";
 export interface BoardInfo {
   name: string;
   alias: string;
@@ -29,6 +34,8 @@ export interface BoardInfo {
   data: Region[];
   ext: Region | null;
   backupFiles: BackupFile[];
+  /** Absent in an em-web that predates it: policy then falls back to HIDDEN_BOARDS. */
+  status?: BoardReleaseStatus;
 }
 export declare function boards(): BoardInfo[];
 

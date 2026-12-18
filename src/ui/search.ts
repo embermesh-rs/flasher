@@ -4,6 +4,8 @@ export interface Searchable {
   name: string;
   maker: string;
   chip: string;
+  /** "untested" boards list after the others within their chip group. */
+  status?: string;
 }
 
 /** Chips in the order the picker groups them. Unknown chips sort last. */
@@ -14,10 +16,14 @@ function chipRank(chip: string): number {
   return i === -1 ? CHIP_ORDER.length : i;
 }
 
+function untestedRank(b: Searchable): number {
+  return b.status === "untested" ? 1 : 0;
+}
+
 /**
  * Every whitespace-separated term of `query` must appear (case-insensitive) in the board's name,
- * maker, chip or tag. An empty query lists all boards. Results are grouped by chip, keeping the
- * input order inside a group.
+ * maker, chip or tag. An empty query lists all boards. Results are grouped by chip; inside a group
+ * the tested boards come first, then the untested, each in alphabetical order by name.
  */
 export function searchBoards<T extends Searchable>(
   boards: readonly T[],
@@ -31,7 +37,13 @@ export function searchBoards<T extends Searchable>(
   });
   return hits
     .map((b, i) => ({ b, i }))
-    .sort((x, y) => chipRank(x.b.chip) - chipRank(y.b.chip) || x.i - y.i)
+    .sort(
+      (x, y) =>
+        chipRank(x.b.chip) - chipRank(y.b.chip) ||
+        untestedRank(x.b) - untestedRank(y.b) ||
+        x.b.name.localeCompare(y.b.name, "en") ||
+        x.i - y.i,
+    )
     .map((e) => e.b);
 }
 

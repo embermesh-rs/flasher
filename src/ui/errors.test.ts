@@ -3,6 +3,8 @@ import { BackupError } from "../backup/envelope";
 import { DriverUnavailableError } from "../drivers";
 import { DeviceError } from "../drivers/types";
 import { OpError } from "../ops/common";
+import { ManifestError } from "../catalog/manifest";
+import { ReleaseListError } from "../catalog/releases";
 import { FsaError } from "../transport/fsa";
 import { describeError, journalNotice, plain, STATE_ADVICE } from "./errors";
 import { UserCancelledError } from "./userport";
@@ -22,6 +24,20 @@ describe("describeError", () => {
     expect(d.code).toBe("ESP_IDENTIFY_FAILED");
     expect(plain("Not applied. (E_BOOTLOADER)")).toBe("Not applied.");
     expect(plain("Bootloader check: E_BOOT_INFO: bad file.")).toBe("Bootloader check: bad file.");
+  });
+  it("gives the release list and tools bundle codes a message for the user", () => {
+    for (const code of ["E_RELEASES_FETCH", "E_RELEASES_FORMAT"] as const) {
+      const d = describeError(new ReleaseListError(code, "internal detail"));
+      expect(d).toMatchObject({ kind: "failed", code });
+      expect(d.text).toContain("releases");
+      expect(d.text).not.toMatch(/E_|internal/);
+    }
+    for (const code of ["E_TOOLS_FETCH", "E_TOOLS_FORMAT"] as const) {
+      const d = describeError(new ManifestError(code, "internal detail"));
+      expect(d).toMatchObject({ kind: "failed", code });
+      expect(d.text).toContain("tools bundle");
+      expect(d.text).not.toMatch(/E_|internal/);
+    }
   });
   it("treats cancels as not failures and Stop as stopped", () => {
     expect(describeError(new OpError("E_CANCELLED", "Cancelled.")).kind).toBe("cancelled");

@@ -1,8 +1,8 @@
 name: em-web-update
 # Re-vendors vendor/em-web/ from the signed EmberMesh release and opens a pull request for review.
 # It never commits to main and never merges: the wasm the site runs stays a reviewed diff.
-# Same triggers as firmware-update (the `embermesh-release` dispatch is only a fast start; its
-# payload is never read, and the hourly poll is the safety net).
+# The `embermesh-release` dispatch is only a fast start; its payload is never read, and the hourly
+# poll is the safety net.
 #
 # Three jobs, each with only the access it needs:
 #   update  (contents: read)  picks the newest release whose signed manifest has an em-web entry,

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { installFakeDom, type FakeElement } from "../../test/ui/fake-dom";
+import { ManifestError } from "../catalog/manifest";
+import { flush, installFakeDom, type FakeElement } from "../../test/ui/fake-dom";
 import { renderActionPanel, type ActionDeps } from "./action-panel";
 import { initialState, type UiBoard, type UiState } from "./state";
 
@@ -29,7 +30,12 @@ const BOARD: UiBoard = {
   otafixImage: null,
 };
 
-function render(patch: Partial<UiState>, hasBackup = false, board: UiBoard = BOARD): FakeElement {
+function render(
+  patch: Partial<UiState>,
+  hasBackup = false,
+  board: UiBoard = BOARD,
+  over: Partial<ActionDeps> = {},
+): FakeElement {
   installFakeDom({});
   const state = { ...initialState(BOARD.id), ...patch };
   const deps: ActionDeps = {
@@ -41,12 +47,16 @@ function render(patch: Partial<UiState>, hasBackup = false, board: UiBoard = BOA
     hasBackup: () => hasBackup,
     demo: false,
     releaseTag: () => null,
+    untestedAcked: () => false,
+    setUntestedAck: () => undefined,
+    downloadVerified: () => Promise.resolve(),
     loadSampleBackup: () => undefined,
     chooseBackup: () => undefined,
     dropBackup: () => undefined,
     checkBackup: () => undefined,
     chooseLocal: () => undefined,
     copy: () => Promise.resolve(true),
+    ...over,
   };
   const host = document.createElement("section") as unknown as FakeElement;
   renderActionPanel(host as unknown as HTMLElement, board, deps);
@@ -141,5 +151,164 @@ describe("action panel", () => {
     expect(input?.attrs.get("type")).toBe("text");
     expect(input?.attrs.get("autocomplete")).toBe("off");
     expect(host.all().some((e) => e.tagName === "FORM")).toBe(false);
+  });
+
+  describe("wipe UF2 download", () => {
+    const WIPE_BOARD: UiBoard = {
+      ...BOARD,
+      chip: "nRF52840",
+      otafix: "stock",
+      tabs: ["install", "bootloader"],
+      wipeUf2: "tools/xiao_nrf52840_WIPE-identity-and-contacts.uf2",
+    };
+    const wipeButton = (host: FakeElement): FakeElement | undefined =>
+      host.all().find((e) => e.attrs.get("data-key") === "wipe-uf2");
+
+    it("is a button that downloads through the verified path, not a link to /firmware", () => {
+      const calls: string[][] = [];
+      const host = render({ tab: "bootloader" }, false, WIPE_BOARD, {
+        releaseTag: () => "v1.0.0.1",
+        downloadVerified: (path, name) => {
+          calls.push([path, name]);
+          return Promise.resolve();
+        },
+      });
+      const b = wipeButton(host);
+      expect(b?.tagName).toBe("BUTTON");
+      expect(b?.textContent).toBe("Download xiao_nrf52840_WIPE-identity-and-contacts.uf2");
+      expect(host.all().some((e) => e.tagName === "A" && e.attrs.has("href"))).toBe(false);
+      b?.click();
+      expect(calls).toEqual([
+        [
+          "tools/xiao_nrf52840_WIPE-identity-and-contacts.uf2",
+          "xiao_nrf52840_WIPE-identity-and-contacts.uf2",
+        ],
+      ]);
+    });
+
+    it("shows why nothing was saved when the file does not verify, and can be tried again", async () => {
+      const host = render({ tab: "bootloader" }, false, WIPE_BOARD, {
+        releaseTag: () => "v1.0.0.1",
+        downloadVerified: () =>
+          Promise.reject(new ManifestError("E_FILE_HASH", "x does not match its SHA-256")),
+      });
+      const b = wipeButton(host);
+      b?.click();
+      expect(b?.disabled).toBe(true);
+      await flush();
+      expect(b?.disabled).toBe(false);
+      expect(host.textContent).toContain("Not saved:");
+      expect(host.textContent).toContain("does not match its SHA-256");
+    });
+  });
+
+  describe("untested board install", () => {
+    const UNTESTED: UiBoard = { ...BOARD, status: "untested", roles: ["companion"] };
+    const byKey = (host: FakeElement, key: string): FakeElement | undefined =>
+      host.all().find((e) => e.attrs.get("data-key") === key);
+    const ids = (host: FakeElement, id: string): FakeElement | undefined =>
+      host.all().find((e) => e.attrs.get("id") === id);
+
+    it("shows a real checkbox with a visible label and helper, and an aria-disabled Install", () => {
+      const host = render({ tab: "install" }, true, UNTESTED);
+      const box = byKey(host, "untested-ack");
+      expect(box?.tagName).toBe("INPUT");
+      expect(box?.attrs.get("type")).toBe("checkbox");
+      expect(box?.attrs.has("checked")).toBe(false);
+      expect(host.byText("LABEL", "I understand this may have bugs.")?.attrs.get("for")).toBe(
+        "untested-ack",
+      );
+      expect(host.textContent).toContain("You can still back up and restore this node as usual.");
+      const go = byKey(host, "go");
+      expect(go?.attrs.get("aria-disabled")).toBe("true");
+      // Still focusable: aria-disabled, not disabled.
+      expect(go?.disabled).toBe(false);
+      expect(go?.attrs.get("aria-describedby")).toContain("ack-why");
+      expect(ids(host, "ack-why")?.textContent).toBe("Tick the box above to install");
+    });
+
+    it("activating Install unticked starts nothing, moves focus to the box and announces why", () => {
+      vi.useFakeTimers();
+      try {
+        let started = 0;
+        const host = render({ tab: "install" }, true, UNTESTED, {
+          start: () => {
+            started++;
+          },
+        });
+        byKey(host, "go")?.click();
+        expect(started).toBe(0);
+        expect((document as unknown as { activeElement: FakeElement }).activeElement).toBe(
+          byKey(host, "untested-ack"),
+        );
+        const live = ids(host, "ack-live");
+        expect(live?.attrs.get("role")).toBe("status");
+        vi.advanceTimersByTime(100);
+        expect(live?.textContent).toBe("Tick the box above to install");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("ticking remembers the acknowledgement for that board", () => {
+      const calls: [string, boolean][] = [];
+      const host = render({ tab: "install" }, true, UNTESTED, {
+        setUntestedAck: (id, on) => {
+          calls.push([id, on]);
+        },
+      });
+      const box = byKey(host, "untested-ack");
+      (box as unknown as { checked: boolean }).checked = true;
+      box?.dispatch("change");
+      expect(calls).toEqual([[UNTESTED.id, true]]);
+    });
+
+    it("Clear moves focus to the acknowledgement box", () => {
+      const host = render({ tab: "install" }, true, UNTESTED, { untestedAcked: () => true });
+      byKey(host, "untested-ack-clear")?.click();
+      expect((document as unknown as { activeElement: FakeElement }).activeElement).toBe(
+        byKey(host, "untested-ack"),
+      );
+    });
+
+    it("with the acknowledgement stored: pre-ticked, Install live, and a Clear button", () => {
+      const calls: [string, boolean][] = [];
+      let started = 0;
+      const host = render({ tab: "install" }, true, UNTESTED, {
+        untestedAcked: () => true,
+        setUntestedAck: (id, on) => {
+          calls.push([id, on]);
+        },
+        start: () => {
+          started++;
+        },
+      });
+      expect(byKey(host, "untested-ack")?.attrs.has("checked")).toBe(true);
+      expect(host.textContent).toContain(
+        `You acknowledged this for ${UNTESTED.name} on this browser`,
+      );
+      const go = byKey(host, "go");
+      expect(go?.attrs.has("aria-disabled")).toBe(false);
+      expect(ids(host, "ack-why")).toBeUndefined();
+      go?.click();
+      expect(started).toBe(1);
+      byKey(host, "untested-ack-clear")?.click();
+      expect(calls).toEqual([[UNTESTED.id, false]]);
+    });
+
+    it("asks nothing of a tested board or a local file", () => {
+      expect(byKey(render({ tab: "install" }, true, BOARD), "untested-ack")).toBeUndefined();
+      expect(
+        byKey(render({ tab: "install", src: "local" }, true, UNTESTED), "untested-ack"),
+      ).toBeUndefined();
+    });
+
+    it("never gates backup or restore", () => {
+      for (const tab of ["backup", "restore"] as const) {
+        const host = render({ tab }, true, UNTESTED);
+        expect(byKey(host, "untested-ack")).toBeUndefined();
+        expect(byKey(host, "go")?.attrs.has("aria-disabled")).toBe(false);
+      }
+    });
   });
 });

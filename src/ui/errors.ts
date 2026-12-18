@@ -1,6 +1,7 @@
 // Human messages for what a run, a connect or a file read can throw.
 import { BackupError } from "../backup/envelope";
 import { ManifestError } from "../catalog/manifest";
+import { ReleaseListError } from "../catalog/releases";
 import { DriverUnavailableError } from "../drivers";
 import { DeviceError, type DeviceState } from "../drivers/types";
 import { WAITING_IN_BOOTLOADER, bluetoothDfuText, doublePressText } from "../drivers/nrf52/hints";
@@ -89,6 +90,34 @@ export function describeError(e: unknown, advise = false): Described {
     if (e.code === "E_KDF_DECLINED") return { kind: "cancelled", text: "Cancelled.", code: e.code };
     const hint = e.code === "E_DECRYPT" ? " Check the passphrase, or the file may be damaged." : "";
     return { kind: "failed", text: plain(`${e.message}${hint}`), code: e.code };
+  }
+  if (e instanceof ReleaseListError) {
+    const text =
+      e.code === "E_RELEASES_FETCH"
+        ? "The list of releases could not be loaded. Check your connection and try again. You can still install a file from your computer."
+        : "The list of releases from this site was not understood. Try again later. You can still install a file from your computer.";
+    return { kind: "failed", text, code: e.code };
+  }
+  if (e instanceof ManifestError && (e.code === "E_TOOLS_FETCH" || e.code === "E_TOOLS_FORMAT")) {
+    const text =
+      e.code === "E_TOOLS_FETCH"
+        ? "The release's tools bundle could not be downloaded. Check your connection and try again."
+        : "The release's tools bundle is damaged or does not hold this file, so it was not used. Nothing was written to the node.";
+    return { kind: "failed", text, code: e.code };
+  }
+  if (e instanceof ManifestError && e.code === "E_RELEASE_TOO_OLD") {
+    return {
+      kind: "failed",
+      text: "This release is older than the oldest this site allows, so it was not used. Choose a newer release.",
+      code: e.code,
+    };
+  }
+  if (e instanceof ManifestError && e.code === "E_RELEASE_EXCLUDED") {
+    return {
+      kind: "failed",
+      text: "This release has been withdrawn, so it was not used. Choose another release.",
+      code: e.code,
+    };
   }
   if (e instanceof FsaError || e instanceof ManifestError) {
     return { kind: "failed", text: plain(e.message), code: e.code };

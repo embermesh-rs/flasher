@@ -7,7 +7,8 @@ export type TabId = "install" | "backup" | "restore" | "erase" | "bootloader" | 
 export type RoleId = "companion" | "repeater" | "room_server" | "sensor" | "kiss" | "observer";
 export type RegionKind = "sys" | "app" | "data" | "boot" | "free";
 export type Op = "read" | "write" | "erase";
-export type BoardStatus = "ok" | "dev" | "soon" | "experimental";
+/** "untested": ships, but is not yet proven on real hardware (the picker and panels say so). */
+export type BoardStatus = "ok" | "untested" | "soon" | "experimental";
 
 /** What a region is for. The lit-region rules key on this, never on the display name. */
 export type RegionId = "sys" | "app" | "bonds" | "lfs" | "boot" | "free" | "ext";
@@ -130,6 +131,8 @@ export interface UiState {
   bkError: string | null;
   /** Erase: also offer to save the safety backup as an encrypted file. */
   saveSafety: boolean;
+  /** Why the wipe tool could not be saved ("Not saved: ..."); kept here so a re-render keeps it. */
+  wipeNote: string | null;
   /**
    * Install: "This is a new node: install without a backup". Null until the user touches it; then
    * it follows the node (ticked for a node with no firmware).
@@ -161,6 +164,7 @@ export function initialState(boardId: string | null): UiState {
     rpass: "",
     bkError: null,
     saveSafety: false,
+    wipeNote: null,
     newNode: null,
   };
 }

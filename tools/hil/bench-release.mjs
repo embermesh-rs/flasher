@@ -5,10 +5,12 @@
 // src/catalog/manifest.ts can make, from a manifest signed by a pinned key. The bench therefore
 // signs a manifest with a key made for this run and, in the SSR loader of this process only,
 // pins that key in place of the site's (a Vite transform of src/config/keys.ts; the file on disk
-// and the site build are untouched). fetch() is answered from memory for /firmware/bench/.
+// and the site build are untouched). fetch() is answered from memory for /firmware/bench/. tools/ files are served inside a
+// tools bundle (embermesh-tools-bench.tar.gz), as a real release publishes them.
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { tarGzOf } from "../../scripts/lib/tar.mjs";
 
 export const BENCH_TAG = "bench";
 const PREFIX = "EMBERMESH-MANIFEST-1\0";
@@ -72,8 +74,17 @@ export function serveBenchRelease(key, files) {
   const served = new Map([
     [`/firmware/${BENCH_TAG}/manifest.json`, new Uint8Array(body)],
     [`/firmware/${BENCH_TAG}/manifest.json.sig`, new TextEncoder().encode(`${sig.toString("hex")}\n`)],
-    ...files.map((f) => [`/firmware/${BENCH_TAG}/${f.path}`, f.bytes]),
+    ...files
+      .filter((f) => !f.path.startsWith("tools/"))
+      .map((f) => [`/firmware/${BENCH_TAG}/${f.path}`, f.bytes]),
   ]);
+  const tools = files.filter((f) => f.path.startsWith("tools/"));
+  if (tools.length > 0) {
+    served.set(
+      `/firmware/${BENCH_TAG}/embermesh-tools-${BENCH_TAG}.tar.gz`,
+      new Uint8Array(tarGzOf(Object.fromEntries(tools.map((f) => [f.path, f.bytes])))),
+    );
+  }
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;

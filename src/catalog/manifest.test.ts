@@ -1,5 +1,7 @@
 import { generateKeyPairSync, createHash, sign } from "node:crypto";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { gzipSync } from "node:zlib";
+import { makeTar, tarGzOf } from "../../scripts/lib/tar.mjs";
 import { loadEm } from "../../test/load-em";
 import type { ImageSource } from "../ops/types";
 
@@ -33,7 +35,7 @@ function newKey(): { pub: string; priv: ReturnType<typeof generateKeyPairSync>["
   return { pub: Buffer.from(x, "base64url").toString("hex"), priv: privateKey };
 }
 
-const TAG = "v1.0.0-rc.1";
+const TAG = "v1.0.0.1-rc.1";
 const FILE = new TextEncoder().encode("firmware bytes");
 const sha = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
 const signer = newKey();
@@ -127,6 +129,14 @@ describe("loadRelease", () => {
     serveSigned(manifest());
     const r = await loadRelease(TAG);
     expect(r.manifest.files.map((f) => f.path)).toEqual(["xiao_esp32s3_companion.ota"]);
+  });
+  it("with a policy, refuses a signed tag that is excluded or below the minimum", async () => {
+    serveSigned(manifest());
+    expect(await code(loadRelease(TAG, undefined, { exclude: [TAG] }))).toBe("E_RELEASE_EXCLUDED");
+    expect(await code(loadRelease(TAG, undefined, { exclude: [], minimum: "v99.0.0.0" }))).toBe(
+      "E_RELEASE_TOO_OLD",
+    );
+    expect(await code(loadRelease(TAG, undefined, { exclude: [], minimum: TAG }))).toBe("none");
   });
   it("accepts a signature from any key of the set, first or last", async () => {
     cfg.keys = [other.pub, signer.pub];
@@ -259,6 +269,165 @@ describe("fetchVerified", () => {
     const { r, entry } = await release();
     vi.stubGlobal("fetch", () => Promise.resolve(new Response("", { status: 500 })));
     expect(await code(r.fetchVerified(entry))).toBe("E_FILE_FETCH");
+  });
+});
+
+describe("fetchVerified for tools/ entries (tools bundle)", () => {
+  const TOOL_PATH = "tools/xiao_nrf52840_maint-ota.zip";
+  const TOOL = new TextEncoder().encode("maint package bytes");
+  const OTHER = new TextEncoder().encode("another tool");
+
+  /** Serve a signed manifest with two tools entries and `bundle` as the tools bundle. */
+  async function toolsRelease(bundle: Uint8Array | (() => Response) | null, entryOver: Json = {}) {
+    const m = manifest();
+    m["files"] = [
+      {
+        path: TOOL_PATH,
+        size: TOOL.length,
+        sha256: sha(TOOL),
+        kind: "maint-dfu",
+        board: "xiao-nrf52840",
+        role: null,
+        ...entryOver,
+      },
+      {
+        path: "tools/other.zip",
+        size: OTHER.length,
+        sha256: sha(OTHER),
+        kind: "maint-dfu",
+        board: "xiao-nrf52840",
+        role: null,
+      },
+    ];
+    const text = JSON.stringify(m);
+    const sig = sigOf(new TextEncoder().encode(text));
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      urls.push(url);
+      const reply = (body: BodyInit | null, status = 200): Promise<Response> =>
+        Promise.resolve(new Response(body, { status }));
+      if (url === `/firmware/${TAG}/manifest.json`) return reply(text);
+      if (url === `/firmware/${TAG}/manifest.json.sig`) return reply(sig);
+      if (url === `/firmware/${TAG}/embermesh-tools-${TAG}.tar.gz`) {
+        if (bundle === null) return reply("no", 404);
+        return Promise.resolve(
+          typeof bundle === "function" ? bundle() : new Response(bundle.slice()),
+        );
+      }
+      return reply("no", 404);
+    });
+    const r = await loadRelease(TAG);
+    const entries = r.manifest.files;
+    return { r, entries, urls };
+  }
+  const good = (): Uint8Array =>
+    tarGzOf({
+      [TOOL_PATH]: TOOL,
+      "tools/other.zip": OTHER,
+      "tools/unlisted.bin": new Uint8Array(3),
+    });
+
+  it("verifies a tools file read from the bundle, and downloads the bundle once", async () => {
+    const { r, entries, urls } = await toolsRelease(good());
+    const [a, b] = entries;
+    if (!a || !b) throw new Error("entries");
+    const first = await r.fetchVerified(a);
+    const second = await r.fetchVerified(b);
+    expect(first).toBeInstanceOf(VerifiedImage);
+    expect(Array.from(first.bytes)).toEqual(Array.from(TOOL));
+    expect(Array.from(second.bytes)).toEqual(Array.from(OTHER));
+    expect(urls.filter((u) => u.endsWith(".tar.gz"))).toHaveLength(1);
+    // Not fetched as a loose file.
+    expect(urls.some((u) => u.endsWith(TOOL_PATH))).toBe(false);
+  });
+  it("shares one download between concurrent calls", async () => {
+    const { r, entries, urls } = await toolsRelease(good());
+    const [a, b] = entries;
+    if (!a || !b) throw new Error("entries");
+    await Promise.all([r.fetchVerified(a), r.fetchVerified(b)]);
+    expect(urls.filter((u) => u.endsWith(".tar.gz"))).toHaveLength(1);
+  });
+  it("rejects a tools file whose bytes do not match the manifest", async () => {
+    const bundle = tarGzOf({ [TOOL_PATH]: new TextEncoder().encode("maint package byteZ") });
+    const { r, entries } = await toolsRelease(bundle);
+    expect(await code(r.fetchVerified(entries[0] ?? ({} as never)))).toBe("E_FILE_HASH");
+  });
+  it("rejects a tools file of the wrong size", async () => {
+    const { r, entries } = await toolsRelease(tarGzOf({ [TOOL_PATH]: TOOL.slice(0, 4) }));
+    expect(await code(r.fetchVerified(entries[0] ?? ({} as never)))).toBe("E_FILE_SIZE");
+  });
+  it("rejects a file the bundle does not hold (also a different member name)", async () => {
+    const bundle = tarGzOf({ "xiao_nrf52840_maint-ota.zip": TOOL, "tools/other.zip": OTHER });
+    const { r, entries } = await toolsRelease(bundle);
+    expect(await code(r.fetchVerified(entries[0] ?? ({} as never)))).toBe("E_TOOLS_FORMAT");
+  });
+  it("does not take a link or directory member for the file", async () => {
+    const bundle = gzipSync(
+      makeTar([
+        { name: TOOL_PATH, data: TOOL, type: "2" },
+        { name: "tools/other.zip", data: OTHER },
+      ]),
+    );
+    const { r, entries } = await toolsRelease(bundle);
+    expect(await code(r.fetchVerified(entries[0] ?? ({} as never)))).toBe("E_TOOLS_FORMAT");
+  });
+  it("reports a missing or failing bundle as E_TOOLS_FETCH", async () => {
+    const missing = await toolsRelease(null);
+    expect(await code(missing.r.fetchVerified(missing.entries[0] ?? ({} as never)))).toBe(
+      "E_TOOLS_FETCH",
+    );
+    const down = await toolsRelease(() => {
+      throw new TypeError("network down");
+    });
+    expect(await code(down.r.fetchVerified(down.entries[0] ?? ({} as never)))).toBe(
+      "E_TOOLS_FETCH",
+    );
+  });
+  it("retries the download after a failure", async () => {
+    let calls = 0;
+    const { r, entries } = await toolsRelease(() => {
+      calls++;
+      return calls === 1 ? new Response("", { status: 503 }) : new Response(good().slice());
+    });
+    const entry = entries[0] ?? ({} as never);
+    expect(await code(r.fetchVerified(entry))).toBe("E_TOOLS_FETCH");
+    await expect(r.fetchVerified(entry)).resolves.toBeInstanceOf(VerifiedImage);
+  });
+  it("refuses a bundle over 32 MiB, by header and by bytes read", async () => {
+    const big = 32 * 1024 * 1024 + 1;
+    const byHeader = await toolsRelease(
+      () => new Response("x", { headers: { "content-length": String(big) } }),
+    );
+    expect(await code(byHeader.r.fetchVerified(byHeader.entries[0] ?? ({} as never)))).toBe(
+      "E_TOOLS_FETCH",
+    );
+    const byBytes = await toolsRelease(() => new Response(new Uint8Array(big)));
+    expect(await code(byBytes.r.fetchVerified(byBytes.entries[0] ?? ({} as never)))).toBe(
+      "E_TOOLS_FETCH",
+    );
+  });
+  it("aborts a gzip that unpacks past 128 MiB", async () => {
+    const bomb = gzipSync(new Uint8Array(129 * 1024 * 1024));
+    expect(bomb.length).toBeLessThan(32 * 1024 * 1024);
+    const { r, entries } = await toolsRelease(bomb);
+    expect(await code(r.fetchVerified(entries[0] ?? ({} as never)))).toBe("E_TOOLS_FORMAT");
+  });
+  it("rejects data that is not gzip, and a tar that is cut short", async () => {
+    const notGzip = await toolsRelease(new TextEncoder().encode("this is not gzip data at all"));
+    expect(await code(notGzip.r.fetchVerified(notGzip.entries[0] ?? ({} as never)))).toBe(
+      "E_TOOLS_FORMAT",
+    );
+    const tar = makeTar([{ name: TOOL_PATH, data: TOOL }]);
+    const cut = await toolsRelease(gzipSync(tar.subarray(0, 512 + 5)));
+    expect(await code(cut.r.fetchVerified(cut.entries[0] ?? ({} as never)))).toBe("E_TOOLS_FORMAT");
+  });
+  it("still rejects an entry that is not in the manifest, without fetching the bundle", async () => {
+    const { r, entries, urls } = await toolsRelease(good());
+    const entry = entries[0] ?? ({} as never);
+    expect(await code(r.fetchVerified({ ...entry, sha256: "1".repeat(64) }))).toBe(
+      "E_MANIFEST_ENTRY",
+    );
+    expect(urls.some((u) => u.endsWith(".tar.gz"))).toBe(false);
   });
 });
 

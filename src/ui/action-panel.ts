@@ -12,8 +12,10 @@ import {
   passphraseProblem,
   skipBackupChosen,
 } from "./rules";
+import { describeError } from "./errors";
 import { verifyLines } from "./restore-text";
 import { updateHint } from "./update-hint";
+import { ACK_WHY_TEXT, ackBlocks, needsUntestedAck } from "./untested";
 import {
   ROLE_BLURBS,
   ROLE_NAMES,
@@ -40,6 +42,11 @@ export interface ActionDeps {
   readonly demo: boolean;
   /** Tag of the release whose manifest verified, or null while none is loaded. */
   releaseTag(): string | null;
+  /**
+   * Fetch a file of the loaded release by its manifest path, check its size and SHA-256, and save
+   * it to the user's computer. Rejects when the file does not verify; nothing is saved then.
+   */
+  downloadVerified(path: string, name: string): Promise<void>;
   /** Demo: stand-in for choosing a backup file. */
   loadSampleBackup(same: boolean, fileName: string | null): void;
   /** Open the file picker for a backup (Restore, Recover). Must run inside the click. */
@@ -50,6 +57,10 @@ export interface ActionDeps {
   checkBackup(): void;
   /** Open the file picker for an install file of the user's own. Must run inside the click. */
   chooseLocal(): void;
+  /** Whether the user acknowledged the untested-board warning for this board on this browser. */
+  untestedAcked(boardId: string): boolean;
+  /** Remember (or forget) that acknowledgement. Does not re-render. */
+  setUntestedAck(boardId: string, on: boolean): void;
   /** Copy text to the clipboard; resolves false when the browser refuses. */
   copy(text: string): Promise<boolean>;
 }
@@ -343,6 +354,44 @@ function localFileBox(s: UiState, deps: ActionDeps): HTMLElement {
   );
 }
 
+/**
+ * The button that saves a wipe UF2 of the loaded release. The file is fetched and checked against
+ * the signed manifest first; a failure is shown next to the button and nothing is saved.
+ */
+function wipeDownload(
+  name: string,
+  path: string,
+  note: string | null,
+  deps: ActionDeps,
+): HTMLElement {
+  const button = h(
+    "button",
+    { type: "button", class: "btn small", "data-key": "wipe-uf2" },
+    `Download ${name}`,
+  );
+  const status = h("p", { class: "hint", role: "status" }, note ?? "");
+  button.addEventListener("click", () => {
+    button.disabled = true;
+    status.textContent = "Checking the file against the signed release…";
+    deps
+      .downloadVerified(path, name)
+      .then(() => {
+        status.textContent = "";
+        if (note !== null) deps.update({ wipeNote: null });
+      })
+      .catch((e: unknown) => {
+        // Kept in the state, so a re-render does not lose it.
+        const text = `Not saved: ${describeError(e).text}`;
+        status.textContent = text;
+        deps.update({ wipeNote: text });
+      })
+      .finally(() => {
+        button.disabled = false;
+      });
+  });
+  return h("div", {}, button, status);
+}
+
 export function renderActionPanel(
   host: HTMLElement,
   board: UiBoard | null,
@@ -398,11 +447,15 @@ export function renderActionPanel(
       (st.tab === "bootloader" &&
         !deps.demo &&
         ((board.otafixPin ?? null) === null || Boolean(board.otafixBlock)));
+    const ackOff = ackShown && ackBlocks(board, st.src, deps.untestedAcked(board.id));
+    if (ackOff) go.setAttribute("aria-disabled", "true");
+    else go.removeAttribute("aria-disabled");
     // A disabled button says why: the passphrase rule and message, or that no node is connected.
     const why = [
       go.disabled && pwUsed && !passphraseDone(st) ? "pw-rule pw-msg" : "",
       !deps.connected() ? "go-why" : "",
       go.disabled && whyId !== null ? whyId : "",
+      ackOff ? "ack-why" : "",
     ]
       .filter((x) => x !== "")
       .join(" ");
@@ -411,6 +464,66 @@ export function renderActionPanel(
   };
   /** Id of a message in the body that explains why the button is off. */
   let whyId: string | null = null;
+  // Installing a release on an untested board needs the acknowledgement. The button then stays
+  // focusable (aria-disabled) so a keyboard or screen-reader user can find out why.
+  const ackShown = tab === "install" && needsUntestedAck(board, s.src) && board.roles.length > 0;
+  const ackLive = h("p", { class: "sr-only", id: "ack-live", role: "status" });
+  let ackInput: HTMLInputElement | null = null;
+
+  /** The acknowledgement for an untested board: a checkbox, its help, and what was remembered. */
+  function untestedAckBlock(): HTMLElement {
+    const acked = deps.untestedAcked(board?.id ?? "");
+    const input = h("input", {
+      type: "checkbox",
+      id: "untested-ack",
+      checked: acked,
+      "aria-describedby": "untested-ack-help",
+      "data-key": "untested-ack",
+    });
+    ackInput = input;
+    input.addEventListener("change", () => {
+      deps.setUntestedAck(board?.id ?? "", input.checked);
+      deps.update({});
+    });
+    const clear = h(
+      "button",
+      { type: "button", class: "btn small", "data-key": "untested-ack-clear" },
+      "Clear",
+    );
+    clear.addEventListener("click", () => {
+      deps.setUntestedAck(board?.id ?? "", false);
+      deps.update({});
+      // The Clear button is gone after the re-render: put focus on the box it cleared.
+      host.querySelector<HTMLElement>('[data-key="untested-ack"]')?.focus();
+    });
+    return h(
+      "div",
+      { class: "field" },
+      h(
+        "div",
+        { class: "ack" },
+        input,
+        h(
+          "div",
+          {},
+          h("label", { for: "untested-ack" }, "I understand this may have bugs."),
+          h(
+            "small",
+            { id: "untested-ack-help" },
+            "You can still back up and restore this node as usual.",
+          ),
+        ),
+      ),
+      acked
+        ? h(
+            "p",
+            { class: "hint", "data-key": "untested-ack-saved" },
+            `You acknowledged this for ${board?.name ?? ""} on this browser `,
+            clear,
+          )
+        : null,
+    );
+  }
 
   if (tab === "install") {
     const hint = deps.demo ? null : updateHint(board.nodeVersion, deps.releaseTag());
@@ -465,7 +578,7 @@ export function renderActionPanel(
               "div",
               { class: "warn", id: "install-why" },
               deps.releaseTag() === null
-                ? "No firmware is mirrored in this build, so there is nothing to install. Back up, restore and erase still work."
+                ? "No release is loaded, so there is nothing to install. If the release list could not be loaded, use Retry above. Back up, restore and erase still work."
                 : "No firmware for this board in this release. Choose another release above, or try again later.",
             )
           : h(
@@ -549,6 +662,7 @@ export function renderActionPanel(
               },
             ),
           ),
+      ackShown ? untestedAckBlock() : null,
     );
     const nothing = board.status === "soon" || board.roles.length === 0;
     if (nothing && !(s.src === "local" && !deps.demo)) whyId = "install-why";
@@ -1106,16 +1220,7 @@ export function renderActionPanel(
             { class: "warn danger" },
             h("b", {}, "Back up first: this erases identity and contacts."),
           ),
-          h(
-            "a",
-            {
-              class: "btn small",
-              href: `/firmware/${tag}/${board.wipeUf2}`,
-              download: name,
-              "data-key": "wipe-uf2",
-            },
-            `Download ${name}`,
-          ),
+          wipeDownload(name, board.wipeUf2, s.wipeNote, deps),
         ),
       );
     }
@@ -1129,6 +1234,15 @@ export function renderActionPanel(
   go.className = goClass;
   go.textContent = goLabel;
   go.addEventListener("click", () => {
+    if (go.getAttribute("aria-disabled") === "true") {
+      // Not disabled, so it can be reached: send the user to the box and say what to do.
+      ackInput?.focus();
+      ackLive.textContent = "";
+      setTimeout(() => {
+        ackLive.textContent = ACK_WHY_TEXT;
+      }, 50);
+      return;
+    }
     deps.start();
   });
   refreshGo();
@@ -1194,6 +1308,10 @@ export function renderActionPanel(
           deps.connected()
             ? null
             : h("span", { class: "hint", id: "go-why" }, "Connect the node first"),
+          ackShown && ackBlocks(board, s.src, deps.untestedAcked(board.id))
+            ? h("span", { class: "hint", id: "ack-why" }, ACK_WHY_TEXT)
+            : null,
+          ackLive,
         ),
       ),
     ),
