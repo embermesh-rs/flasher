@@ -1,6 +1,6 @@
 // Page shell and wiring: header, device panel, action panel, run panel.
-// Boards come from the catalog (em-web), releases from the signed manifests mirrored into the
-// build, runs from the operations in src/ops on a driver the Connect button creates. The
+// Boards come from the catalog (em-web), releases from the same-origin firmware proxy (the list
+// is untrusted; every manifest signature and file hash is checked here), runs from the operations in src/ops on a driver the Connect button creates. The
 // simulated runs of ./demo load only with `?demo=1` and never touch a driver.
 import { renderActionPanel, type ActionDeps } from "./action-panel";
 import { parseBackup } from "../backup/archive";
@@ -8,9 +8,9 @@ import { hasMagic } from "../backup/envelope";
 import { catalogBoards, withRelease } from "../catalog/boards";
 import { loadRelease, type Release } from "../catalog/manifest";
 import { otafixFor } from "../catalog/policy";
+import { loadReleaseTags, shippedPolicy } from "../catalog/releases";
 import { createDriver } from "../drivers";
 import type { DeviceDriver, Identity } from "../drivers/types";
-import { RELEASE_TAGS } from "../generated/releases";
 import { isNrf } from "../ops/common";
 import { opsDeps } from "../ops/deps";
 import { otafixFinishOffered, otafixResumable } from "../ops/otafix";
@@ -24,12 +24,22 @@ import { fill, h, snapshotFocus } from "./dom";
 import { describeError, journalNotice } from "./errors";
 import { pickLocalFirmware, readDropped } from "./files";
 import { createFlashMap } from "./flashmap";
+import { downloadBytes } from "./download";
 import { formatSize } from "./format";
 import { header } from "./header";
 import { createPicker } from "./picker";
 import { lightingFor } from "./rules";
 import { createRunPanel, makeRunCtx, type RunView } from "./run-log";
 import { initialState, TAB_NAMES, type TabId, type UiBoard, type UiState } from "./state";
+import {
+  ackBlocks,
+  ackKey,
+  createAckStore,
+  FAILURE_HINT,
+  reportLink,
+  REPORT_FAILURE_TEXT,
+  REPORT_LINK_TEXT,
+} from "./untested";
 import { ACTION_STEPS, CONNECT_STEPS, INSTALL_STEPS, createUserPort } from "./userport";
 
 /** `?demo=1`: simulated node and runs, for screenshots. Decided once, at load. */
@@ -71,28 +81,104 @@ const QUIET_VIEW: RunView = {
 interface ReleaseControls {
   readonly element: HTMLElement;
   setBusy(busy: boolean): void;
-  show(status: "none" | "loading" | "ok" | "error", detail?: string): void;
+  show(
+    status: "none" | "loading" | "ok" | "error",
+    detail?: string,
+    signed?: { tag: string; created: string },
+  ): void;
+  /** The list of tags is being fetched. */
+  listLoading(): void;
+  /** The list could not be fetched; the Retry button runs `onRetry`. */
+  listFailed(detail: string): void;
+  /** The list arrived (possibly empty). */
+  listLoaded(tags: readonly string[]): void;
 }
 
-function releaseControls(onSelect: (tag: string) => void): ReleaseControls {
-  const none = RELEASE_TAGS.length === 0;
-  const select = h(
-    "select",
-    { id: "release", "data-key": "release", disabled: none },
-    ...(none
-      ? [h("option", {}, "No firmware in this build")]
-      : RELEASE_TAGS.map((t, i) => h("option", { value: t }, i === 0 ? `${t} (latest)` : t))),
+function releaseControls(onSelect: (tag: string) => void, onRetry: () => void): ReleaseControls {
+  const select = h("select", { id: "release", "data-key": "release", disabled: true });
+  const retry = h(
+    "button",
+    { type: "button", class: "btn small", "data-key": "release-retry", hidden: true },
+    "Retry",
   );
+  // What Retry repeats: fetching the list, or loading the selected tag's manifest again (choosing
+  // the same tag in the select fires no change event).
+  let retryFor: "list" | "manifest" = "list";
+  let offered: readonly string[] = [];
+  const note = h("p", { class: "hint", id: "release-note", "data-key": "release-note" });
+  let ready = false;
+  let busy = false;
+  const sync = (): void => {
+    select.disabled = busy || !ready;
+  };
+  const only = (text: string): void => {
+    ready = false;
+    select.replaceChildren(h("option", {}, text));
+    sync();
+  };
   select.addEventListener("change", () => {
     onSelect(select.value);
   });
+  retry.addEventListener("click", () => {
+    if (retryFor === "manifest") onSelect(select.value);
+    else onRetry();
+  });
   const badge = h("span", { class: "badge b-warn", role: "status" });
   return {
-    element: h("div", { class: "rel" }, h("label", { for: "release" }, "Release"), select, badge),
-    setBusy(busy) {
-      select.disabled = busy || none;
+    element: h(
+      "div",
+      { class: "rel" },
+      h("label", { for: "release" }, "Release"),
+      select,
+      retry,
+      badge,
+      note,
+    ),
+    setBusy(b) {
+      busy = b;
+      sync();
     },
-    show(status, detail) {
+    listLoading() {
+      retry.hidden = true;
+      retryFor = "list";
+      offered = [];
+      note.textContent = "";
+      only("Loading releases…");
+    },
+    listFailed(detail) {
+      only("Release list unavailable");
+      retryFor = "list";
+      note.textContent = "";
+      retry.hidden = false;
+      badge.className = "badge b-warn";
+      badge.title = detail;
+      badge.textContent = "Release list unavailable";
+    },
+    listLoaded(tags) {
+      retry.hidden = true;
+      offered = tags;
+      if (tags.length === 0) {
+        only("No releases");
+        return;
+      }
+      select.replaceChildren(
+        ...tags.map((t, i) => h("option", { value: t }, i === 0 ? `${t} (latest)` : t)),
+      );
+      ready = true;
+      sync();
+    },
+    show(status, detail, signed) {
+      retryFor = "manifest";
+      retry.hidden = status !== "error";
+      // The date comes from the signed manifest, not from the list.
+      note.textContent =
+        status === "ok" && signed !== undefined
+          ? `Released ${signed.created.slice(0, 10)}.${
+              offered.length > 0 && signed.tag !== offered[0]
+                ? ` A newer release is available (${offered[0] ?? ""}).`
+                : ""
+            }`
+          : "";
       badge.className = status === "ok" ? "badge b-ok" : "badge b-warn";
       badge.title =
         status === "ok"
@@ -100,7 +186,7 @@ function releaseControls(onSelect: (tag: string) => void): ReleaseControls {
           : (detail ?? "");
       badge.textContent =
         status === "none"
-          ? "No firmware mirrored in this build"
+          ? "No releases"
           : status === "loading"
             ? "Checking manifest"
             : status === "ok"
@@ -227,14 +313,24 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   const boards: readonly UiBoard[] = catalogBoards();
   let release: Release | null = null;
   let loadSeq = 0;
-  const rel = releaseControls((tag) => {
-    void selectRelease(tag);
-  });
+  const rel = releaseControls(
+    (tag) => {
+      void selectRelease(tag);
+    },
+    () => {
+      void loadList();
+    },
+  );
   const ui = createUserPort();
   const map = createFlashMap();
   const runPanel = createRunPanel();
   const state: UiState = initialState(null);
   const session = newSession();
+  const acks = createAckStore();
+  // A tick set or cleared in another tab: show it here too.
+  window.addEventListener("storage", (ev) => {
+    if (ev.key === null || ev.key.startsWith(ackKey(""))) renderAll();
+  });
   let abort: AbortController | null = null;
   let conn: Connected | null = null;
   let connecting = false;
@@ -327,17 +423,44 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     rel.show("loading");
     renderAll();
     try {
-      const loaded = await loadRelease(tag);
+      const loaded = await loadRelease(tag, undefined, shippedPolicy());
       if (seq !== loadSeq) return;
       release = loaded;
-      rel.show("ok");
+      rel.show("ok", undefined, { tag: loaded.tag, created: loaded.manifest.created });
     } catch (e) {
       if (seq !== loadSeq) return;
-      rel.show("error", e instanceof Error ? e.message : "The manifest could not be loaded.");
+      rel.show("error", describeError(e).text);
     }
     state.role = null;
     state.blFw = null;
     renderAll();
+  }
+
+  /** Fetch the list of releases, then load the newest. Local-file installs need neither. */
+  async function loadList(): Promise<void> {
+    const seq = ++loadSeq;
+    release = null;
+    rel.listLoading();
+    renderAll();
+    let tags: string[];
+    try {
+      tags = await loadReleaseTags();
+    } catch (e) {
+      if (seq !== loadSeq) return;
+      const d = describeError(e);
+      rel.listFailed(d.text);
+      renderAll();
+      return;
+    }
+    if (seq !== loadSeq) return;
+    rel.listLoaded(tags);
+    const first = tags[0];
+    if (first === undefined) {
+      rel.show("none");
+      renderAll();
+    } else {
+      void selectRelease(first);
+    }
   }
 
   function renderAll(): void {
@@ -450,6 +573,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       picker,
       map,
       connection: board === null ? emptyConnection() : connectionView(board),
+      releaseTag: release?.tag ?? null,
       onConnect: () => {
         void connect();
       },
@@ -607,7 +731,21 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       Object.assign(state, patch);
     },
     start() {
+      // The button is aria-disabled while the acknowledgement is missing; refuse here too.
+      const b = current();
+      if (
+        b !== null &&
+        state.tab === "install" &&
+        ackBlocks(b, state.src, acks.get(b.id)) &&
+        b.roles.length > 0
+      ) {
+        return;
+      }
       void begin();
+    },
+    untestedAcked: (boardId) => acks.get(boardId),
+    setUntestedAck(boardId, on) {
+      acks.set(boardId, on);
     },
     connected: isConnected,
     hasBackup() {
@@ -622,6 +760,15 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     },
     demo,
     releaseTag: () => release?.tag ?? null,
+    async downloadVerified(path, name) {
+      const loaded = release;
+      const entry = loaded?.manifest.files.find((f) => f.path === path);
+      if (loaded === null || entry === undefined) {
+        throw new Error("This file is not in the loaded release.");
+      }
+      const img = await loaded.fetchVerified(entry);
+      downloadBytes(name, img.bytes);
+    },
     loadSampleBackup(same, fileName) {
       if (demoMod === null) return;
       const b = current();
@@ -715,6 +862,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     abort = controller;
     const tab = state.tab;
     const snapshot = { ...state, wipe: { ...state.wipe } };
+    // An install of a release on an untested board: the result asks for a report.
+    const untestedInstall =
+      tab === "install" && board.status === "untested" && snapshot.src === "release";
     let started = true;
     try {
       if (demoMod !== null) {
@@ -797,6 +947,16 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         refreshIdentity(c);
         runPanel.log("info", "Finished.");
         runPanel.finish("done");
+        if (untestedInstall) {
+          runPanel.setNote(
+            h(
+              "p",
+              {},
+              "Installed. This board is untested: please tell us how it went. ",
+              reportLink(board.name, release?.tag ?? null, REPORT_LINK_TEXT),
+            ),
+          );
+        }
       } catch (e) {
         const d = describeError(e);
         // Stopped mid bootloader update: what the panel showed of the node is out of date.
@@ -806,6 +966,17 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           runPanel.log("error", d.text);
           if (d.code !== null) runPanel.log("info", `Details: ${d.code}`);
           runPanel.finish("failed");
+          if (untestedInstall) {
+            runPanel.setNote(
+              h(
+                "p",
+                {},
+                reportLink(board.name, release?.tag ?? null, REPORT_FAILURE_TEXT),
+                " ",
+                FAILURE_HINT,
+              ),
+            );
+          }
         } else {
           runPanel.log("warn", d.text);
           runPanel.finish("stopped");
@@ -883,7 +1054,5 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         );
   fill(root, header(rel, "h1", "install"), banner, note, mainEl);
   renderAll();
-  const first = RELEASE_TAGS[0];
-  if (first === undefined) rel.show("none");
-  else void selectRelease(first);
+  void loadList();
 }

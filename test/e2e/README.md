@@ -30,6 +30,6 @@ operations use, for dialogs the demo cannot reach.
 
 ## Not reachable in this checkout
 
-The build has no firmware mirror (`src/generated/releases.ts` is the empty placeholder), so Install
+The build has no firmware mirror (no `/firmware/*` proxy answers, so the release list is unavailable), so Install
 and the Bootloader (OTAFIX) Go buttons stay disabled: the OTAFIX pin, power warning and
 "start fresh needs a saved backup" flow cannot be exercised until a signed release is present.

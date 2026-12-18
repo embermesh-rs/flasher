@@ -2,6 +2,7 @@
 import { fill, h } from "./dom";
 import type { FlashMap } from "./flashmap";
 import { boardTag, type Picker } from "./picker";
+import { REPORT_LINK_TEXT, reportLink, UNTESTED_TITLE, UNTESTED_WARN_ID } from "./untested";
 import { CONNECT_STEPS, pickStepList } from "./userport";
 import type { UiBoard } from "./state";
 
@@ -43,6 +44,8 @@ export interface DevicePanelDeps {
   picker: Picker;
   map: FlashMap;
   connection: ConnectionView;
+  /** Tag of the loaded release, for the report link; null while none is loaded. */
+  releaseTag: string | null;
   onConnect(): void;
   onDisconnect(): void;
 }
@@ -77,6 +80,7 @@ export function renderDevicePanel(
     return;
   }
   const tag = boardTag(board);
+  const untested = board.status === "untested";
   const c = deps.connection;
   const connected = c.status === "connected";
   const connect = h(
@@ -109,7 +113,20 @@ export function renderDevicePanel(
       h(
         "div",
         {},
-        h("h2", { id: "device-h", tabindex: "-1" }, board.name),
+        h(
+          "h2",
+          {
+            id: "device-h",
+            tabindex: "-1",
+            "aria-describedby": untested ? UNTESTED_WARN_ID : null,
+          },
+          board.name,
+          untested ? " " : null,
+          // Visible text and a tooltip: the status never rests on colour or hover alone.
+          untested
+            ? h("span", { class: "badge b-warn outline", title: UNTESTED_TITLE }, "Untested")
+            : null,
+        ),
         h("div", { class: "lead tight" }, board.via),
       ),
       c.simulated
@@ -121,6 +138,15 @@ export function renderDevicePanel(
           ),
     ),
     h("div", { class: "row mt-12" }, deps.picker.element, connected ? disconnect : connect),
+    untested
+      ? h(
+          "div",
+          { class: "warn mt-14", id: UNTESTED_WARN_ID },
+          h("b", {}, "Untested board."),
+          " This firmware has not been proven on this hardware yet. Expect bugs, and do not use it on a node you rely on. Back up first. ",
+          reportLink(board.name, deps.releaseTag, REPORT_LINK_TEXT),
+        )
+      : null,
     c.error === null ? null : h("div", { class: "warn danger mt-14", role: "alert" }, c.error),
     c.note === null ? null : h("p", { class: "plain-note mt-14", role: "status" }, c.note),
     c.status === "disconnected" && board.chip === "nRF52840" ? pickStepList(CONNECT_STEPS) : null,
@@ -151,18 +177,13 @@ export function renderDevicePanel(
           f.value,
           f.badge === undefined ? null : " ",
           f.badge === undefined ? null : h("span", { class: "badge b-warn" }, f.badge),
-          f.label === "Flash" && tag !== "" ? " " : null,
-          f.label === "Flash" && tag !== "" ? h("span", { class: "badge b-warn" }, tag) : null,
+          f.label === "Flash" && tag !== "" && !untested ? " " : null,
+          f.label === "Flash" && tag !== "" && !untested
+            ? h("span", { class: "badge b-warn" }, tag)
+            : null,
         ),
       ]),
     ),
-    board.status === "dev"
-      ? h(
-          "div",
-          { class: "warn mt-14" },
-          "Development and test images only: not soak tested. Do not use on a node you rely on.",
-        )
-      : null,
     board.status === "soon"
       ? h(
           "div",

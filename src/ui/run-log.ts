@@ -22,6 +22,8 @@ export interface RunPanel extends RunView {
   readonly element: HTMLElement;
   /** Called when the user asks to stop; the run honours it between steps. */
   onStop(handler: () => void): void;
+  /** Show a message under the progress bar (or clear it with null). `begin` clears it. */
+  setNote(content: Node | null): void;
 }
 
 const BADGE: Record<RunStatus, { cls: string; text: string }> = {
@@ -55,6 +57,7 @@ export function createRunPanel(): RunPanel {
   const steps = h("ol", { class: "steps" });
   // Progress for screen readers: the current step and the outcome, not every percent.
   const live = h("p", { class: "sr-only", id: "run-live", "aria-live": "polite" });
+  const note = h("div", { class: "run-note", role: "status" });
   const log = h("div", { class: "log mono", role: "log", tabindex: "0", "aria-label": "Run log" });
   const element = h(
     "section",
@@ -62,6 +65,7 @@ export function createRunPanel(): RunPanel {
     h("div", { class: "dev-head" }, title, h("div", { class: "row" }, stop, badge)),
     prog,
     live,
+    note,
     steps,
     log,
   );
@@ -101,6 +105,9 @@ export function createRunPanel(): RunPanel {
     onStop(handler) {
       stopHandler = handler;
     },
+    setNote(content) {
+      fill(note, ...(content === null ? [] : [content]));
+    },
     begin(t, labels) {
       element.hidden = false;
       title.textContent = t;
@@ -110,6 +117,7 @@ export function createRunPanel(): RunPanel {
       stop.disabled = false;
       live.textContent = `${t} started.`;
       log.textContent = "";
+      note.replaceChildren();
       open = null;
       stepLabels = labels;
       items = labels.map((label) =>

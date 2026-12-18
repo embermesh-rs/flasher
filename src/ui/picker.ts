@@ -12,8 +12,8 @@ export interface Picker {
 
 export function boardTag(b: Pick<UiBoard, "status">): string {
   switch (b.status) {
-    case "dev":
-      return "Dev only";
+    case "untested":
+      return "Untested";
     case "soon":
       return "Not yet";
     case "experimental":
@@ -94,7 +94,14 @@ export function createPicker(boards: readonly UiBoard[], onPick: (board: UiBoard
                 "data-board": b.id,
               },
               h("span", {}, b.name),
-              h("small", {}, tag === "" ? b.maker : `${b.maker} · ${tag}`),
+              // The word sits in a bordered pill, so the status never rests on colour alone.
+              h(
+                "small",
+                {},
+                b.maker,
+                tag === "" ? null : " · ",
+                tag === "" ? null : h("span", { class: "pill" }, tag),
+              ),
             );
             return li;
           }),

@@ -1,6 +1,7 @@
 // Make real VerifiedImage instances by running a signed manifest through loadRelease.
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { vi } from "vitest";
+import { tarGzOf } from "../../scripts/lib/tar.mjs";
 import { loadRelease, type VerifiedImage } from "../../src/catalog/manifest";
 import { cfg } from "./keys-mock";
 
@@ -43,12 +44,22 @@ export async function verified(specs: Spec[]): Promise<VerifiedImage[]> {
     Buffer.concat([Buffer.from("EMBERMESH-MANIFEST-1\0"), Buffer.from(text)]),
     privateKey,
   ).toString("hex");
+  // tools/ files are served inside the tools bundle, as the release publishes them.
+  const toolsBundle = tarGzOf(
+    Object.fromEntries(
+      specs.filter((s) => s.path.startsWith("tools/")).map((s) => [s.path, s.bytes]),
+    ),
+  );
   vi.stubGlobal("fetch", (url: string): Promise<Response> => {
     const reply = (b: BodyInit | null, status = 200): Promise<Response> =>
       Promise.resolve(new Response(b, { status }));
     if (url === `/firmware/${tag}/manifest.json`) return reply(text);
     if (url === `/firmware/${tag}/manifest.json.sig`) return reply(sig);
-    const hit = specs.find((s) => url === `/firmware/${tag}/${s.path}`);
+    if (url === `/firmware/${tag}/embermesh-tools-${tag}.tar.gz`)
+      return reply(new Uint8Array(toolsBundle));
+    const hit = specs.find(
+      (s) => !s.path.startsWith("tools/") && url === `/firmware/${tag}/${s.path}`,
+    );
     return hit ? reply(hit.bytes.slice()) : reply("no", 404);
   });
   const rel = await loadRelease(tag);

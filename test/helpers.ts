@@ -2,7 +2,7 @@ import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:cryp
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gzipSync } from "node:zlib";
+import { tarGzOf } from "../scripts/lib/tar.mjs";
 
 export const DOMAIN = Buffer.from("EMBERMESH-MANIFEST-1\0", "latin1");
 
@@ -21,27 +21,9 @@ export function newKey(): TestKey {
   return { priv: privateKey, hex: Buffer.from(jwk.x, "base64url").toString("hex") };
 }
 
-/** Minimal ustar writer (regular files). */
+/** A gzipped tar of regular files. */
 export function tarGz(files: Record<string, Uint8Array>): Buffer {
-  const parts: Buffer[] = [];
-  for (const [name, data] of Object.entries(files)) {
-    const h = Buffer.alloc(512);
-    h.write(name, 0, 100, "utf8");
-    h.write("0000600\0", 100);
-    h.write("0000000\0", 108);
-    h.write("0000000\0", 116);
-    h.write(data.length.toString(8).padStart(11, "0") + "\0", 124);
-    h.write("00000000000\0", 136);
-    h.write("        ", 148);
-    h.write("0", 156);
-    h.write("ustar\0" + "00", 257);
-    let sum = 0;
-    for (const b of h) sum += b;
-    h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
-    parts.push(h, Buffer.from(data), Buffer.alloc((512 - (data.length % 512)) % 512));
-  }
-  parts.push(Buffer.alloc(1024));
-  return gzipSync(Buffer.concat(parts));
+  return tarGzOf(files);
 }
 
 export interface FixtureOpts {
@@ -90,7 +72,14 @@ export async function makeFixture(
       board: "xiao-nrf52840",
       role: null,
     },
-    { path: "mystery.bin", size: 1, sha256: "0".repeat(64), kind: "future-kind" },
+    {
+      path: "mystery.bin",
+      size: 1,
+      sha256: "0".repeat(64),
+      kind: "future-kind",
+      board: null,
+      role: null,
+    },
   ];
   if (o.withEmWeb === true) {
     files.push({
@@ -137,6 +126,6 @@ export async function makeFixture(
       "tools/unlisted.bin": Buffer.from("never extracted"),
     }),
   );
-  await writeFile(path.join(root, "firmware.json"), JSON.stringify({ tags: [tag], tools: tag }));
+  await writeFile(path.join(root, "firmware.json"), JSON.stringify({ exclude: [] }));
   return { dir, tag, root };
 }

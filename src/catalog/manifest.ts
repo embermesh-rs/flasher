@@ -7,7 +7,10 @@
 import { MANIFEST_PUBKEYS_HEX, OTA_PUBKEY_HEX } from "../config/keys";
 import type { ImageSource } from "../ops/types";
 import { verifyManifest } from "../wasm/em";
+import { releaseRefusal } from "../../scripts/lib/releases-list.mjs";
+import { CapExceededError, gunzipCapped, readBodyCapped } from "./capped";
 import type { Manifest, ManifestFile } from "./types";
+import { readUstarMember, UstarError } from "./ustar";
 
 export type ManifestErrorCode =
   | "E_MANIFEST_FETCH"
@@ -20,7 +23,11 @@ export type ManifestErrorCode =
   | "E_MANIFEST_ENTRY"
   | "E_FILE_FETCH"
   | "E_FILE_SIZE"
-  | "E_FILE_HASH";
+  | "E_FILE_HASH"
+  | "E_TOOLS_FETCH"
+  | "E_TOOLS_FORMAT"
+  | "E_RELEASE_TOO_OLD"
+  | "E_RELEASE_EXCLUDED";
 
 export class ManifestError extends Error {
   code: ManifestErrorCode;
@@ -33,6 +40,9 @@ export class ManifestError extends Error {
 
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 export const MAX_FILE_BYTES = 64 * 1024 * 1024;
+/** The tools bundle as downloaded (gzip), and as it unpacks. */
+const MAX_TOOLS_GZ_BYTES = 32 * 1024 * 1024;
+const MAX_TOOLS_TAR_BYTES = 128 * 1024 * 1024;
 const TAG = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PATH = /^(tools\/)?[A-Za-z0-9._-]+$/;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -391,7 +401,12 @@ export interface Release {
   fetchVerified(entry: ManifestFile, signal?: AbortSignal): Promise<VerifiedImage>;
 }
 
-async function getBytes(url: string, code: ManifestErrorCode, limit: number, signal?: AbortSignal) {
+async function getBytes(
+  url: string,
+  code: ManifestErrorCode,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
   let res: Response;
   try {
     res = await fetch(url, signal ? { signal } : {});
@@ -399,15 +414,67 @@ async function getBytes(url: string, code: ManifestErrorCode, limit: number, sig
     throw new ManifestError(code, `could not fetch ${url}`, { cause: e });
   }
   if (!res.ok) throw new ManifestError(code, `${url} answered ${String(res.status)}`);
-  const length = Number(res.headers.get("content-length") ?? "0");
-  if (length > limit) throw new ManifestError(code, `${url} is larger than expected`);
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength > limit) throw new ManifestError(code, `${url} is larger than expected`);
-  return new Uint8Array(buf);
+  try {
+    return await readBodyCapped(res, limit);
+  } catch (e) {
+    if (e instanceof CapExceededError) {
+      throw new ManifestError(code, `${url} is larger than expected`, { cause: e });
+    }
+    throw new ManifestError(code, `could not read ${url}`, { cause: e });
+  }
 }
 
-/** Load `/firmware/<tag>/manifest.json`, check its signature and rules, and return the release. */
-export async function loadRelease(tag: string, signal?: AbortSignal): Promise<Release> {
+/** Download the tools bundle of a release and gunzip it. Returns the tar bytes. */
+async function fetchToolsTar(tag: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+  const gz = await getBytes(
+    `/firmware/${tag}/embermesh-tools-${tag}.tar.gz`,
+    "E_TOOLS_FETCH",
+    MAX_TOOLS_GZ_BYTES,
+    signal,
+  );
+  try {
+    return await gunzipCapped(gz, MAX_TOOLS_TAR_BYTES);
+  } catch (e) {
+    const why =
+      e instanceof CapExceededError ? "unpacks to more than expected" : "is not valid gzip data";
+    throw new ManifestError("E_TOOLS_FORMAT", `the tools bundle ${why}`, { cause: e });
+  }
+}
+
+/** Settles like `p`, but rejects at once with an AbortError when `signal` aborts. */
+function raceAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return p;
+  const gone = (): Error =>
+    signal.reason instanceof Error ? signal.reason : new DOMException("aborted", "AbortError");
+  if (signal.aborted) return Promise.reject(gone());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(gone());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
+  });
+}
+
+/** Which signed releases may be used at all: firmware.json's `exclude` and `minimum`. */
+export interface ReleasePolicy {
+  exclude: readonly string[];
+  minimum?: string | undefined;
+}
+
+/**
+ * Load `/firmware/<tag>/manifest.json`, check its signature and rules, and return the release.
+ * With a `policy`, a release whose SIGNED manifest tag is excluded or below the minimum is
+ * refused (E_RELEASE_EXCLUDED, E_RELEASE_TOO_OLD): the release list is not trusted to have
+ * left such a tag out. The page passes the policy of firmware.json.
+ */
+export async function loadRelease(
+  tag: string,
+  signal?: AbortSignal,
+  policy?: ReleasePolicy,
+): Promise<Release> {
   if (!TAG.test(tag)) throw new ManifestError("E_MANIFEST_TAG", "not a release tag");
   const keys = pinnedKeys();
   const base = `/firmware/${tag}/`;
@@ -437,6 +504,32 @@ export async function loadRelease(tag: string, signal?: AbortSignal): Promise<Re
     throw new ManifestError("E_MANIFEST_FORMAT", "manifest.json is not valid JSON", { cause: e });
   }
   const manifest = validateManifest(parsed, tag);
+  if (policy !== undefined) {
+    const why = releaseRefusal(manifest.tag, policy);
+    if (why === "excluded") {
+      throw new ManifestError("E_RELEASE_EXCLUDED", `release ${manifest.tag} is withdrawn`);
+    }
+    if (why !== null) {
+      throw new ManifestError("E_RELEASE_TOO_OLD", `release ${manifest.tag} is older than allowed`);
+    }
+  }
+
+  // One download of the tools bundle per release, however many tools files are asked for. It runs
+  // on its own controller, not on the first caller's signal: a caller that gives up must not
+  // fail the others. Each caller races its own signal against the shared promise. A failed
+  // download is not kept, so the next call tries again. The unpacked tar stays in memory for the
+  // life of the release object (at most MAX_TOOLS_TAR_BYTES), so later members need no download.
+  let toolsTar: Promise<Uint8Array<ArrayBuffer>> | null = null;
+  const tools = (sgn?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> => {
+    if (toolsTar === null) {
+      const p = fetchToolsTar(tag);
+      toolsTar = p;
+      p.catch(() => {
+        if (toolsTar === p) toolsTar = null;
+      });
+    }
+    return raceAbort(toolsTar, sgn);
+  };
 
   return {
     tag,
@@ -446,7 +539,27 @@ export async function loadRelease(tag: string, signal?: AbortSignal): Promise<Re
       if (own?.sha256 !== wanted.sha256 || own.size !== wanted.size) {
         throw new ManifestError("E_MANIFEST_ENTRY", `${wanted.path} is not in this manifest`);
       }
-      const data = await getBytes(`${base}${own.path}`, "E_FILE_FETCH", own.size, sgn);
+      let data: Uint8Array<ArrayBuffer>;
+      if (own.path.startsWith("tools/")) {
+        // The manifest lists the bundle's members by their path in the archive.
+        let member: Uint8Array<ArrayBuffer> | null;
+        try {
+          member = readUstarMember(await tools(sgn), own.path);
+        } catch (e) {
+          if (e instanceof UstarError) {
+            throw new ManifestError("E_TOOLS_FORMAT", `the tools bundle is damaged: ${e.message}`, {
+              cause: e,
+            });
+          }
+          throw e;
+        }
+        if (member === null) {
+          throw new ManifestError("E_TOOLS_FORMAT", `${own.path} is not in the tools bundle`);
+        }
+        data = member;
+      } else {
+        data = await getBytes(`${base}${own.path}`, "E_FILE_FETCH", own.size, sgn);
+      }
       if (data.length !== own.size) {
         throw new ManifestError(
           "E_FILE_SIZE",

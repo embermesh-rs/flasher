@@ -336,7 +336,9 @@ export function extractFromTarGz(gz, wanted) {
  * Downloads and verifies one tag. Returns the verified files; writes nothing.
  * @param {{ tag: string, source: AssetSource, pubkeysHex: readonly string[], otaKeyHex: string, wantKinds?: (kind: string) => boolean }} o
  * @returns {Promise<{ manifestBytes: Uint8Array, sigBytes: Uint8Array, manifest: ParsedManifest,
- *   files: Map<string, Uint8Array> }>}
+ *   files: Map<string, Uint8Array>, toolsTarball: Uint8Array | null }>}
+ *   `files` holds the tools/ members unpacked; `toolsTarball` is the bundle itself (null when no
+ *   wanted entry is in it), as published.
  */
 export async function loadVerifiedTag(o) {
   assertTag(o.tag);
@@ -357,8 +359,11 @@ export async function loadVerifiedTag(o) {
     checkEntryBytes(e, bytes);
     files.set(e.path, bytes);
   }
+  /** @type {Uint8Array | null} */
+  let toolsTarball = null;
   if (tools.length > 0) {
     const tarball = await o.source.getAsset(`embermesh-tools-${o.tag}.tar.gz`);
+    toolsTarball = tarball;
     const got = extractFromTarGz(tarball, new Set(tools.map((e) => e.path)));
     for (const e of tools) {
       const bytes = got.get(e.path);
@@ -369,7 +374,7 @@ export async function loadVerifiedTag(o) {
       files.set(e.path, bytes);
     }
   }
-  return { manifestBytes, sigBytes, manifest, files };
+  return { manifestBytes, sigBytes, manifest, files, toolsTarball };
 }
 
 /**

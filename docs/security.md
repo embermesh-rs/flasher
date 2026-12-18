@@ -28,10 +28,18 @@ every file of the release with its size and SHA-256.
    SoftDevice, and a bootloader package must carry the unlock revision. A bootloader update and the
    wipe tool only ever come from a signed release, never from a local file.
 
-The checks run twice. At build time, `npm run fetch` and `npm run verify-firmware` (also inside the
-Docker build) check everything and fail on any difference, including a file the manifest does not
-list. In your browser, the page checks the signature and each file again. Nothing from a release is
-written to a node before both pass.
+The checks run in your browser, every time. Nothing from a release is written to a node before they
+pass. The site's own server is not a trust anchor: `/firmware/*` is a same-origin caching proxy of the
+GitHub releases (`deploy/`). It can serve a wrong, stale or hostile answer, and the page then rejects
+it: the manifest signature must verify with a pinned key, and every file's size and SHA-256 must match
+the signed manifest. Files that the release packs into its tools bundle (`tools/...` in the manifest)
+are read out of `embermesh-tools-<tag>.tar.gz` in the browser (download capped at 32 MiB, unpacked
+size at 128 MiB, at most 256 archive entries, regular files with the exact name only) and then pass
+the same size and hash check. The list of releases (`/firmware/releases.json`) is not trusted either:
+it only decides which tags are offered, and it is read with a 4 MiB cap and validated. A wrong or
+stale list can still offer an older release that is genuinely signed. The page therefore refuses a
+release whose signed manifest tag is in `firmware.json`'s `exclude` or below its `minimum`, and offers
+the tags sorted by version, not by date. Those limits ship with the site image, not with the list.
 
 The manifest key and the OTA key are different keys. The release workflow refuses to run if they are
 equal.
@@ -40,8 +48,8 @@ equal.
 
 Signing protects against:
 
-- a wrong or damaged file in the mirror;
-- someone swapping a firmware file in the mirror or in transit without the signing key;
+- a wrong or damaged file in the proxy cache;
+- someone swapping a firmware file in the proxy cache or in transit without the signing key;
 - a release that was not built and signed by the release workflow;
 - mistakes: a file for another board or role, a stale release.
 
@@ -118,11 +126,13 @@ made for. The page says this when you restore an unencrypted file, and never mar
 
 ## Revoking a release
 
-To stop the site from offering a release, remove its tag from `firmware.json` and deploy a new build.
-The new build no longer contains that release, and the build fails if a stale release directory is
-left over. A removal does not reach a page that someone already has open or cached until they reload
-it. To stop trusting a signing key, remove it from `src/config/keys.ts`
-and deploy. See [maintaining.md](maintaining.md).
+Deleting a GitHub release or turning it back into a draft does not revoke it for users: the proxy
+caches release assets, and a stale list can keep offering the tag. To revoke a release, add its tag
+to `"exclude"` in `firmware.json` and/or raise `"minimum"`, and deploy a new site image. The page
+checks both against the tag in the signed manifest. The release list is cached for five minutes by
+the proxy, and a page that someone already has open or cached keeps what it loaded until they reload
+it. To stop trusting a signing key, remove it from `src/config/keys.ts` and deploy. See
+[maintaining.md](maintaining.md).
 
 ## The Bluetooth update page
 

@@ -20,45 +20,9 @@ jobs:
     permissions:
       contents: read
 
-  # Fetches and verifies firmware with a read-only token and no package write access.
-  firmware:
-    name: fetch and verify firmware
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
-      # Verifies against the keys pinned in src/config/keys.ts; no override flags. With nothing
-      # listed in firmware.json it writes an empty catalog; otherwise it refuses placeholder keys.
-      - name: Fetch and verify firmware
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/fetch-firmware.mjs
-      - name: Stage firmware and generated catalog
-        run: |
-          mkdir -p public/firmware out/public/firmware out/src/generated
-          cp -a public/firmware/. out/public/firmware/
-          cp src/generated/releases.ts out/src/generated/releases.ts
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: firmware
-          path: out
-          retention-days: 1
-          include-hidden-files: false
-
   publish:
     name: build and push image
-    needs: [check, firmware]
+    needs: check
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -77,15 +41,6 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: firmware
-          path: .
-      # verify-firmware.mjs uses only node: built-ins and scripts/lib, so no npm install here.
-      - name: Re-verify firmware
-        run: |
-          mkdir -p public/firmware
-          node scripts/verify-firmware.mjs
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -113,12 +68,11 @@ jobs:
         with:
           context: .
           file: deploy/Dockerfile
-          build-contexts: firmware=public/firmware
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # No layer cache: the firmware stage must never be reused from an earlier build.
+          # No layer cache: every published image is built from scratch.
           no-cache: true
           provenance: false
           sbom: false

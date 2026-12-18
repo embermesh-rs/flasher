@@ -131,6 +131,30 @@ would write over the node's identity and contacts while you chose to keep them. 
 accepted file types: an EmberMesh or other ESP32-S3 image, a UF2 for nRF52840, Intel HEX for
 nRF54L15.
 
+## Untested boards
+
+Some boards in the list carry an **Untested** mark, in the picker and next to the board's name once
+you choose it. It means EmberMesh ships firmware for the board, but nobody has yet proven that
+firmware on real hardware. **Expect bugs**, and do not install it on a node you rely on. The mark is
+a word in an outlined badge, not just a colour, and the warning above the actions stays on screen
+while an untested board is chosen. Boards are listed with the tested ones first, then the untested
+ones. Searching for "untested" finds them all.
+
+**The acknowledgement.** To install a release on an untested board, tick **I understand this may
+have bugs.** on the Install tab. Until you do, **Install** does nothing: choosing it moves you to the
+box and says "Tick the box above to install". The page remembers the tick for that board, in this
+browser only. It then says "You acknowledged this for <board> on this browser", with a **Clear**
+button that forgets it. Nothing else is held back: **Back up** and **Restore** never ask, and
+updating a node that already runs EmberMesh on that board needs no tick either. You can still back
+up and restore the node as usual.
+
+**Tell us how it went.** We are looking for testers. After an install on an untested board the page
+asks you to report how it went, and a failed install offers **Report this failure**. Both open the
+hardware test report form on GitHub in a new tab, with only the board name and the release filled
+in. Describe what you did and what happened. Do not put keys, PINs or passwords in the report. The
+run log can show your node's ID (its MAC address, USB serial or device ID), its name and public
+key, and a GPS position, so remove all of those from the log before you paste it.
+
 ## Back up
 
 Reads the node and saves a file. Use it before anything risky.
