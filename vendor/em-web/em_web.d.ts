@@ -18,6 +18,8 @@ export interface BackupFile {
     addr: number;
     size: number;
 }
+export type BoardReleaseStatus = "released" | "untested" | "unreleased";
+
 export interface BoardInfo {
     name: string;
     alias: string;
@@ -27,6 +29,7 @@ export interface BoardInfo {
     data: Region[];
     ext: Region | null;
     backupFiles: BackupFile[];
+    status: BoardReleaseStatus;
 }
 
 export type Format = "EspMerged" | "EspApp" | "Uf2" | "IntelHex" | "Elf" | "RawBin";
