@@ -177,9 +177,11 @@ writes anything.
 A backup taken earlier in the same browser tab counts. Reloading the page loses it. On an ESP32-S3 it
 must also match what is on the node now: before it asks you anything, the page compares the partition
 table and, unless you install a release that keeps the data of an EmberMesh node, the pairings and
-stored data. A node that ran since the backup has usually saved something, so back up and then install
-right after, without disconnecting in between. If the page says the backup is older than what is on the
-node, take a new one.
+stored data. Erased data does not count as a change, nor does the partition table that an EmberMesh
+install wrote, so an install that stopped can be run again with the same backup. A node that ran since
+the backup has usually saved something, so back up and then install right after, without disconnecting
+in between. If the page says the backup is older than what is on the node,
+take a new one.
 
 **A new node.** When a backup would be required (and the node is not an nRF54L15), Install shows
 **This is a new node: install without a backup**. Tick it and the page skips the backup. It asks

@@ -75,6 +75,23 @@ describe("otadata", () => {
     expect(label(bootPartition(withFactory, [blank, blank]))).toBe("factory");
     expect(bootPartition([], null)).toBeNull();
   });
+
+  it("knows no slot when the one the bootloader picks is not in the table", () => {
+    const slot = (n: number) => ({
+      type: 0,
+      subtype: 0x10 + n,
+      offset: 0x10000 * (n + 1),
+      size: 0x10000,
+      label: `ota_${String(n)}`,
+    });
+    const gap = [slot(2), slot(0)];
+    // (seq - 1) % 2 slots, by subtype: ota_0 or ota_1, never ota_2.
+    expect(label(bootPartition(gap, [otaEntry(1)]))).toBe("ota_0");
+    expect(bootPartition(gap, [otaEntry(2)])).toBeNull();
+    expect(label(bootPartition(gap, [otaEntry(3)]))).toBe("ota_0");
+    expect(label(bootPartition(gap, null))).toBe("ota_0");
+    expect(bootPartition([slot(1)], null)).toBeNull();
+  });
 });
 
 describe("app descriptor", () => {

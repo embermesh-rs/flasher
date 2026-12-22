@@ -766,10 +766,10 @@ export async function flash(
   if (blankKept && !skip && backup === null) {
     ctx.log("info", "No firmware on the node, and its data is kept: no backup needed.");
   }
-  // ESP32-S3: a backup this install relies on must be of the node as it is now.
+  // ESP32-S3: a backup this install relies on must hold what is on the node now.
   if (isEsp(d) && backup !== null && (unproven || needed || !r.keepData)) {
     const data = !r.keepData || !(r.image instanceof VerifiedImage) || id.firmware !== "embermesh";
-    await requireCurrentEspBackup(d, id, backup, data, ctx);
+    await requireCurrentEspBackup(d, id, backup, data, unproven, ctx);
     checkAbort(ctx);
   }
   // One confirm for the one decision: the facts, then each thing the user agrees to.

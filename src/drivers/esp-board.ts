@@ -22,7 +22,7 @@ const APP_READ_LEN = APP_DESC_OFFSET + APP_DESC_LEN;
 const OTADATA_SECTOR = 0x1000;
 
 export interface BootedApp {
-  /** The partition the bootloader starts; null when the table has no app. */
+  /** The partition the bootloader starts; null when the table has none, or not the slot it picks. */
   part: Partition | null;
   /** The first bytes of the app; empty when there is none or it cannot be read. */
   head: Uint8Array;
