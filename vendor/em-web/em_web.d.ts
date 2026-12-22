@@ -20,6 +20,55 @@ export interface BackupFile {
 }
 export type BoardReleaseStatus = "released" | "untested" | "unreleased";
 
+/** A USB id the browser's port chooser filters on; `pid` null: any product of that vendor. */
+export interface UsbFilter { vid: number; pid: number | null }
+export interface BoardPorts {
+    /** The running app's port. */
+    app: UsbFilter[];
+    /** The port in the bootloader. */
+    bootloader: UsbFilter[];
+    /** Ids that only ever mean the bootloader's serial-only DFU mode. */
+    serialOnly: UsbFilter[];
+    /** The maint tool's port. */
+    maint: UsbFilter[];
+}
+/** How to bring an nRF52840 board's bootloader up by hand. */
+export interface BootloaderHints {
+    /** The reset control as a noun phrase; null: the board has none. */
+    reset: string | null;
+    /** No reset button: how to open the bootloader, imperative phrase, no full stop. */
+    enter: string | null;
+    /** No reset button: how to force a restart, imperative phrase, no parentheses, no full stop. */
+    restart: string | null;
+    /** OTAFIX Bluetooth DFU name. */
+    bleName: string | null;
+    /** OTAFIX drive label. */
+    drive: string | null;
+    /** The vendor bootloader's drive label where it differs. */
+    stockDrive: string | null;
+    /** Extra sentences when the drive's Board-ID is unknown. */
+    unknownIdNote: string | null;
+}
+export interface BoardPage {
+    /** The name a person knows the board by. */
+    title: string;
+    maker: string;
+    /** Other search words, space separated, "" for none. */
+    aliases: string;
+    check: string | null;
+    antenna: string | null;
+    connect: string | null;
+    downloadMode: string | null;
+    /** All empty for nRF54L15 (WebUSB probe). */
+    ports: BoardPorts;
+    /** nRF52840 only, null elsewhere. */
+    hints: BootloaderHints | null;
+    /** The OTAFIX update passed on the bench on this board. */
+    otafixTested: boolean;
+    /** The GDFU install passed on the bench on this board. */
+    gdfuTested: boolean;
+}
+
 export interface BoardInfo {
     name: string;
     alias: string;
@@ -30,6 +79,16 @@ export interface BoardInfo {
     ext: Region | null;
     backupFiles: BackupFile[];
     status: BoardReleaseStatus;
+    /** How the board's USB port reaches the chip; null for the nRF boards (no ESP32-S3). */
+    usb: "usb-serial-jtag" | "uart-bridge" | null;
+    /** USB vendor and product ids of the port in `usb` (the bridge's, or the chip's own). */
+    usbIds: { vid: number; pid: number }[];
+    /** Bytes of PSRAM inside the chip's package, as the board's chip variant has it; null when the board does not declare it. */
+    embeddedPsram: number | null;
+    /** The start of the project name in the app descriptor of this board's images; null for a board whose images carry no marker. */
+    appMarker: string | null;
+    /** What the flasher shows for the board. */
+    page: BoardPage;
 }
 
 export type Format = "EspMerged" | "EspApp" | "Uf2" | "IntelHex" | "Elf" | "RawBin";
@@ -50,6 +109,19 @@ export interface Verdict {
     refusals: Finding[];
 }
 export type TableKind = { kind: "ours" } | { kind: "foreign"; why: string } | { kind: "blank" };
+/** What an ESP32-S3 app's descriptor says about its board; `board` is the canonical name. */
+export type EspAppBoard =
+| { kind: "none" }
+| { kind: "unmarked" }
+| { kind: "marked"; alias: string; board: string };
+/** The board gate for an image onto a node whose table is ours: go on, go on only with a current backup of the node, or the refusal code. */
+export type EspBoardGate = "pass" | "needs-backup" | "E_ESP_OTHER_BOARD";
+/** The chip's embedded PSRAM against the board's. In a contradiction, `alsoLooksLike` is a second board with the same chip as `looksLike`, which the eFuse cannot tell apart; name both. */
+export type EspPsramCheck =
+| { kind: "notChecked" }
+| { kind: "match"; found: string }
+| { kind: "unread"; expected: string }
+| { kind: "contradiction"; expected: string; found: string; looksLike: string | null; alsoLooksLike: string | null };
 export interface EspReleaseLayout {
     boot: Region;
     appSlot: Region;
@@ -95,6 +167,16 @@ export interface OtafixPlan {
     from: string;
     to: string;
     appBase: number;
+}
+
+export interface GdfuPlan {
+    from: string;
+    to: string;
+    appBase: number;
+    /** The installed bootloader is not GDFU. */
+    switching: boolean;
+    /** The same version is installed again (to change the radio band). */
+    reinstall: boolean;
 }
 
 export type MaintCmd = 1 | 2 | 3 | 4 | 5;
@@ -166,8 +248,9 @@ export function appFromCurrentUf2(board: string, current: Uint8Array): Uint8Arra
 export function boardText(board: string, source: string, device: string | null): string;
 
 /**
- * Every board: name, alias, chip, flash size, app window, data windows, external flash and the
- * files a backup of it holds. The single source of the site's board layouts.
+ * Every board: name, alias, chip, flash size, app window, data windows, external flash, the
+ * files a backup of it holds and what the flasher shows for it. The single source of the site's
+ * boards.
  */
 export function boards(): BoardInfo[];
 
@@ -216,6 +299,31 @@ export function envelopeHeader(p: EnvelopeParams): Uint8Array;
 export function envelopeParse(file: Uint8Array): EnvelopeParams & { ciphertextOffset: 48 };
 
 /**
+ * Which board the app descriptor at the start of an ESP32-S3 app (`head`: the first bytes of
+ * the slot the bootloader starts, at least 0x70) marks. Never throws: a short or hostile
+ * buffer is `{ kind: "none" }` or `{ kind: "unmarked" }`.
+ */
+export function espAppBoard(head: Uint8Array): EspAppBoard;
+
+/**
+ * The board gate (`cargo xtask flash`'s) for an image for `board` onto a node of ours (its
+ * partition table is ours for `board`: `espTableKind` said `ours`) whose active app starts with
+ * `head`: `"pass"`, `"needs-backup"` (go on only with a current backup of the node) or the
+ * refusal code `"E_ESP_OTHER_BOARD"` (refused, backup or not). Throws `E_BOARD_UNKNOWN` for an
+ * unknown board and `E_INPUT` for a board that is not an ESP32-S3.
+ */
+export function espBoardGate(board: string, head: Uint8Array): EspBoardGate;
+
+/**
+ * Judges the chip's embedded PSRAM, from eFuse block 1 words 4 and 5 (`0x60007054` and
+ * `0x60007058`), for `board`. Leave `word5` out (`undefined` or `null`) when it was not read:
+ * the result is then `unread` (warn and go on), never a reading of "no PSRAM". `contradiction`
+ * refuses. Throws `E_BOARD_UNKNOWN` for an unknown board, `E_INPUT` for a board that is not an
+ * ESP32-S3 or a word that is not a 32-bit unsigned integer.
+ */
+export function espPsramCheck(board: string, word4: number, word5: number | undefined): EspPsramCheck;
+
+/**
  * Where the parts of a merged ESP32-S3 release go on the flash. Throws unless the image's
  * partition table is EmberMesh's own for the board.
  */
@@ -225,6 +333,21 @@ export function espReleaseLayout(board: string, merged: Uint8Array): EspReleaseL
  * Whether an ESP32-S3 partition table (0x1000 bytes at 0x8000) is EmberMesh's own for the board.
  */
 export function espTableKind(board: string, table: Uint8Array): TableKind;
+
+/**
+ * Checks the `INFO_UF2.TXT` read after a GDFU install: it must show the pinned version and
+ * Board-ID, else `E_GDFU_NOT_APPLIED`.
+ */
+export function gdfuAfterCheck(infoText: string, pinnedJson: string): void;
+
+/**
+ * Decides whether the pinned GDFU bootloader (`pinnedJson`: the manifest's `bootloader`
+ * object) may be installed on `board` over the one `infoText` (`INFO_UF2.TXT`) describes.
+ * `reinstall` allows the installed version again, to change the radio band. Throws
+ * `E_GDFU_INPUT`, `E_GDFU_BOARD`, `E_GDFU_SD`, `E_GDFU_NOT_NEWER`, `E_GDFU_VERSION`, or
+ * `E_BOOT_INFO` / `E_LAYOUT`.
+ */
+export function gdfuCheck(board: string, infoText: string, pinnedJson: string, reinstall: boolean): GdfuPlan;
 
 /**
  * Checks an ESP32-S3 OTA package for `board` and `role` (the xtask role name) without its
@@ -293,6 +416,14 @@ export function parseBootInfo(text: string): BootInfo;
 export function parseManifestSig(text: string): Uint8Array;
 
 /**
+ * What to check before going on with `board` when the bootloader drive `info` describes may be
+ * another board's too. `null` means that no warning is defined for this case, not that the identity
+ * is unique: the RAK3401 and the RAK4631 share a stock bootloader, and the RAK3401 gets `null`. A
+ * warning only: [`check_boot_info_js`] makes the refusals. Throws `E_BOARD_UNKNOWN` for an unknown board.
+ */
+export function sharedBootloaderWarning(board: string, info: BootInfo): string | null;
+
+/**
  * Reads and checks a backup archive (a ustar tar) for the board. The tar is taken by value
  * and zeroed before it is freed, so the files (private keys) do not stay in this module's
  * memory.
@@ -327,8 +458,13 @@ export interface InitOutput {
     readonly decryptBackup: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly envelopeHeader: (a: any) => [number, number, number, number];
     readonly envelopeParse: (a: number, b: number) => [number, number, number];
+    readonly espAppBoard: (a: number, b: number) => any;
+    readonly espBoardGate: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly espPsramCheck: (a: number, b: number, c: any, d: any) => [number, number, number];
     readonly espReleaseLayout: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly espTableKind: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly gdfuAfterCheck: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly gdfuCheck: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly inspectOta: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly maintCheckInfo: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly maintEncode: (a: any, b: any, c: number, d: number) => [number, number, number, number];
@@ -345,6 +481,7 @@ export interface InitOutput {
     readonly packArchive: (a: number, b: number, c: any) => [number, number, number];
     readonly parseBootInfo: (a: number, b: number) => [number, number, number];
     readonly parseManifestSig: (a: number, b: number) => [number, number, number, number];
+    readonly sharedBootloaderWarning: (a: number, b: number, c: any) => [number, number, number];
     readonly unpackArchive: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly verifyManifest: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly verifyOta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
