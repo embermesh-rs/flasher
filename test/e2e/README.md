@@ -3,7 +3,8 @@
 Standalone scripts for UI checks and UX screenshots. They are **not** part of `npm test`, and
 `test/e2e` is excluded from `tsc`, eslint and prettier. Nothing here touches hardware: the default page
 gets a stub `navigator.serial` that never lists or opens a port, and device states use the
-simulated node at `?demo=1`.
+simulated node at `?demo=1`. The action tabs show only for a connected node, so outside the demo the
+scripts see the board list and the chosen board, not the tabs.
 
 No browser or driver is installed by this repo. Playwright and axe-core are resolved with Node's
 normal lookup, so point `NODE_PATH` at a `node_modules` that has `playwright` and `axe-core`

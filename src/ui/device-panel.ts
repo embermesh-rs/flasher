@@ -1,9 +1,9 @@
-// Device panel: the picker, what we know about the board, and the flash map.
-import { fill, h } from "./dom";
-import type { FlashMap } from "./flashmap";
-import { boardTag, type Picker } from "./picker";
+// The chosen board: its name and connection, the warnings, and what to do before connecting.
+import { fill, fold, h, type Child } from "./dom";
+import { boardPill } from "./picker";
 import { REPORT_LINK_TEXT, reportLink, UNTESTED_TITLE, UNTESTED_WARN_ID } from "./untested";
 import { CONNECT_STEPS, pickStepList } from "./userport";
+import type { Chip } from "../wasm/types";
 import type { UiBoard } from "./state";
 
 /** One line of the facts list. */
@@ -41,48 +41,48 @@ export interface ConnectionView {
 }
 
 export interface DevicePanelDeps {
-  picker: Picker;
-  map: FlashMap;
   connection: ConnectionView;
   /** Tag of the loaded release, for the report link; null while none is loaded. */
   releaseTag: string | null;
+  /** A run or a connect is going on: the board cannot be changed or disconnected. */
+  locked: boolean;
+  /** Why there is nothing to install on this board, said before connecting; null otherwise. */
+  noFirmware: string | null;
+  /** The wipe file download, which needs no connection; null when the release has none. */
+  wipe: HTMLElement | null;
   onConnect(): void;
   onDisconnect(): void;
+  onChange(): void;
 }
 
-export function renderDevicePanel(
-  host: HTMLElement,
-  board: UiBoard | null,
-  deps: DevicePanelDeps,
-): void {
-  if (board === null) {
-    const heading = h("h2", { id: "device-h", tabindex: "-1" }, "Connect a node");
-    fill(
-      host,
-      h(
-        "div",
-        { class: "empty" },
-        heading,
-        h(
-          "p",
-          {},
-          "Plug the node in over USB. For an nRF54L15, plug in the XIAO's own USB port: its built-in probe does the work. Chrome then asks which port to use.",
-        ),
-        deps.picker.element,
-        h(
-          "p",
-          { class: "small-note" },
-          "Linux: your user needs serial access (dialout) and a udev rule for the probe. Stock ZephCore on an ESP32-S3: hold BOOT while you plug it in.",
-        ),
-      ),
-    );
-    host.setAttribute("aria-labelledby", "device-h");
-    return;
+/** How to plug in, by chip: an nRF54L15 is reached through the debug probe on the board. */
+function connectText(chip: Chip): string {
+  return chip === "nRF54L15"
+    ? "Plug in the board's own USB port: its built-in debug probe does the work. The browser then asks which device to use."
+    : "Use a USB data cable. The browser then asks which port to use.";
+}
+
+/** What to try when the browser's list does not show the node. */
+function missingText(chip: Chip): string {
+  switch (chip) {
+    case "ESP32-S3":
+      return "Try another cable: some only charge. On Linux, your user needs serial access (dialout). Stock ZephCore: hold BOOT while you plug the board in.";
+    case "nRF52840":
+      return "Try another cable: some only charge. On Linux, your user needs serial access (dialout).";
+    case "nRF54L15":
+      return "Try another cable: some only charge. On Linux, the probe needs a udev rule.";
   }
-  const tag = boardTag(board);
-  const untested = board.status === "untested";
+}
+
+function action(key: string, label: string, disabled: boolean, onClick: () => void): HTMLElement {
+  const button = h("button", { type: "button", class: "btn", "data-key": key, disabled }, label);
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+/** The notes of the board and the Connect button, until the node is connected. */
+function beforeConnect(host: HTMLElement, board: UiBoard, deps: DevicePanelDeps): HTMLElement {
   const c = deps.connection;
-  const connected = c.status === "connected";
   const connect = h(
     "button",
     {
@@ -96,75 +96,133 @@ export function renderDevicePanel(
   connect.addEventListener("click", () => {
     deps.onConnect();
   });
-  const disconnect = h(
-    "button",
-    { type: "button", class: "btn", "data-key": "disconnect" },
-    "Disconnect",
+  const notes = board.notes ?? [];
+  return h(
+    "div",
+    { class: "prep" },
+    notes.length === 0
+      ? null
+      : h(
+          "section",
+          { class: "notes", "aria-labelledby": "notes-h" },
+          h("h3", { id: "notes-h" }, "Before you connect"),
+          h("ul", {}, ...notes.map((n) => h("li", {}, n))),
+        ),
+    h(
+      "section",
+      { class: "plug", "aria-labelledby": "plug-h" },
+      h("h3", { id: "plug-h" }, "Plug it in and connect"),
+      h("p", { class: "mute" }, connectText(board.chip)),
+      connect,
+      c.error === null ? null : h("div", { class: "warn danger mt-14", role: "alert" }, c.error),
+      c.note === null ? null : h("p", { class: "plain-note mt-14", role: "status" }, c.note),
+      board.chip === "nRF52840" && c.status === "disconnected" ? pickStepList(CONNECT_STEPS) : null,
+      h(
+        "p",
+        { class: "hint" },
+        board.chip === "nRF52840"
+          ? "Connect reads which port the node is on and the firmware version it reports, and leaves it running. An action then checks the board properly (and restarts it into its bootloader). Nothing is written until you choose an action and confirm it."
+          : "Connect reads the node and shows what it is running. Nothing is written until you choose an action and confirm it.",
+      ),
+      fold(
+        host,
+        "fold-missing",
+        "The node is not in the list",
+        false,
+        h("p", {}, missingText(board.chip)),
+        h("p", { class: "mute" }, `Connection: ${board.via}. Flash: ${board.flash}.`),
+      ),
+      deps.wipe === null
+        ? null
+        : fold(host, "fold-wipe", "Wipe file for this board", false, deps.wipe),
+    ),
   );
-  disconnect.addEventListener("click", () => {
-    deps.onDisconnect();
-  });
+}
+
+export function renderDevicePanel(host: HTMLElement, board: UiBoard, deps: DevicePanelDeps): void {
+  const untested = board.status === "untested";
+  const c = deps.connection;
+  const connected = c.status === "connected";
+  const state = connected
+    ? "Connected"
+    : c.status === "connecting"
+      ? "Connecting"
+      : "Not connected";
   host.setAttribute("aria-labelledby", "device-h");
-  fill(
-    host,
+  const content: Child[] = [
     h(
       "div",
-      { class: "dev-head" },
+      { class: "board-bar" },
       h(
         "div",
-        {},
+        { class: "board-id" },
         h(
-          "h2",
-          {
-            id: "device-h",
-            tabindex: "-1",
-            "aria-describedby": untested ? UNTESTED_WARN_ID : null,
-          },
-          board.name,
-          untested ? " " : null,
-          // Visible text and a tooltip: the status never rests on colour or hover alone.
-          untested
-            ? h("span", { class: "badge b-warn outline", title: UNTESTED_TITLE }, "Untested")
-            : null,
-        ),
-        h("div", { class: "lead tight" }, board.via),
-      ),
-      c.simulated
-        ? h("span", { class: "badge b-warn" }, "Simulated node")
-        : h(
-            "span",
-            { class: connected ? "badge b-ok" : "badge b-warn", role: "status" },
-            connected ? "Connected" : c.status === "connecting" ? "Connecting" : "Not connected",
+          "div",
+          { class: "board-title" },
+          h(
+            "h2",
+            {
+              id: "device-h",
+              tabindex: "-1",
+              "aria-describedby": untested ? UNTESTED_WARN_ID : null,
+            },
+            board.name,
           ),
+          // Visible text and a tooltip: the status never rests on colour or hover alone.
+          boardPill(board),
+        ),
+        h(
+          "p",
+          { class: "board-state" },
+          h("span", { role: "status" }, `${state}.`),
+          ` ${board.chip}`,
+          c.simulated ? " " : null,
+          c.simulated ? h("span", { class: "badge b-warn" }, "Simulated node") : null,
+        ),
+      ),
+      connected
+        ? action("disconnect", "Disconnect", deps.locked, () => {
+            deps.onDisconnect();
+          })
+        : null,
+      action("change-board", "Change board", deps.locked, () => {
+        deps.onChange();
+      }),
+      connected && c.facts.length > 0
+        ? h(
+            "dl",
+            { class: "facts" },
+            ...c.facts.map((f) =>
+              h(
+                "div",
+                {},
+                h("dt", {}, f.label),
+                h(
+                  "dd",
+                  f.mono === true ? { class: "mono" } : {},
+                  f.value,
+                  f.badge === undefined ? null : " ",
+                  f.badge === undefined ? null : h("span", { class: "badge b-warn" }, f.badge),
+                ),
+              ),
+            ),
+          )
+        : null,
     ),
-    h("div", { class: "row mt-12" }, deps.picker.element, connected ? disconnect : connect),
     untested
       ? h(
           "div",
-          { class: "warn mt-14", id: UNTESTED_WARN_ID },
+          { class: "warn mt-14", id: UNTESTED_WARN_ID, title: UNTESTED_TITLE },
           h("b", {}, "Untested board."),
           " This firmware has not been proven on this hardware yet. Expect bugs, and do not use it on a node you rely on. Back up first. ",
           reportLink(board.name, deps.releaseTag, REPORT_LINK_TEXT),
         )
       : null,
-    c.status !== "connected" && board.notes !== undefined && board.notes.length > 0
+    board.status === "soon"
       ? h(
           "div",
-          { class: "warn mt-14", role: "note" },
-          h("b", {}, "Before you connect."),
-          ...board.notes.map((n) => h("p", {}, n)),
-        )
-      : null,
-    c.error === null ? null : h("div", { class: "warn danger mt-14", role: "alert" }, c.error),
-    c.note === null ? null : h("p", { class: "plain-note mt-14", role: "status" }, c.note),
-    c.status === "disconnected" && board.chip === "nRF52840" ? pickStepList(CONNECT_STEPS) : null,
-    c.status === "disconnected" && c.error === null
-      ? h(
-          "p",
-          { class: "small-note" },
-          board.chip === "nRF52840"
-            ? "Connect reads which port the node is on and the firmware version it reports, and leaves it running. An action then checks the board properly (and restarts it into its bootloader). Nothing is written until you choose an action and confirm it."
-            : "Connect reads the node and shows what it is running. Nothing is written until you choose an action and confirm it.",
+          { class: "warn mt-14" },
+          "No EmberMesh image for this board yet. Back up and erase work; Install will list images once released.",
         )
       : null,
     c.stale
@@ -174,31 +232,10 @@ export function renderDevicePanel(
           "The node was written to since these facts were read. Disconnect and connect again to refresh them.",
         )
       : null,
-    h(
-      "dl",
-      { class: "facts" },
-      ...c.facts.flatMap((f) => [
-        h("dt", {}, f.label),
-        h(
-          "dd",
-          f.mono === true ? { class: "mono" } : {},
-          f.value,
-          f.badge === undefined ? null : " ",
-          f.badge === undefined ? null : h("span", { class: "badge b-warn" }, f.badge),
-          f.label === "Flash" && tag !== "" && !untested ? " " : null,
-          f.label === "Flash" && tag !== "" && !untested
-            ? h("span", { class: "badge b-warn" }, tag)
-            : null,
-        ),
-      ]),
-    ),
-    board.status === "soon"
-      ? h(
-          "div",
-          { class: "warn mt-14" },
-          "No EmberMesh image for this board yet. Back up and erase work; Install will list images once released.",
-        )
+    !connected && deps.noFirmware !== null
+      ? h("div", { class: "warn mt-14" }, deps.noFirmware)
       : null,
-    deps.map.element,
-  );
+    connected ? null : beforeConnect(host, board, deps),
+  ];
+  fill(host, ...content);
 }

@@ -30,9 +30,7 @@ describe("what to know before connecting", () => {
     vi.stubGlobal("document", doc);
     const el = (): HTMLElement => doc.createElement("div") as unknown as HTMLElement;
     const host = el();
-    const deps = {
-      picker: { element: el() },
-      map: { element: el() },
+    const deps: DevicePanelDeps = {
       connection: {
         status,
         error: null,
@@ -42,10 +40,16 @@ describe("what to know before connecting", () => {
         simulated: false,
       },
       releaseTag: null,
+      locked: false,
+      noFirmware: null,
+      wipe: null,
       onConnect: () => undefined,
       onDisconnect: () => undefined,
-    } as unknown as DevicePanelDeps;
-    renderDevicePanel(host, toUiBoard(info), deps);
+      onChange: () => undefined,
+    };
+    const board = toUiBoard(info);
+    if (board === null) throw new Error(`no page for ${info.name}`);
+    renderDevicePanel(host, board, deps);
     return host.textContent;
   }
   it("shows a board's look-alikes, antenna and port notes until it is connected", () => {

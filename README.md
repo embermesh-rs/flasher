@@ -41,10 +41,10 @@ release lists for your board.
 
 The page runs in your browser. Firmware files are requested from the same site (a caching proxy of the
 EmberMesh GitHub releases), not from a third-party origin, and the page checks them before use. Backup
-files are built and (optionally) encrypted in your browser and saved to your computer. The only
-state kept between page loads is a short note in `sessionStorage` saying which operation was running,
-so the page can warn you if you closed it half-way. It holds no keys and no data. Fonts are
-self-hosted.
+files are built and (optionally) encrypted in your browser and saved to your computer. Between page
+loads the page keeps a short note in `sessionStorage` saying which operation was running, so it can
+warn you if you closed it half-way, and in `localStorage` the boards you chose last and the untested
+boards you acknowledged. None of it holds keys or node data. Fonts are self-hosted.
 
 ## Develop
 

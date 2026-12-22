@@ -30,15 +30,13 @@ const harness = async (page, which, { typed } = {}) => {
 /** name -> { opts for newPage, run(page) } */
 const SCENES = {
   "landing-no-device": { init: [stubSerial()], run: gotoDefault },
-  "picker-open": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await picker(p).click(); } },
   "picker-search-xiao": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await picker(p).fill("xiao"); } },
   "picker-search-chip-nrf54": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await picker(p).fill("nrf54"); } },
   "picker-search-maker-rak": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await picker(p).fill("rak"); } },
-  "picker-search-no-match-rak3112": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await picker(p).fill("rak3112"); } },
+  "picker-search-no-match": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await picker(p).fill("zzz"); } },
+  "picker-hide-untested": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await p.locator("#hide-untested").check(); } },
   "picker-keyboard-focus": { init: [stubSerial()], run: async (p) => {
-    await gotoDefault(p);
-    await p.keyboard.press("Tab"); await p.keyboard.press("Tab");
-    await picker(p).focus(); await p.keyboard.press("ArrowDown"); await p.keyboard.press("ArrowDown");
+    await gotoDefault(p); await picker(p).focus(); await p.keyboard.press("Tab"); await p.keyboard.press("Tab");
   } },
   "board-esp32s3": { run: (p) => demoBoard(p, BOARD.esp32s3) },
   "board-nrf52840": { run: (p) => demoBoard(p, BOARD.nrf52840) },
@@ -101,13 +99,6 @@ const SCENES = {
     await p.getByRole("button", { name: "Choose port" }).click();
     await p.getByRole("dialog").getByRole("alert").filter({ hasText: /\S/ }).waitFor();
   } },
-  "install-local-file-unverified": { init: [stubSerial()], run: async (p) => {
-    await gotoDefault(p); await pickBoard(p, BOARD.esp32s3); await openTab(p, "install");
-    await p.locator("[data-key=src-local]").check();
-    const [fc] = await Promise.all([p.waitForEvent("filechooser"), p.locator("[data-key=choose-local]").click()]);
-    await fc.setFiles({ name: "my.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(4096, 1) });
-    await p.locator("[data-key=local-ack]").waitFor();
-  } },
   "error-run-log-stopped": { run: async (p) => {
     await demoBoard(p, BOARD.nrf52840, "erase");
     await p.locator("[data-key=wipe-lfs]").check();
@@ -132,7 +123,6 @@ const SCENES = {
   } },
   "tab-restore-nrf52": { run: async (p) => { await demoBoard(p, BOARD.nrf52840, "restore"); await p.locator("[data-key=sample-same]").click(); } },
   "tab-restore-esp-parsed": { run: async (p) => { await demoBoard(p, BOARD.esp32s3, "restore"); await p.locator("[data-key=sample-same]").click(); } },
-  "tab-install-no-release": { init: [stubSerial()], run: async (p) => { await gotoDefault(p); await pickBoard(p, BOARD.esp32s3); await openTab(p, "install"); } },
   "dialog-demo-erase-typed": { run: async (p) => {
     await demoBoard(p, BOARD.nrf52840, "erase"); await p.locator("[data-key=wipe-lfs]").check();
     await p.locator("[data-key=conf]").fill("55b1"); await p.locator("[data-key=go]").click(); await p.getByRole("dialog").waitFor();

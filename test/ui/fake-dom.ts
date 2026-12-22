@@ -2,7 +2,8 @@
 // text, click listeners, focus and <dialog>. No HTML parsing, so nothing here can run markup.
 import { vi } from "vitest";
 
-type Listener = (e: { preventDefault(): void }) => void;
+type FakeEvent = { preventDefault(): void; key?: string };
+type Listener = (e: FakeEvent) => void;
 
 export class FakeElement {
   readonly children: (FakeElement | string)[] = [];
@@ -11,8 +12,11 @@ export class FakeElement {
   readonly listeners = new Map<string, Listener[]>();
   parent: FakeElement | null = null;
   disabled = false;
-  /** Just enough of CSSStyleDeclaration for the role tiles. */
-  readonly style = { setProperty: (): void => undefined };
+  /** Just enough of CSSStyleDeclaration and DOMTokenList for the flash map. */
+  readonly style: Record<string, string> = {};
+  readonly classList = { add: (): void => undefined, toggle: (): void => undefined };
+  value = "";
+  checked = false;
   hidden = false;
   open = false;
   #text: string | null = null;
@@ -37,6 +41,7 @@ export class FakeElement {
   }
   setAttribute(name: string, value: string): void {
     this.attrs.set(name, value);
+    if (name.startsWith("data-")) this.dataset[name.slice(5)] = value;
   }
   getAttribute(name: string): string | null {
     return this.attrs.get(name) ?? null;
@@ -50,8 +55,10 @@ export class FakeElement {
       this.children.push(n);
     }
   }
-  replaceChildren(): void {
+  replaceChildren(...nodes: (FakeElement | string)[]): void {
     this.children.length = 0;
+    this.#text = null;
+    this.append(...nodes);
   }
   remove(): void {
     const p = this.parent;
@@ -62,8 +69,9 @@ export class FakeElement {
   addEventListener(type: string, fn: Listener): void {
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
   }
-  dispatch(type: string): void {
-    for (const fn of this.listeners.get(type) ?? []) fn({ preventDefault: () => undefined });
+  dispatch(type: string, init: { key?: string } = {}): void {
+    for (const fn of this.listeners.get(type) ?? [])
+      fn({ preventDefault: () => undefined, ...init });
   }
   /** A user click: nothing happens on a disabled control. */
   click(): void {
@@ -81,15 +89,18 @@ export class FakeElement {
   all(): FakeElement[] {
     return this.children.flatMap((c) => (typeof c === "string" ? [] : [c, ...c.all()]));
   }
-  /** Only the form `[data-key="x"]`, which is all the panels use. */
+  /** Only the forms `[data-x]` and `[data-x="y"]`, which is all the panels use. */
   querySelector(selector: string): FakeElement | null {
-    const key = /^\[data-key="([^"]+)"\]$/.exec(selector)?.[1];
-    return key === undefined
-      ? null
-      : (this.all().find((e) => e.attrs.get("data-key") === key) ?? null);
+    return this.querySelectorAll(selector)[0] ?? null;
   }
-  querySelectorAll(): FakeElement[] {
-    return [];
+  querySelectorAll(selector: string): FakeElement[] {
+    const m = /^\[(data-[a-z-]+)(?:="([^"]*)")?\]$/.exec(selector);
+    const name = m?.[1];
+    if (name === undefined) return [];
+    const want = m?.[2];
+    return this.all().filter((e) =>
+      want === undefined ? e.attrs.has(name) : e.attrs.get(name) === want,
+    );
   }
   byText(tag: string, text: string): FakeElement | undefined {
     return this.all().find((e) => e.tagName === tag && e.textContent === text);

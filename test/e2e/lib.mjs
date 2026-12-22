@@ -16,7 +16,7 @@ export const VIEWPORTS = {
 };
 export const THEMES = ["light", "dark"];
 
-/** Index of boards in the picker order (see the catalog). Looked up by name, not position. */
+/** Boards the scripts use, looked up by name. */
 export const BOARD = {
   esp32s3: "Seeed XIAO ESP32-S3",
   nrf52840: "Seeed XIAO nRF52840",
@@ -55,18 +55,22 @@ export const seedJournal = (entry) =>
 
 export async function gotoDemo(page) {
   await page.goto(`${BASE}/?demo=1`);
-  await page.getByRole("combobox", { name: "Board" }).waitFor();
+  await picker(page).waitFor();
 }
 export async function gotoDefault(page) {
   await page.goto(`${BASE}/`);
-  await page.getByRole("combobox", { name: "Board" }).waitFor();
+  await picker(page).waitFor();
 }
 
-export const picker = (page) => page.getByRole("combobox", { name: "Board" });
+/** The search box of the board list. */
+export const picker = (page) => page.getByRole("searchbox", { name: "Search" });
+/** The rows of the board list. */
+export const boardRows = (page) => page.locator(".boards [data-board]");
 
 export async function pickBoard(page, name) {
-  await picker(page).click();
-  await page.locator("#board-list").getByRole("option", { name }).first().click();
+  const change = page.locator("[data-key=change-board]");
+  if (await change.isVisible()) await change.click();
+  await boardRows(page).filter({ hasText: name.replace(/^\S+ /, "") }).first().click();
   await page.locator("#device-h", { hasText: name }).waitFor();
 }
 
