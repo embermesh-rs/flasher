@@ -1,27 +1,15 @@
 // What the update page does when it loads. Pure decision plus one wiring function, so the
 // clickjacking guard can be tested without a browser.
+import { isFramed } from "../ui/framed";
 import { inspectOta } from "../wasm/em";
 import type { InspectOta } from "../wasm/ota-inspect";
 import { UpdateMachine } from "./machine";
 import { webBluetoothTransport, type Transport } from "./transport";
 import { mountFramed, mountUnsupported, mountUpdatePage } from "./view";
 
-export type BootDecision = "framed" | "unsupported" | "run";
+export { isFramed };
 
-/**
- * Whether this page may run. It must not run inside another page: with `bluetooth=(self)` in the
- * Permissions-Policy a frame cannot get Bluetooth by itself, but on a host that cannot send
- * headers (the Pages fallback) any site could frame this page with `allow="bluetooth"` and sit
- * invisible controls over the device chooser. Reading `top` from a cross-origin frame is allowed
- * (only its properties are blocked), and anything odd counts as framed.
- */
-export function isFramed(win: { readonly top: unknown; readonly self: unknown }): boolean {
-  try {
-    return win.top !== win.self;
-  } catch {
-    return true;
-  }
-}
+export type BootDecision = "framed" | "unsupported" | "run";
 
 export function decideBoot(
   win: { readonly top: unknown; readonly self: unknown },

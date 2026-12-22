@@ -5,6 +5,8 @@ contacts, erases them, and updates the bootloader of nRF52840 boards. It is a st
 server code of its own, and nothing you do on the page is sent anywhere. Firmware files are fetched
 from the same site, which caches the GitHub releases of the firmware repository.
 
+- Changing a node's settings over USB, and a serial terminal: `configure.html` (see
+  [docs/using.md](docs/using.md#configure-a-node-over-usb))
 - Updating a T-Deck over Bluetooth: `update.html` (see [docs/using.md](docs/using.md))
 - Using it: [docs/using.md](docs/using.md)
 - How it protects you, and what it does not: [docs/security.md](docs/security.md)
