@@ -802,7 +802,7 @@ export async function flash(
             : startFreshAsk(backup !== null && backup.savedSha256 !== null),
         ]),
   ];
-  await askFirst(d.board.name, id, ctx, {
+  await askFirst(d, id, ctx, {
     title: "Install firmware",
     body: [
       `This will write firmware to the ${d.board.name} you connected.`,

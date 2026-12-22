@@ -34,6 +34,11 @@ are offered in turn and no other board's port can be returned. Port permissions 
 Chrome: `getPorts()` lists only granted devices, a grant is per (vendor, product, serial), so the
 app (2fe3:0006), bootloader and maint (2fe3:0008) each need one chooser. Each run starts with no
 grants (a first visit); `--grants <file>` keeps them across runs (a returning user).
+With a bootloader Board-ID em-web does not know, the confirm that asks for the typed word
+`UNKNOWN` is declined whatever `--yes` says, and `read` of a data file is refused.
+`--allow-unknown-bootloader` permits both: pass it only when you are sure which board is attached.
+`read --files app` writes nothing and needs no flag.
+
 `pickDrive` reads `INFO_UF2.TXT` and `CURRENT.UF2` from the board's drive, found in
 `/dev/disk/by-id` by the same serial, checked to be FAT and mounted read-only with `udisksctl`
 when nothing has mounted it. Nothing is written to it.

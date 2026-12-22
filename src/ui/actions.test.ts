@@ -455,6 +455,38 @@ describe("bootloader", () => {
     expect((calls[0]?.req as Record<string, unknown>)["after"]).toBe("restore");
   });
 
+  it("on a board offered no new update: finishes, but does not start one", async () => {
+    setOtafixEnabled(false);
+    try {
+      // A board that is not in the frozen list and has no page, so otafixEnabled says no.
+      const untested = "heltec-t114";
+      const own = files.map((f) => ({ ...f, board: untested }));
+      const at = (finish: boolean, rel: Release, ops: Call[]): Promise<unknown> =>
+        runAction(
+          "bootloader",
+          {
+            ...nrfInput({ blFw: "none", blSave: false }, rel),
+            board: {
+              ...nrfBoard(),
+              id: untested,
+              otafix: finish ? "current" : "na",
+              otafixFinish: finish,
+            },
+          },
+          fakeOps(ops),
+        );
+      const calls: Call[] = [];
+      const none = fakeRelease(own);
+      await expect(at(false, none.release, calls)).rejects.toMatchObject({ code: "E_BAD_IMAGE" });
+      expect(none.fetched).toEqual([]);
+      expect(calls).toEqual([]);
+      await at(true, fakeRelease(own).release, calls);
+      expect(calls.map((c) => c.op)).toEqual(["otafixFinish"]);
+    } finally {
+      setOtafixEnabled(true);
+    }
+  });
+
   it("finishing passes the backup file opened on the Restore tab, with its passphrase", async () => {
     const calls: Call[] = [];
     const { release } = fakeRelease(files);

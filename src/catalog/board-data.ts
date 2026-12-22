@@ -141,11 +141,27 @@ function readPage(v: unknown, chip: Chip): BoardPage {
   };
 }
 
+/**
+ * The ESP32-S3 driver connects by `usbIds`, while the page's app ports say which ports are the
+ * board's: the two must be the same ids, or the site would open a port the page does not name.
+ */
+function checkEspIds(app: readonly UsbFilter[], usbIds: BoardInfo["usbIds"] = []): void {
+  const key = (x: { vid: number; pid: number | null }): string =>
+    `${String(x.vid)}:${String(x.pid)}`;
+  const page = new Set(app.map(key));
+  const driver = new Set(usbIds.map(key));
+  if (page.size !== driver.size || ![...driver].every((k) => page.has(k))) {
+    throw new Malformed("ports.app and usbIds are not the same ids");
+  }
+}
+
 function read(b: BoardInfo, hasPages: boolean): BoardData {
   const page: unknown = b.page;
   if (page === undefined) return hasPages ? { kind: "malformed", why: "no page" } : NONE;
   try {
-    return { kind: "page", chip: b.chip, page: readPage(page, b.chip) };
+    const checked = readPage(page, b.chip);
+    if (b.chip === "ESP32-S3") checkEspIds(checked.ports.app, b.usbIds);
+    return { kind: "page", chip: b.chip, page: checked };
   } catch (e) {
     if (e instanceof Malformed) return { kind: "malformed", why: e.message };
     throw e;

@@ -10,8 +10,18 @@
  *   `drive`: reads the board's bootloader drive (nRF52); absent for ESP32-S3.
  *   `usb`: the bench navigator.usb (usb.mjs, nRF54L15); its chooser offers only the one probe.
  *   `stopAt`: title substrings of instructions the bench stops at (they need a button press).
+ *   `allowUnknownBootloader`: answer the confirm that asks for the typed word UNKNOWN (a
+ *   bootloader Board-ID em-web does not know) like any other; without it that one is declined.
  */
-export function makeUserPort({ yes, log, serial, drive = null, usb = null, stopAt = [] }) {
+export function makeUserPort({
+  yes,
+  log,
+  serial,
+  drive = null,
+  usb = null,
+  stopAt = [],
+  allowUnknownBootloader = false,
+}) {
   const prompts = [];
   const accepts = (title) => yes.some((y) => y === "*" || title.toLowerCase().includes(y.toLowerCase()));
   const port = {
@@ -19,11 +29,13 @@ export function makeUserPort({ yes, log, serial, drive = null, usb = null, stopA
     /** The title of the instruction the bench stopped at (`stopAt`), or null. */
     stoppedAt: null,
     async confirm({ title, body, typed, action }) {
-      const ok = accepts(title);
+      const unvouched = typed === "UNKNOWN" && !allowUnknownBootloader;
+      const ok = !unvouched && accepts(title);
+      const no = unvouched ? "NO (needs --allow-unknown-bootloader)" : "NO (not in --yes)";
       prompts.push({ kind: "confirm", title, typed: typed ?? null, answer: ok });
       // The body can carry the device's MAC and flash facts, never keys; print its first line only.
       log(
-        `PROMPT confirm "${title}"${typed ? ` (typed: ${typed})` : ""}${action ? ` [${action}]` : ""} -> ${ok ? "YES" : "NO (not in --yes)"}` +
+        `PROMPT confirm "${title}"${typed ? ` (typed: ${typed})` : ""}${action ? ` [${action}]` : ""} -> ${ok ? "YES" : no}` +
           `\n         ${String(body).split("\n")[0]}`,
       );
       return ok;

@@ -118,6 +118,26 @@ export function otafixFinishOffered(
     : false;
 }
 
+/**
+ * Whether a drive read offers "Finish bootloader update". `current`: the drive shows the pinned
+ * bootloader. The node must run no app (blank, or a tool image) and the journal must not name a
+ * stopped run of another device. A board that is offered no new update (`offersUpdate` false)
+ * also needs the journal's own stopped run.
+ */
+export function otafixFinishOnDrive(
+  e: JournalEntry | null,
+  board: string,
+  firmware: string,
+  current: boolean,
+  offersUpdate: boolean,
+  deviceId: string | null = null,
+): boolean {
+  if (!current || !["blank", "wipe", "maint"].includes(firmware)) return false;
+  const stopped = otafixResumable(e, board, deviceId);
+  if (!offersUpdate) return stopped;
+  return stopped || e === null || e.op !== "otafix" || e.board !== board;
+}
+
 function updaterOf(
   d: NrfDriver,
   r: OtafixRequestNrf,

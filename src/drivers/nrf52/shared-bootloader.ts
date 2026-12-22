@@ -50,14 +50,19 @@ export function portedSharedWarning(board: string, info: BootInfo): string | nul
  * The paragraphs of an action's first confirm when em-web does not know the bootloader's Board-ID
  * (`cargo xtask` asks for --allow-unknown-bootloader then). `boardId` is text from the drive: show
  * it as text only. By this confirm the board is in its bootloader, so it says how to get out.
+ * `maint`: the maint tool is in place of the board's app (an earlier run did not finish), so there
+ * is no app to start and the data may be half written.
  */
-export function unknownBootloaderText(board: string, boardId: string): string {
+export function unknownBootloaderText(board: string, boardId: string, maint = false): string {
   const { reset, unknownIdNote } = nrfBoardHints(board);
   const restart = restartText(board);
   const leave =
     restart === null
       ? `press ${reset ?? "reset"} once`
       : `force a restart, as it has no reset button: ${lowerFirst(restart)}`;
-  const text = `The page does not know this bootloader's Board-ID ("${boardId}"), so it cannot confirm which board is attached. Firmware for the wrong board can damage it or leave it not starting. Go on only if you are sure that this is a board of this model: ${boardLabel(board)}. Otherwise cancel: nothing has been written. The board then stays in its bootloader; to start its app again, ${leave}.`;
+  const cancel = maint
+    ? "Otherwise cancel: this run has written nothing yet. The board stays with the maintenance tool in place of its app, and its data may be incomplete until a restore finishes. To get it going again, finish the restore or put an app back."
+    : `Otherwise cancel: nothing has been written. The board then stays in its bootloader; to start its app again, ${leave}.`;
+  const text = `The page does not know this bootloader's Board-ID ("${boardId}"), so it cannot confirm which board is attached. Firmware for the wrong board can damage it or leave it not starting. Go on only if you are sure that this is a board of this model: ${boardLabel(board)}. ${cancel}`;
   return unknownIdNote === undefined ? text : `${text}\n\n${unknownIdNote}`;
 }

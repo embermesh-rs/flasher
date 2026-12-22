@@ -70,6 +70,19 @@ describe("the unknown Board-ID text", () => {
     expect(t).not.toContain("Elecrow");
   });
 
+  it("with the maint tool in place of the app, says the data may be incomplete", () => {
+    for (const board of ["heltec-t1", "seeed-t1000e"]) {
+      const t = unknownBootloaderText(board, "x", true);
+      expect(t).toContain('Board-ID ("x")');
+      expect(t).toContain("Otherwise cancel: this run has written nothing yet.");
+      expect(t).toContain("stays with the maintenance tool in place of its app");
+      expect(t).toContain("may be incomplete until a restore finishes");
+      expect(t).toContain("finish the restore or put an app back.");
+      expect(t).not.toContain("nothing has been written");
+      expect(t).not.toMatch(/start its app again|press|restart/i);
+    }
+  });
+
   it("says once how to leave the bootloader after a cancel", () => {
     const button = unknownBootloaderText("heltec-t1", "x");
     expect(button).toContain(
