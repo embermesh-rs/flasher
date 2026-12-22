@@ -683,9 +683,11 @@ export async function putBackAfter(
   // The driver had no app to put back: say where the board waits, not that an app was put back.
   const where = d.leftWithoutApp ?? null;
   const rest =
-    where === null
-      ? `The app was put back. ${note}`
-      : `The install was interrupted and the board is waiting in ${where === "maint" ? "the maint tool" : "its bootloader"} with no app. Run Install again.${dataTouched ? ` ${note}` : ""}`;
+    d.leftUnwritten === true
+      ? "Nothing was written to the board, so there was no app to put back."
+      : where === null
+        ? `The app was put back. ${note}`
+        : `The install was interrupted and the board is waiting in ${where === "maint" ? "the maint tool" : "its bootloader"} with no app. Run Install again.${dataTouched ? ` ${note}` : ""}`;
   throw new OpError(aborted ? "E_ABORTED" : "E_INTERRUPTED", `${lead} ${rest}`, { cause: e });
 }
 

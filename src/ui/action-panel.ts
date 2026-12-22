@@ -824,7 +824,9 @@ export function renderActionPanel(
           ? "For a node that will not start: the whole chip is erased, then this node's own full backup is written back. What is on the node now is not saved first."
           : `Put a backup back on the node it came from. A safety backup of the node as it is now is taken first.${
               nrf52
-                ? " If the node does not start, double-tap its reset button so its bootloader drive shows, then connect and restore."
+                ? nrfBoardHints(board.id).reset === null
+                  ? ` If the node does not start: ${lowerFirst(doublePressText(board.id))} so its bootloader drive shows, then connect and restore.`
+                  : " If the node does not start, double-tap its reset button so its bootloader drive shows, then connect and restore."
                 : ""
             }`,
       ),

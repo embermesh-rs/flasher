@@ -1,5 +1,6 @@
 // What em-web does not know about a board: its name, maker and USB identity.
-// Keyed by the em board name; a test requires exactly the set `boards()` returns.
+// Keyed by the em board name; a test requires an entry for every board `boards()` returns that is
+// not withheld (policy.ts). Entries may be ahead of the vendored em-web.
 import { boardUsb, type BoardUsb } from "../transport/usb-ids";
 import type { Chip } from "../wasm/types";
 
@@ -59,6 +60,41 @@ export const BOARD_UI: Readonly<Record<string, BoardUi>> = {
     chip: "nRF52840",
     chipLabel: "nRF52840",
     usb: usb("lilygo-techo"),
+  },
+  "seeed-t1000e": {
+    name: "Seeed T1000-E",
+    maker: "Seeed",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("seeed-t1000e"),
+  },
+  "seeed-sensecap-solar": {
+    name: "Seeed SenseCAP Solar Node P1",
+    maker: "Seeed",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("seeed-sensecap-solar"),
+  },
+  "heltec-t114": {
+    name: "Heltec Mesh Node T114",
+    maker: "Heltec",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("heltec-t114"),
+  },
+  "seeed-wio-tracker-l1": {
+    name: "Seeed Wio Tracker L1",
+    maker: "Seeed",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("seeed-wio-tracker-l1"),
+  },
+  "rak-wismesh-tag": {
+    name: "RAK WisMesh Tag",
+    maker: "RAKwireless",
+    chip: "nRF52840",
+    chipLabel: "nRF52840",
+    usb: usb("rak-wismesh-tag"),
   },
   // nRF54L15 boards talk SWD over WebUSB, not Web Serial, so they have no serial filters; the probe
   // filter (2886:0066) is the driver's.

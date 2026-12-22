@@ -350,6 +350,22 @@ describe("dfuSend", () => {
     expect(fake.frames).toBe(6 + 4 + 3); // each of the 3 retries follows a revive frame
   });
 
+  it("names no reset press in the stall message of a board without a reset button", async () => {
+    const fake = new FakeBootloader({ stallWriteFrom: 12 });
+    const e = await failure(
+      dfuSend(fake.io, pkg(), makeCtx().ctx, FAST, {
+        restart: "Hold its button, then connect the cable",
+        enter: "Connect the cable twice",
+      }),
+    );
+    expect(e.code).toBe("DFU_TIMEOUT");
+    expect(e.message).toContain("no reset button");
+    expect(e.message).toContain("To restart it: hold its button, then connect the cable.");
+    expect(e.message).toContain("does not come back: connect the cable twice.");
+    expect(e.message).not.toContain("unplug it, plug it back in");
+    expect(e.message).not.toMatch(/double-press|press reset/i);
+  });
+
   it(
     "fails with DFU_TIMEOUT, not a hang, when the bootloader stops taking data mid-transfer (stock 0.4.3 CDC stall)",
     { timeout: 3000 },

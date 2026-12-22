@@ -19,17 +19,30 @@ export const HIDDEN_BOARDS: readonly string[] = [
   "ablabs-xiao-nrf54l15-lr2021",
 ];
 
+/**
+ * Boards the site does not list whatever em-web says about them. Each needs checks the flasher does
+ * not make yet: that an app and the chip's PSRAM belong to the chosen board (em-web's `espAppBoard`,
+ * `espBoardGate` and `espPsramCheck`), and, on the Heltec V3, its CP2102 USB bridge. Offering one
+ * without them could put the wrong image on a node. Remove a board only with those in place.
+ */
+export const WITHHELD_BOARDS: readonly string[] = [
+  "heltec-v3",
+  "heltec-v4",
+  "heltec-v4r8",
+  "lilygo-tbeam-1w",
+];
+
 /** Chips the site has a device driver for. */
 export const CHIPS_WITH_DRIVER: readonly Chip[] = ["ESP32-S3", "nRF52840", "nRF54L15"];
 
 /**
  * Boards shown in the picker. With `status` (em-web reports it): the released and untested boards
  * whose chip has a driver, and nothing else. Without it (an older em-web): `boards()` minus
- * HIDDEN_BOARDS, as before.
+ * HIDDEN_BOARDS, as before. A board in WITHHELD_BOARDS is never shown.
  */
 export function listedBoards(all: readonly BoardInfo[]): BoardInfo[] {
   return all.filter((b) => {
-    if (!CHIPS_WITH_DRIVER.includes(b.chip)) return false;
+    if (!CHIPS_WITH_DRIVER.includes(b.chip) || WITHHELD_BOARDS.includes(b.name)) return false;
     if (b.status == null) return !HIDDEN_BOARDS.includes(b.name);
     return b.status === "released" || b.status === "untested";
   });

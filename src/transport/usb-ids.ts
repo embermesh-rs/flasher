@@ -47,6 +47,24 @@ export const USB_IDS = {
   // Source: same board.h, USB_DESC_CDC_ONLY_PID 0x002A; the RAK4631 the same
   // (OTAFIX src/boards/wiscore_rak4631_board/board.h 0x0029 / 0x002A).
   rak3401OtafixSerialOnly: { vid: 0x239a, pid: 0x002a },
+  // Seeed T1000-E bootloader, both modes.
+  // Source: OTAFIX src/boards/t1000_e/board.h USB_DESC_VID 0x2886, UF2 and CDC_ONLY PID 0x0057.
+  t1000eBootloader: { vid: 0x2886, pid: 0x0057 },
+  // Seeed SenseCAP Solar Node P1 bootloader, both modes: the XIAO's id. Some units ship with the
+  // plain XIAO bootloader.
+  // Source: OTAFIX src/boards/sensecap_solar_p1/board.h (0x2886, 0x0044).
+  solarBootloader: { vid: 0x2886, pid: 0x0044 },
+  // Heltec T114 with the OTAFIX bootloader, both modes: the T1's and T096's id.
+  // Source: OTAFIX src/boards/heltec_t114/board.h (0x239A, 0x0071).
+  t114Bootloader: { vid: 0x239a, pid: 0x0071 },
+  // Seeed Wio Tracker L1 bootloader, both modes.
+  // Source: OTAFIX src/boards/wio_tracker_l1/board.h (0x2886, 0x1667).
+  wioTrackerL1Bootloader: { vid: 0x2886, pid: 0x1667 },
+  // RAK WisMesh Tag, UF2 mode. A factory Tag carries the RAK4631's bootloader, with the same ids.
+  // Source: OTAFIX src/boards/wismesh_tag/board.h USB_DESC_UF2_PID 0x0029.
+  wismeshTagBootloader: { vid: 0x239a, pid: 0x0029 },
+  // RAK WisMesh Tag, serial-only mode. Source: same board.h, USB_DESC_CDC_ONLY_PID 0x002A.
+  wismeshTagSerialOnly: { vid: 0x239a, pid: 0x002a },
 } as const satisfies Record<string, UsbId>;
 
 // Vendor-only fallbacks for boards whose stock bootloader PID is UNVERIFIED (Heltec T1/T096/T114
@@ -140,7 +158,7 @@ export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
     serialOnly: [f(USB_IDS.rak3401OtafixSerialOnly)],
     maint: NRF_MAINT,
   },
-  // The RAK4631 (WisBlock core) shares the RAK3401's bootloader identity. Dev and test only: hidden.
+  // The RAK4631 (WisBlock core) shares the RAK3401's bootloader identity.
   rak4631: {
     app: NRF_APP,
     bootloader: [
@@ -149,6 +167,38 @@ export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
       ADAFRUIT_VENDOR,
     ],
     serialOnly: [f(USB_IDS.rak3401OtafixSerialOnly)],
+    maint: NRF_MAINT,
+  },
+  // As on the XIAO, a stock app's own ids are not listed: only the bootloader's and EmberMesh's.
+  "seeed-t1000e": {
+    app: NRF_APP,
+    bootloader: [f(USB_IDS.t1000eBootloader)],
+    serialOnly: [],
+    maint: NRF_MAINT,
+  },
+  "seeed-sensecap-solar": {
+    app: NRF_APP,
+    bootloader: [f(USB_IDS.solarBootloader)],
+    serialOnly: [],
+    maint: NRF_MAINT,
+  },
+  // The vendor fallback: MeshCore's board file also lists 239a:0029 and 239a:002a for the T114.
+  "heltec-t114": {
+    app: NRF_APP,
+    bootloader: [f(USB_IDS.t114Bootloader), ADAFRUIT_VENDOR],
+    serialOnly: [],
+    maint: NRF_MAINT,
+  },
+  "seeed-wio-tracker-l1": {
+    app: NRF_APP,
+    bootloader: [f(USB_IDS.wioTrackerL1Bootloader)],
+    serialOnly: [],
+    maint: NRF_MAINT,
+  },
+  "rak-wismesh-tag": {
+    app: NRF_APP,
+    bootloader: [f(USB_IDS.wismeshTagBootloader), f(USB_IDS.wismeshTagSerialOnly), ADAFRUIT_VENDOR],
+    serialOnly: [f(USB_IDS.wismeshTagSerialOnly)],
     maint: NRF_MAINT,
   },
 };

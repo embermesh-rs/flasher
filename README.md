@@ -28,7 +28,13 @@ from the same site, which caches the GitHub releases of the firmware repository.
 | RAK3401 + RAK13302 1 W | nRF52840 | Web Serial, plus the bootloader drive       |
 | Seeed XIAO nRF54L15    | nRF54L15 | WebUSB, to the board's on-board debug probe |
 
-The RAK3112 and the AB Labs LR2021 carrier are never listed (`src/catalog/policy.ts`). Which roles
+The page is also ready for the Seeed T1000-E, the Seeed SenseCAP Solar Node P1, the Heltec Mesh Node
+T114, the Seeed Wio Tracker L1 (not the L1 1W) and the RAK WisMesh Tag (all nRF52840). They appear
+once an EmberMesh release that knows them is out and the page's em-web comes from it. The release also
+says which other boards are listed and which are marked untested.
+
+The AB Labs LR2021 carrier is not listed, and neither are the Heltec WiFi LoRa 32 V3, V4 and V4-R8
+and the LilyGo T-Beam 1W, which the page cannot check safely yet (`src/catalog/policy.ts`). Which roles
 you can install (companion, repeater, room server, sensor, KISS modem, observer) depends on what the
 release lists for your board.
 
