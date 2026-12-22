@@ -130,8 +130,9 @@ export function boardText(board, source, device) {
 }
 
 /**
- * Every board: name, alias, chip, flash size, app window, data windows, external flash and the
- * files a backup of it holds. The single source of the site's board layouts.
+ * Every board: name, alias, chip, flash size, app window, data windows, external flash, the
+ * files a backup of it holds and what the flasher shows for it. The single source of the site's
+ * boards.
  * @returns {BoardInfo[]}
  */
 export function boards() {
@@ -320,6 +321,81 @@ export function envelopeParse(file) {
 }
 
 /**
+ * Which board the app descriptor at the start of an ESP32-S3 app (`head`: the first bytes of
+ * the slot the bootloader starts, at least 0x70) marks. Never throws: a short or hostile
+ * buffer is `{ kind: "none" }` or `{ kind: "unmarked" }`.
+ * @param {Uint8Array} head
+ * @returns {EspAppBoard}
+ */
+export function espAppBoard(head) {
+    const ptr0 = passArray8ToWasm0(head, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.espAppBoard(ptr0, len0);
+    return ret;
+}
+
+/**
+ * The board gate (`cargo xtask flash`'s) for an image for `board` onto a node of ours (its
+ * partition table is ours for `board`: `espTableKind` said `ours`) whose active app starts with
+ * `head`: `"pass"`, `"needs-backup"` (go on only with a current backup of the node) or the
+ * refusal code `"E_ESP_OTHER_BOARD"` (refused, backup or not). Throws `E_BOARD_UNKNOWN` for an
+ * unknown board and `E_INPUT` for a board that is not an ESP32-S3.
+ * @param {string} board
+ * @param {Uint8Array} head
+ * @returns {EspBoardGate}
+ */
+export function espBoardGate(board, head) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(board, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(head, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.espBoardGate(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * Judges the chip's embedded PSRAM, from eFuse block 1 words 4 and 5 (`0x60007054` and
+ * `0x60007058`), for `board`. Leave `word5` out (`undefined` or `null`) when it was not read:
+ * the result is then `unread` (warn and go on), never a reading of "no PSRAM". `contradiction`
+ * refuses. Throws `E_BOARD_UNKNOWN` for an unknown board, `E_INPUT` for a board that is not an
+ * ESP32-S3 or a word that is not a 32-bit unsigned integer.
+ * @param {string} board
+ * @param {number} word4
+ * @param {number | undefined} word5
+ * @returns {EspPsramCheck}
+ */
+export function espPsramCheck(board, word4, word5) {
+    const ptr0 = passStringToWasm0(board, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.espPsramCheck(ptr0, len0, word4, word5);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Where the parts of a merged ESP32-S3 release go on the flash. Throws unless the image's
  * partition table is EmberMesh's own for the board.
  * @param {string} board
@@ -364,6 +440,65 @@ export function espTableKind(board, table) {
         throw e;
     }
     const ret = wasm.espTableKind(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Checks the `INFO_UF2.TXT` read after a GDFU install: it must show the pinned version and
+ * Board-ID, else `E_GDFU_NOT_APPLIED`.
+ * @param {string} infoText
+ * @param {string} pinnedJson
+ */
+export function gdfuAfterCheck(infoText, pinnedJson) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(infoText, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(pinnedJson, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.gdfuAfterCheck(ptr0, len0, ptr1, len1);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * Decides whether the pinned GDFU bootloader (`pinnedJson`: the manifest's `bootloader`
+ * object) may be installed on `board` over the one `infoText` (`INFO_UF2.TXT`) describes.
+ * `reinstall` allows the installed version again, to change the radio band. Throws
+ * `E_GDFU_INPUT`, `E_GDFU_BOARD`, `E_GDFU_SD`, `E_GDFU_NOT_NEWER`, `E_GDFU_VERSION`, or
+ * `E_BOOT_INFO` / `E_LAYOUT`.
+ * @param {string} board
+ * @param {string} infoText
+ * @param {string} pinnedJson
+ * @param {boolean} reinstall
+ * @returns {GdfuPlan}
+ */
+export function gdfuCheck(board, infoText, pinnedJson, reinstall) {
+    const val4 = +reinstall;
+    let ptr0, len0, ptr1, len1, ptr2, len2;
+    try {
+        ptr0 = passStringToWasm0(board, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(infoText, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(pinnedJson, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.gdfuCheck(ptr0, len0, ptr1, len1, ptr2, len2, val4);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -609,6 +744,25 @@ export function parseManifestSig(text) {
     var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v2;
+}
+
+/**
+ * What to check before going on with `board` when the bootloader drive `info` describes may be
+ * another board's too. `null` means that no warning is defined for this case, not that the identity
+ * is unique: the RAK3401 and the RAK4631 share a stock bootloader, and the RAK3401 gets `null`. A
+ * warning only: [`check_boot_info_js`] makes the refusals. Throws `E_BOARD_UNKNOWN` for an unknown board.
+ * @param {string} board
+ * @param {BootInfo} info
+ * @returns {string | null}
+ */
+export function sharedBootloaderWarning(board, info) {
+    const ptr0 = passStringToWasm0(board, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.sharedBootloaderWarning(ptr0, len0, info);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**
