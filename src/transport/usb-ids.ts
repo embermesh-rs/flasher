@@ -2,6 +2,8 @@
 // Facts here are what Web Serial's getInfo() can compare: vendor and product id only.
 // Entries marked UNVERIFIED were not found in any source available offline; confirm
 // them with `lsusb` (or chrome://device-log) on the real board before relying on them.
+import { boardData } from "../catalog/board-data";
+import type { UsbFilter } from "../wasm/types";
 
 export interface UsbId {
   vid: number;
@@ -123,7 +125,13 @@ const NRF_MAINT = [f(USB_IDS.nrfMaint)];
 const ESP = [f(USB_IDS.esp32s3UsbJtag)];
 const CP2102 = [f(USB_IDS.cp2102)];
 
-// Keyed by the em-flashrules board names (and the xtask board names for nRF52).
+/**
+ * Keyed by the em-flashrules board names (and the xtask board names for nRF52).
+ *
+ * FROZEN FALLBACK, only for an em-web without `page` in `boards()`. Never add a board here: a new
+ * board comes from em-web (embermesh em-web/src/board_page.rs). Delete the table once the vendored
+ * em-web has pages.
+ */
 export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
   "xiao-esp32s3": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
   rak3112: { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
@@ -213,7 +221,28 @@ export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
   },
 };
 
-/** The USB filters of a board, or null if the board is not in the table. */
+function pageFilter({ vid, pid }: UsbFilter): SerialPortFilter {
+  return pid === null ? { usbVendorId: vid } : { usbVendorId: vid, usbProductId: pid };
+}
+
+/** The USB filters of a board, or null if there are none for it. */
 export function boardUsb(board: string): BoardUsb | null {
+  const data = boardData(board);
+  if (data.kind === "malformed") return null;
+  if (data.kind === "page") {
+    const { app, bootloader, serialOnly, maint } = data.page.ports;
+    return {
+      app: app.map(pageFilter),
+      bootloader: bootloader.map(pageFilter),
+      serialOnly: serialOnly.map(pageFilter),
+      maint: maint.map(pageFilter),
+    };
+  }
   return Object.hasOwn(BOARD_USB, board) ? (BOARD_USB[board] ?? null) : null;
+}
+
+/** Whether a board's USB port is a CP2102 bridge; a board without ids (an older em-web) is. */
+export function isCp2102(b: { usbIds?: readonly UsbId[] }): boolean {
+  const { vid, pid } = USB_IDS.cp2102;
+  return b.usbIds === undefined || b.usbIds.some((id) => id.vid === vid && id.pid === pid);
 }

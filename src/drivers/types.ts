@@ -25,6 +25,11 @@ export interface Identity {
   firmware: "embermesh" | "maint" | "wipe" | "foreign" | "blank" | "unknown";
   facts: { label: string; value: string }[]; // shown before any write
   source: string; // board.txt source line
+  /**
+   * nRF52: the bootloader drive's Board-ID, set only when em-web does not know it for any board.
+   * Text from the drive. Absent when known, or when the drive was not read (Connect).
+   */
+  unknownBootloader?: string;
   /** Connect's read of the running firmware: null when asked and not reported, absent when not asked. */
   version?: NodeVersion | null;
   /** ESP32-S3: which board the node's table and app are for; null when em-web cannot tell. */

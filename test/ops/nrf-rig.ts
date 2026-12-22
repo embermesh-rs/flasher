@@ -166,7 +166,8 @@ export class NrfRig {
     };
     const instruct = fb.ui.instruct.bind(fb.ui);
     fb.ui.instruct = (r) => {
-      if (!r.title.includes("Double-press")) return instruct(r);
+      // The second title is for a board without a reset button.
+      if (!/^(Double-press|Open the bootloader drive)/.test(r.title)) return instruct(r);
       this.taps.push({ title: r.title, body: r.body });
       if (this.closeTap) return Promise.reject(new Error("The user closed the dialog."));
       if (this.missedTaps > 0) {

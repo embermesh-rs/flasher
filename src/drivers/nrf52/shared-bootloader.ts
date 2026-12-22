@@ -1,15 +1,26 @@
 // Warnings for nRF52840 boards whose bootloader identity another board has too, so the bootloader
 // drive cannot say which one is attached. A port of `shared_bootloader_warning` (embermesh
 // em-backup/src/drive.rs), with the same conditions. A warning only: em-web makes the refusals.
+import { emSharedWarning } from "../../catalog/board-data";
 import type { BootInfo } from "../../wasm/types";
+import { boardLabel } from "../util";
+import { lowerFirst, nrfBoardHints, restartText } from "./hints";
 
 // Ids are matched as whole words against Model and Board-ID together, in lower case.
 const SOLAR_OWN = /(?<![a-z0-9])(nrf52840-seeedsensecapsolarp1-v1(?![a-z0-9_-])|solar)/;
 const TAG_OWN = /(?<![a-z0-9])wismesh[- ]tag(?![a-z0-9_-])/;
 const RAK4631_STOCK = /(?<![a-z0-9])wisblock-rak4631-board/;
 
-/** What the person should check before going on with `board`, or null. */
+/** What the person should check before going on with `board`, or null: em-web's answer, else ours. */
 export function sharedBootloaderWarning(board: string, info: BootInfo): string | null {
+  return (emSharedWarning() ?? portedSharedWarning)(board, info);
+}
+
+/**
+ * FROZEN FALLBACK, only for an em-web that does not export `sharedBootloaderWarning`. Never add a
+ * board here. Delete it, and the ids above, once the vendored em-web exports it.
+ */
+export function portedSharedWarning(board: string, info: BootInfo): string | null {
   const text = `${info.model} ${info.boardId}`.toLowerCase();
   switch (board) {
     case "seeed-wio-tracker-l1":
@@ -33,4 +44,20 @@ export function sharedBootloaderWarning(board: string, info: BootInfo): string |
     default:
       return null;
   }
+}
+
+/**
+ * The paragraphs of an action's first confirm when em-web does not know the bootloader's Board-ID
+ * (`cargo xtask` asks for --allow-unknown-bootloader then). `boardId` is text from the drive: show
+ * it as text only. By this confirm the board is in its bootloader, so it says how to get out.
+ */
+export function unknownBootloaderText(board: string, boardId: string): string {
+  const { reset, unknownIdNote } = nrfBoardHints(board);
+  const restart = restartText(board);
+  const leave =
+    restart === null
+      ? `press ${reset ?? "reset"} once`
+      : `force a restart, as it has no reset button: ${lowerFirst(restart)}`;
+  const text = `The page does not know this bootloader's Board-ID ("${boardId}"), so it cannot confirm which board is attached. Firmware for the wrong board can damage it or leave it not starting. Go on only if you are sure that this is a board of this model: ${boardLabel(board)}. Otherwise cancel: nothing has been written. The board then stays in its bootloader; to start its app again, ${leave}.`;
+  return unknownIdNote === undefined ? text : `${text}\n\n${unknownIdNote}`;
 }

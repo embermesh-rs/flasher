@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { buildBoards, withRelease } from "../catalog/boards";
+import { toUiBoard, withRelease } from "../catalog/boards";
 import type { ManifestFile } from "../catalog/types";
-import { boards as emBoards, espChecks } from "../wasm/em";
+import { boards as emBoards } from "../wasm/em";
 import { loadEm } from "../../test/load-em";
 import { withDemoDevice } from "./demo";
 import {
@@ -31,10 +31,11 @@ const RELEASE = [
   file("xiao-esp32s3", "esp-ota", "companion"),
 ];
 
-/** A listed board of the real catalog, with the simulated node (demo ids) and a release. */
+/** A board of the real em-web, whatever its status, with the simulated node (demo ids) and a release. */
 function board(id: string, release: readonly ManifestFile[] = RELEASE): UiBoard {
-  const b = buildBoards(emBoards(), espChecks !== null).find((x) => x.id === id);
-  if (!b) throw new Error(`no board ${id}`);
+  const info = emBoards().find((x) => x.name === id);
+  const b = info === undefined ? null : toUiBoard(info);
+  if (b === null) throw new Error(`no board ${id}`);
   return withDemoDevice(withRelease(b, release));
 }
 function state(patch: Partial<UiState> = {}): UiState {

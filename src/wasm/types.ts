@@ -25,6 +25,55 @@ export interface BackupFile {
  * ships but has not been proven on real hardware, "unreleased" is never shipped.
  */
 export type BoardReleaseStatus = "released" | "untested" | "unreleased";
+/** A USB id the browser's port chooser filters on; `pid` null: any product of that vendor. */
+export interface UsbFilter {
+  vid: number;
+  pid: number | null;
+}
+export interface BoardPorts {
+  /** The running app's port. */
+  app: UsbFilter[];
+  /** The port in the bootloader. */
+  bootloader: UsbFilter[];
+  /** Ids that only ever mean the bootloader's serial-only DFU mode. */
+  serialOnly: UsbFilter[];
+  /** The maint tool's port. */
+  maint: UsbFilter[];
+}
+/** How to bring an nRF52840 board's bootloader up by hand. */
+export interface BootloaderHints {
+  /** The reset control as a noun phrase; null: the board has none. */
+  reset: string | null;
+  /** No reset button: how to open the bootloader, an imperative phrase with no full stop. */
+  enter: string | null;
+  /** No reset button: how to force a restart, an imperative phrase with no full stop. */
+  restart: string | null;
+  /** The OTAFIX Bluetooth DFU name. */
+  bleName: string | null;
+  /** The OTAFIX drive label. */
+  drive: string | null;
+  /** The vendor bootloader's drive label where it differs. */
+  stockDrive: string | null;
+  /** Extra sentences for when the drive's Board-ID is unknown. */
+  unknownIdNote: string | null;
+}
+/** Everything the site shows about a board (embermesh em-web/src/board_page.rs). */
+export interface BoardPage {
+  title: string;
+  maker: string;
+  /** Other search words, space separated; "" for none. */
+  aliases: string;
+  check: string | null;
+  antenna: string | null;
+  connect: string | null;
+  downloadMode: string | null;
+  /** All empty for the nRF54L15 (a WebUSB probe). */
+  ports: BoardPorts;
+  /** nRF52840 only, null elsewhere. */
+  hints: BootloaderHints | null;
+  /** The OTAFIX update passed on the bench on this board. */
+  otafixTested: boolean;
+}
 export interface BoardInfo {
   name: string;
   alias: string;
@@ -45,6 +94,8 @@ export interface BoardInfo {
   embeddedPsram?: number | null;
   /** How the project name of this board's images starts; null when they carry no marker. */
   appMarker?: string | null;
+  /** Absent in an older em-web. Use it only through src/catalog/board-data.ts, which checks it. */
+  page?: BoardPage;
 }
 export declare function boards(): BoardInfo[];
 

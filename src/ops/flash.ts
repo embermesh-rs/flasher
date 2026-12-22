@@ -30,6 +30,7 @@ import {
   OpError,
   Run,
   ask,
+  askFirst,
   checkAbort,
   confirmBackupDevice,
   dataRiskError,
@@ -67,6 +68,18 @@ function checkAcknowledged(image: ImageSource): void {
       "This file is not from a signed release. Acknowledge the risk before using it.",
     );
   }
+}
+
+/**
+ * With a Board-ID the page does not know, nothing says which board is attached, so only release
+ * images go on: `cargo xtask` never allows a foreign image then.
+ */
+export function refuseUnverified(id: Identity, image: ImageSource): void {
+  if (id.unknownBootloader === undefined || image instanceof VerifiedImage) return;
+  throw new OpError(
+    "E_BOOTLOADER",
+    "The page does not know this bootloader's Board-ID, so only EmberMesh images from the release list can be installed. Nothing was written.",
+  );
 }
 
 function sub(b: Uint8Array, addr: number, len: number): Uint8Array {
@@ -730,6 +743,7 @@ export async function flash(
   // identify only: the one confirm comes after every check, the backup requirement included, so
   // an install that cannot go on is refused before the user is asked anything.
   const id = await identifyBoard(d, ctx);
+  refuseUnverified(id, r.image);
   if (nrf54 && id.deviceId === null) {
     throw new OpError(
       "E_NO_DEVICE_ID",
@@ -788,7 +802,7 @@ export async function flash(
             : startFreshAsk(backup !== null && backup.savedSha256 !== null),
         ]),
   ];
-  await ask(ctx, {
+  await askFirst(d.board.name, id, ctx, {
     title: "Install firmware",
     body: [
       `This will write firmware to the ${d.board.name} you connected.`,

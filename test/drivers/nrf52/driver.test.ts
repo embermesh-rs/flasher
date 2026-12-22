@@ -1,4 +1,5 @@
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { setBoardData } from "../../../src/catalog/board-data";
 import type { VerifiedImage } from "../../../src/catalog/manifest";
 import {
   Nrf52,
@@ -7,11 +8,14 @@ import {
   type Nrf52Tools,
 } from "../../../src/drivers/nrf52/driver";
 import { crc16, makeInitPacket, parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
+import { driveText, waitingInBootloaderText } from "../../../src/drivers/nrf52/hints";
 import { DeviceError, type DeviceState, type RunCtx } from "../../../src/drivers/types";
 import { putBackAfter } from "../../../src/ops/flash";
 import { boardUsb } from "../../../src/transport/usb-ids";
+import { loadBoardData } from "../../../src/wasm/em";
 import type { BoardInfo } from "../../../src/wasm/types";
 import * as em from "../../../vendor/em-web/em_web.js";
+import { NRF_BOARD } from "../../board-pages";
 import { loadEm } from "../../load-em";
 import { verified } from "../../ops/verified";
 import { asPort, asSerial } from "../../transport/fake-serial";
@@ -788,14 +792,16 @@ describe("install and reset", () => {
   });
 });
 
-describe("a board without a reset button (T1000-E)", () => {
-  const T1000E = "seeed-t1000e";
-  const restart = "press and hold the T1000-E's button, then connect the cable again";
+describe("a board without a reset button", () => {
+  const ZED = NRF_BOARD.name;
+  const restart = "old the Zed's button for 3 seconds";
+  afterEach(loadBoardData);
 
-  // The vendored em-web does not know the T1000-E: a RAK3401 stands in for every board check.
-  async function t1000e(): Promise<{ fb: FakeBoard; d: Nrf52; ctx: RunCtx; bodies: string[] }> {
+  // An invented board with a fixed page: a RAK3401 stands in for every board check.
+  async function zed(): Promise<{ fb: FakeBoard; d: Nrf52; ctx: RunCtx; bodies: string[] }> {
     const rak = boardInfo(RAK);
-    const [usb] = boardUsb(T1000E)?.bootloader ?? [];
+    setBoardData([NRF_BOARD]);
+    const [usb] = boardUsb(ZED)?.bootloader ?? [];
     if (usb?.usbVendorId === undefined || usb.usbProductId === undefined)
       throw new Error("no usb id");
     const fb = new FakeBoard(rak, { bootVid: usb.usbVendorId, bootPid: usb.usbProductId });
@@ -811,7 +817,7 @@ describe("a board without a reset button (T1000-E)", () => {
       classifyApp: as(em.classifyApp),
       maintCheckInfo: as(em.maintCheckInfo),
     };
-    const d = new Nrf52({ ...rak, name: T1000E }, stand, await maintTool(fb, T1000E), OPTS(fb));
+    const d = new Nrf52({ ...rak, name: ZED }, stand, await maintTool(fb, ZED), OPTS(fb));
     const t = fb.ctx();
     const bodies: string[] = [];
     const instruct = fb.ui.instruct.bind(fb.ui);
@@ -823,7 +829,7 @@ describe("a board without a reset button (T1000-E)", () => {
   }
 
   it("says how to restart it when the bootloader stops taking data", async () => {
-    const { fb, d, ctx } = await t1000e();
+    const { fb, d, ctx } = await zed();
     const open = fb.bootPort.open.bind(fb.bootPort);
     fb.bootPort.open = async (o) => {
       await open(o);
@@ -835,13 +841,13 @@ describe("a board without a reset button (T1000-E)", () => {
     const dat = Uint8Array.of(0x52, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0, 0xb6, 0, 0, 0);
     const e = await failure(d.install({ kind: "nrf-dfu", bin, dat, label: "app" }, ctx));
     expect(e.code).toBe("DFU_TIMEOUT");
-    expect(e.message).toContain(restart.slice(0, 40));
-    expect(e.message).toContain("quickly connect the charging cable twice");
+    expect(e.message).toContain(restart);
+    expect(e.message).toContain("old the Zed's button for 7 seconds");
     expect(e.message).not.toMatch(/double-press|press reset/i);
   });
 
   it("asks for a forced restart, not a replug, when maint refuses writes", async () => {
-    const { fb, d, ctx, bodies } = await t1000e();
+    const { fb, d, ctx, bodies } = await zed();
     await d.identify(ctx);
     fb.wdtMs = 100;
     fb.writeDisabled = true;
@@ -853,7 +859,7 @@ describe("a board without a reset button (T1000-E)", () => {
   });
 
   it("reports nothing put back when nothing was written", async () => {
-    const { d, ctx, bodies } = await t1000e();
+    const { d, ctx, bodies } = await zed();
     await d.identify(ctx);
     const e = await putBackAfter(d, new Error("boom"), "Its data was not touched.", ctx).catch(
       (x: unknown) => x,
@@ -979,7 +985,26 @@ describe("an app on Adafruit's Arduino core (stock MeshCore, 239a:8029)", () => 
     };
     await d.identify(ctx);
     expect(bodies[0]).toContain("This firmware's reset only opens a serial updater");
-    expect(bodies[0]).toContain("a drive named RAK3401 or RAK4631 will appear");
+    expect(bodies[0]).toContain(`${driveText(RAK)} will appear`);
+  });
+
+  it("refuses to ask for a drive's port when every bootloader id is a serial-only one", async () => {
+    // em-web's pages are refused then (board-data.ts), so this takes a fallback entry gone wrong.
+    setBoardData([]);
+    const usb = boardUsb(RAK);
+    if (usb === null) throw new Error("no usb ids");
+    const real = usb.serialOnly.slice();
+    usb.serialOnly.splice(0, real.length, ...usb.bootloader);
+    try {
+      const { fb, d, ctx } = await setup(RAK, MESHCORE);
+      const e = await failure(d.identify(ctx));
+      expect(e.code).toBe("NO_USB_ID");
+      expect(fb.picks.map((p) => p.got)).toEqual(["app"]);
+      expect(fb.dfus).toHaveLength(0);
+    } finally {
+      usb.serialOnly.splice(0, usb.serialOnly.length, ...real);
+      loadBoardData();
+    }
   });
 
   it("on Cancel at the double press, says the board waits in its bootloader and how to leave", async () => {
@@ -989,9 +1014,7 @@ describe("an app on Adafruit's Arduino core (stock MeshCore, 239a:8029)", () => 
     expect(e.code).toBe("WAITING_IN_BOOTLOADER");
     expectState(e, "in-bootloader");
     expect(e.message).toContain("waiting in its bootloader");
-    expect(e.message).toContain(
-      "Press the reset button on the WisBlock base board once to return to its app.",
-    );
+    expect(e.message).toContain(waitingInBootloaderText(RAK));
     // Not a cancel underneath, so the page shows this text rather than a bare "Cancelled".
     expect(e.cause).toBeUndefined();
     expect(fb.now).toBe("serial");

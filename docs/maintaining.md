@@ -147,12 +147,27 @@ writes `vendor/em-web/VENDOR.md` with the tag and SHA-256 of each file. `scripts
 chooses the newest listed release that has an em-web entry; it uses the same release rules and
 `firmware.json`'s `exclude` and `minimum`.
 
-**ESP32-S3 boards and the board checks.** The Heltec V3, V4 and V4-R8, the T-Beam 1W, the Station G2 and
-the T-Beam Supreme are listed only when em-web exports `espAppBoard`, `espBoardGate` and
-`espPsramCheck` (`NEEDS_ESP_CHECKS` and `needsEspChecks` in `src/catalog/policy.ts`). Any other
-ESP32-S3 board that em-web reports with an app marker, a known PSRAM or a UART bridge follows the same
-rule. They appear by themselves, with the checks on, when an em-web that has them is vendored; no code
-changes. A new board also needs its entry in `src/catalog/boards-ui.ts`; a test fails without it.
+**ESP32-S3 boards and the board checks.** Every ESP32-S3 board except the XIAO ESP32-S3, the RAK3112
+and the T-Deck is listed only when em-web exports `espAppBoard`, `espBoardGate` and `espPsramCheck`
+and gives the board an app marker (`espUncheckable` in `src/catalog/policy.ts`). Without a marker the
+site cannot tell a board's images from another's, so a new ESP32-S3 board needs one in the firmware
+repository. The board then appears by itself, with the checks on, when that em-web is vendored; no
+code changes.
+
+**A new board.** The flasher needs no change for it. In the firmware repository, add the board's page
+to `em-web/src/board_page.rs`: its name and maker, search words, notes, USB ids, drive and button
+hints, and whether the OTAFIX update passed on the bench. Then make a release. The `em-web-update`
+workflow here finds the release (it looks every hour), runs `scripts/update-em-web.mjs` and opens a
+pull request that changes only `vendor/em-web/`. Review and merge it, and deploy the site. The board
+is then in the list, unless its status is `unreleased`.
+
+`src/catalog/board-data.ts` checks each page. A board with a malformed or missing page is left out, with
+a warning in the browser's console, and a test fails. The other boards still work.
+
+The tables in `src/catalog/boards-ui.ts`, `src/transport/usb-ids.ts`, `src/drivers/nrf52/hints.ts`,
+`src/drivers/nrf52/shared-bootloader.ts` and `OTAFIX_BENCH_TESTED` in `src/catalog/policy.ts` are only
+for an em-web that has no pages. Never add a board to them. Once the vendored em-web has pages, delete
+them. The tests do not pin em-web's texts or statuses, so changing those needs nothing here.
 
 Run the tests against an em-web build before you vendor it:
 

@@ -2,6 +2,7 @@
 // the journal, and error reporting after a write began.
 import { buildBackup, type ArchiveCodec } from "../backup/archive";
 import { DeviceError, type DeviceDriver, type Identity, type RunCtx } from "../drivers/types";
+import { unknownBootloaderText } from "../drivers/nrf52/shared-bootloader";
 import { messageOf } from "../drivers/util";
 import type { BackupFileName, BootInfo, Region } from "../wasm/types";
 import { opsDeps } from "./deps";
@@ -151,6 +152,25 @@ export async function ask(
   if (!(await ctx.ui.confirm(r))) throw new OpError("E_CANCELLED", "Cancelled.");
 }
 
+/**
+ * The first confirm of an action, before any write. With a Board-ID the page does not know, it
+ * says so and needs a typed word.
+ */
+export async function askFirst(
+  board: string,
+  id: Identity,
+  ctx: RunCtx,
+  r: { title: string; body: string },
+): Promise<void> {
+  const unknown = id.unknownBootloader;
+  if (unknown === undefined) return ask(ctx, r);
+  await ask(ctx, {
+    title: r.title,
+    body: `${r.body}\n\n${unknownBootloaderText(board, unknown)}`,
+    typed: "UNKNOWN",
+  });
+}
+
 /** identify and check the board. No writes, nothing asked beyond identify's own choices. */
 export async function identifyBoard(d: DeviceDriver, ctx: RunCtx): Promise<Identity> {
   const id = await d.identify(ctx);
@@ -191,7 +211,7 @@ export async function begin(
 ): Promise<Identity> {
   const id = await identifyBoard(d, ctx);
   check(d, id);
-  await ask(ctx, { title, body: `${intro}\n\n${factsText(id)}` });
+  await askFirst(d.board.name, id, ctx, { title, body: `${intro}\n\n${factsText(id)}` });
   checkAbort(ctx);
   return id;
 }

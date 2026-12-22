@@ -207,6 +207,17 @@ describe("typed confirmation", () => {
   });
 });
 
+describe("typed confirmation for an unknown bootloader", () => {
+  it("labels the button Continue anyway", async () => {
+    const doc = installFakeDom({});
+    const p = createUserPort().confirm({ title: "Erase data", body: "x", typed: "UNKNOWN" });
+    const dlg = await dialogOf(doc);
+    expect(dlg.byText("BUTTON", "Continue anyway")?.disabled).toBe(true);
+    dlg.byText("BUTTON", "Cancel")?.click();
+    expect(await p).toBe(false);
+  });
+});
+
 describe("confirm with answer labels", () => {
   it("labels both buttons for a yes/no question, and No answers false", async () => {
     const doc = installFakeDom({});

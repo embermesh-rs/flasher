@@ -161,6 +161,7 @@ try {
   const rawEm = await load("/vendor/em-web/em_web.js");
   rawEm.initSync({ module: readFileSync(join(FLASHER, "vendor/em-web/em_web_bg.wasm")) });
   const em = await load("/src/wasm/em.ts");
+  em.loadBoardData(); // initEm() does it on the site
   const { Esp32s3 } = await load("/src/drivers/esp32s3.ts");
   const { Nrf52 } = await load("/src/drivers/nrf52/driver.ts");
   const { Nrf54 } = await load("/src/drivers/nrf54/driver.ts");
@@ -376,7 +377,13 @@ try {
     log(`identity: board=${id.board} device=${id.deviceId} firmware=${id.firmware} source=${id.source}`);
     for (const f of id.facts) log(`  ${f.label}: ${f.value}`);
   } else if (op === "read") {
-    if (nrf || nrf54) await driver.identify(ctx);
+    if (nrf || nrf54) {
+      // read sends the maint tool with no confirm, so nobody would vouch for an unknown board.
+      const { unknownBootloader } = await driver.identify(ctx);
+      if (unknownBootloader !== undefined) {
+        throw new Error(`read refused: em-web does not know the bootloader's Board-ID "${unknownBootloader}"`);
+      }
+    }
     const files = await driver.read(fileList("bond.bin,lfs.bin"), ctx);
     for (const [name, bytes] of files) {
       const blank = bytes.every((x) => x === 0xff);
