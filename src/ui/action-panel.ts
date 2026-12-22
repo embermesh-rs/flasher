@@ -3,7 +3,13 @@
 import { fill, h, svgIcon, type Child } from "./dom";
 import { backupFileName, PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { doublePressText, lowerFirst, nrfBoardHints } from "../drivers/nrf52/hints";
-import { espReadSeconds, formatDuration, formatSize } from "./format";
+import {
+  ESP_BRIDGE_READ_BYTES_PER_SECOND,
+  ESP_READ_BYTES_PER_SECOND,
+  espReadSeconds,
+  formatDuration,
+  formatSize,
+} from "./format";
 import {
   canStart,
   confirmCode,
@@ -291,9 +297,10 @@ function passphraseFields(
 const KEEP_PLUGGED = "Keep the cable plugged in.";
 
 /** How long the two whole-flash reads of a backup take on an ESP32-S3. */
-function readTime(bytes: number): string {
-  const once = espReadSeconds(bytes);
-  return `Reads at about 145 KiB/s: about ${formatDuration(once)} per ${formatSize(bytes)}, read twice (about ${formatDuration(2 * once)}). ${KEEP_PLUGGED}`;
+function readTime(bytes: number, slowLink: boolean): string {
+  const rate = slowLink ? ESP_BRIDGE_READ_BYTES_PER_SECOND : ESP_READ_BYTES_PER_SECOND;
+  const once = espReadSeconds(bytes, rate);
+  return `Reads at about ${String(rate / 1024)} KiB/s: about ${formatDuration(once)} per ${formatSize(bytes)}, read twice (about ${formatDuration(2 * once)}). ${KEEP_PLUGGED}`;
 }
 
 function localFileBox(s: UiState, deps: ActionDeps): HTMLElement {
@@ -629,6 +636,13 @@ export function renderActionPanel(
               ? `The OTA package's signed header is checked for board ${board.id}, role ${role}`
               : undefined,
           ),
+      board.mustBackUp == null || deps.hasBackup()
+        ? null
+        : h(
+            "div",
+            { class: "warn", "data-key": "must-back-up" },
+            `${board.mustBackUp} Take a backup on the Back up tab first: an install needs one here, even on a new node.`,
+          ),
       /^(Zeph|Mesh|Other firmware)/.test(board.firmware)
         ? h(
             "div",
@@ -690,7 +704,7 @@ export function renderActionPanel(
           s.enc,
           "Encrypt the backup with a passphrase",
           "It holds this node's private key" +
-            (board.id === "xiao_esp32s3" ? " and, on an observer, its WiFi password" : "") +
+            (esp ? " and any WiFi and MQTT passwords, which an observer or uplink node has" : "") +
             ". Recommended.",
           (c) => {
             deps.update({ enc: c });
@@ -705,7 +719,9 @@ export function renderActionPanel(
     // Without a passphrase the button is the quiet one: the safe choice is the default.
     goLabel = s.enc ? "Back up and save" : "Back up without a passphrase";
     if (!s.enc) goClass = "btn";
-    goText = esp ? readTime(flashBytes) : `About 2 minutes. ${KEEP_PLUGGED}`;
+    goText = esp
+      ? readTime(flashBytes, board.slowLink === true)
+      : `About 2 minutes. ${KEEP_PLUGGED}`;
   }
 
   if (tab === "restore" || tab === "recover") {
@@ -936,7 +952,7 @@ export function renderActionPanel(
     if (bk?.parsed !== undefined && !bk.same) whyId = "clone-why";
     goLabel = recovering ? "Erase the chip and recover" : "Restore";
     if (recovering) goClass = "btn red";
-    if (esp) goText = readTime(flashBytes);
+    if (esp) goText = readTime(flashBytes, board.slowLink === true);
   }
 
   if (tab === "erase") {

@@ -3,7 +3,7 @@ import type { Release, VerifiedImage } from "../catalog/manifest";
 import type { ManifestFile } from "../catalog/types";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import { OpError } from "../ops/common";
-import { newSession } from "../ops/session";
+import { makeBackup, newSession } from "../ops/session";
 import type { SessionBackup } from "../ops/types";
 import { runAction, runTitle, type ActionInput, type Ops } from "./actions";
 import { initialState, type UiBoard, type UiState } from "./state";
@@ -497,6 +497,30 @@ describe("other", () => {
   it("propagates what the op throws", async () => {
     const ops = { ...fakeOps([]), flash: () => Promise.reject(new OpError("E_REFUSED", "no")) };
     await expect(runAction("install", input({}), ops)).rejects.toMatchObject({ code: "E_REFUSED" });
+  });
+  it("starts the node's app again after a refusal, unless Install stopped with a backup in the tab", async () => {
+    let started = 0;
+    const d = {
+      startApp: () => {
+        started++;
+        return Promise.resolve();
+      },
+    } as unknown as DeviceDriver;
+    const no = (): Promise<never> => Promise.reject(new OpError("E_REFUSED", "no"));
+    const ops = { ...fakeOps([]), flash: no, erase: no, backup: no };
+    const i = { ...input({}), driver: d };
+    await expect(runAction("install", i, ops)).rejects.toMatchObject({ code: "E_REFUSED" });
+    expect(started).toBe(1);
+    i.session.backups.push(makeBackup("xiao-esp32s3", "AABBCCDDEEFF", new Map()));
+    await expect(runAction("install", i, ops)).rejects.toMatchObject({ code: "E_REFUSED" });
+    expect(started).toBe(1);
+    for (const tab of ["erase", "backup"] as const) {
+      await expect(runAction(tab, i, ops)).rejects.toMatchObject({ code: "E_REFUSED" });
+    }
+    expect(started).toBe(3);
+    // A run that finished is not a refusal: a Back up leaves the node as it was read.
+    await runAction("backup", i, fakeOps([]));
+    expect(started).toBe(3);
   });
   it("titles the run with the tab and the board", () => {
     expect(runTitle("recover", board("ESP32-S3", "xiao-esp32s3"))).toBe("Recover · xiao-esp32s3");

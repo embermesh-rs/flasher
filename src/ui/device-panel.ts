@@ -147,6 +147,14 @@ export function renderDevicePanel(
           reportLink(board.name, deps.releaseTag, REPORT_LINK_TEXT),
         )
       : null,
+    c.status !== "connected" && board.notes !== undefined && board.notes.length > 0
+      ? h(
+          "div",
+          { class: "warn mt-14", role: "note" },
+          h("b", {}, "Before you connect."),
+          ...board.notes.map((n) => h("p", {}, n)),
+        )
+      : null,
     c.error === null ? null : h("div", { class: "warn danger mt-14", role: "alert" }, c.error),
     c.note === null ? null : h("p", { class: "plain-note mt-14", role: "status" }, c.note),
     c.status === "disconnected" && board.chip === "nRF52840" ? pickStepList(CONNECT_STEPS) : null,

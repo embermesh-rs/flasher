@@ -6,7 +6,7 @@ import { opsDeps, setOpsDeps } from "../../src/ops/deps";
 import { flash } from "../../src/ops/flash";
 import { makeBackup, newSession } from "../../src/ops/session";
 import { BOARD, BONDS, LFS, appImage, mergedImage } from "./esp-image";
-import { foreignMerged } from "./esp-image-foreign";
+import { foreignMerged, foreignTable } from "./esp-image-foreign";
 import { MAC, makeCtx, type FakeEsp } from "./fake-driver";
 import { archiveOf, foreignFlash, journal, oursFlash, useOps } from "./setup";
 import { verified } from "./verified";
@@ -45,7 +45,7 @@ async function withBackup(d: FakeEsp): Promise<ReturnType<typeof newSession>> {
 }
 
 describe("flash, verified image", () => {
-  it("installs boot, then app, blanks otadata, resets; keeps data without a backup", async () => {
+  it("installs the app, blanks otadata, then boot and table, resets; keeps data without a backup", async () => {
     const d = oursFlash();
     const t = makeCtx();
     const bonds = d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len);
@@ -56,9 +56,13 @@ describe("flash, verified image", () => {
     expect(t.ui.titles()[0]).toBe("Install firmware");
     const img = d.installed[0];
     if (img?.kind !== "esp") throw new Error("kind");
-    expect(img.writes.map((w) => w.addr)).toEqual([0, 0x10000]);
-    expect(img.writes[0]?.data.length).toBe(0x9000);
-    expect(img.blankOtadata).toEqual({ addr: 0xd000, len: 0x2000 });
+    // The partition table last: it is what makes the node EmberMesh's.
+    expect(img.writes.map((w) => [w.addr, w.data.length])).toEqual([
+      [0x10000, NEW_APP.length],
+      [0xd000, 0x2000],
+      [0, 0x9000],
+    ]);
+    expect(img.blankOtadata).toBeNull();
     expect(d.flash.slice(0x10000, 0x10000 + NEW_APP.length)).toEqual(NEW_APP);
     expect(d.flash.slice(0xd000, 0xf000).every((b) => b === 0xff)).toBe(true);
     expect(d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len)).toEqual(bonds);
@@ -442,8 +446,10 @@ describe("flash, local image", () => {
       true,
     );
     // Both windows are inside the plan: written as "blank but the plan's bytes", not erased.
+    // The read before the install compares the backup with the node.
     expect(d.calls.slice(d.calls.lastIndexOf("identify"))).toEqual([
       "identify",
+      "read",
       "install",
       "writeData",
       "reset",
@@ -579,5 +585,104 @@ describe("flash, local image", () => {
       expect(e).toMatchObject({ code: "E_PLAN_OVERWRITES_DATA" });
       expect(d.wrote()).toBe(false);
     });
+  });
+});
+
+const matching = (re: RegExp): unknown => expect.stringMatching(re);
+
+describe("the session backup must be of the node as it is now", () => {
+  const req = async (image: "release" | "local", keepData: boolean) => ({
+    image: image === "local" ? localImage("mine.bin", MERGED, true) : await release(),
+    role: null,
+    keepData,
+  });
+
+  it("a node that wrote its bond store or /lfs since is asked to back up again, before any confirm", async () => {
+    for (const at of [BONDS.addr + 5, LFS.addr + LFS.len - 1]) {
+      for (const [make, image, keep] of [
+        [oursFlash, "release", false],
+        [oursFlash, "local", true],
+        [foreignFlash, "release", true],
+      ] as const) {
+        const d = make();
+        const s = await withBackup(d);
+        d.flash[at] = (d.flash[at] ?? 0) ^ 1;
+        const t = makeCtx();
+        await expect(flash(d, await req(image, keep), s, t.ctx)).rejects.toMatchObject({
+          code: "E_NO_BACKUP",
+          message: matching(/older than what is on the node.*Back up this device again/),
+        });
+        expect(d.wrote()).toBe(false);
+        expect(t.ui.asked).toEqual([]);
+        // A fresh backup is all it takes.
+        const again = await archiveOf(d);
+        await flash(d, await req(image, keep), again.session, makeCtx().ctx);
+        expect(d.wrote()).toBe(true);
+      }
+    }
+  });
+
+  it("another partition table since the backup is refused without reading the data", async () => {
+    const d = foreignFlash();
+    const s = await withBackup(d);
+    d.flash[0x8004] = 0x55;
+    const reads = d.reads;
+    await expect(flash(d, await req("release", true), s, makeCtx().ctx)).rejects.toMatchObject({
+      code: "E_NO_BACKUP",
+    });
+    expect(d.reads).toBe(reads);
+  });
+
+  it("zeroes what it read, also when it differs", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    const seen: Uint8Array[] = [];
+    const read = d.read.bind(d);
+    d.read = async (f) => {
+      const got = await read(f);
+      seen.push(...got.values());
+      return got;
+    };
+    d.flash[LFS.addr] = (d.flash[LFS.addr] ?? 0) ^ 1;
+    await expect(flash(d, await req("release", false), s, makeCtx().ctx)).rejects.toThrow();
+    expect(seen).toHaveLength(2);
+    expect(seen.every((b) => b.every((x) => x === 0))).toBe(true);
+  });
+
+  it("a release that keeps data on an EmberMesh node relies on no backup: nothing is compared", async () => {
+    const d = oursFlash();
+    const s = await withBackup(d);
+    d.flash[LFS.addr] = (d.flash[LFS.addr] ?? 0) ^ 1;
+    await flash(d, await req("release", true), s, makeCtx().ctx);
+    expect(d.calls.slice(-3)).toEqual(["identify", "install", "reset"]);
+  });
+
+  it("judges a local file by the node's own table, not the backup's", async () => {
+    const d = oursFlash();
+    d.flash.set(foreignTable(), 0x8000);
+    const s = await withBackup(d);
+    const now = d.flash.slice(0x8000, 0x9000);
+    const tables: (Uint8Array | undefined)[] = [];
+    const em = opsDeps().em;
+    setOpsDeps({
+      em: {
+        ...em,
+        checkForeign: (b, image, table) => {
+          tables.push(table);
+          return em.checkForeign(b, image, table);
+        },
+      },
+    });
+    s.backups[0]?.files.get("full.bin")?.fill(0, 0x8000, 0x9000);
+    await expect(
+      flash(
+        d,
+        { image: localImage("app.bin", NEW_APP, true), role: null, keepData: true },
+        s,
+        makeCtx().ctx,
+      ),
+    ).rejects.toMatchObject({ code: "E_NO_BACKUP" });
+    expect(tables).toEqual([undefined, now]);
+    expect(d.wrote()).toBe(false);
   });
 });

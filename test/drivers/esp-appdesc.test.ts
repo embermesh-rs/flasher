@@ -63,6 +63,8 @@ describe("otadata", () => {
     expect(label(bootPartition(parts, [otaEntry(1), blank]))).toBe("ota_0");
     expect(label(bootPartition(parts, [otaEntry(1), otaEntry(2)]))).toBe("ota_1");
     expect(label(bootPartition(parts, [otaEntry(3), otaEntry(2)]))).toBe("ota_0");
+    // The bootloader takes a sequence number of 0 too: 0 - 1 wraps, so of two slots the second.
+    expect(label(bootPartition(parts, [otaEntry(0), blank]))).toBe("ota_1");
     // A bad CRC on the newer entry: the older one counts.
     expect(label(bootPartition(parts, [otaEntry(1), otaEntry(2, 0xffffffff, 0)]))).toBe("ota_0");
     // A factory app is booted when otadata is empty.
@@ -124,7 +126,7 @@ async function readAt(file: string, at: number, len: number): Promise<Uint8Array
 }
 
 describe.skipIf(merged.length === 0)("fw-esp/out merged images", () => {
-  it("finds the descriptor of every image, which carries the cargo defaults today", async () => {
+  it("finds the descriptor of every image, which carries the version or the cargo defaults", async () => {
     for (const f of merged) {
       const file = OUT + f;
       const p = parsePartitions(await readAt(file, 0x8000, 0x1000));
@@ -141,9 +143,15 @@ describe.skipIf(merged.length === 0)("fw-esp/out merged images", () => {
       const desc = parseAppDesc(await readAt(file, app.offset + APP_DESC_OFFSET, APP_DESC_LEN));
       expect(desc, f).not.toBeNull();
       if (desc === null) continue;
-      expect(desc.project).toBe("fw-esp");
-      expect(desc.version).toMatch(/^\d+\.\d+\.\d+$/);
-      expect(descVersion(desc)).toBeNull();
+      // Images from before the descriptor was filled in have cargo's defaults; newer ones say
+      // which board and role they are, and the firmware version.
+      if (desc.project === "fw-esp") {
+        expect(desc.version).toMatch(/^\d+\.\d+\.\d+$/);
+        expect(descVersion(desc), f).toBeNull();
+      } else {
+        expect(desc.project, f).toMatch(/^embermesh-/);
+        expect(descVersion(desc)?.version, f).toMatch(/^\d+\.\d+\.\d+\.\d+/);
+      }
     }
   });
 });

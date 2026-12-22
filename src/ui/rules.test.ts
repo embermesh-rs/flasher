@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { buildBoards, withRelease } from "../catalog/boards";
 import type { ManifestFile } from "../catalog/types";
-import { boards as emBoards } from "../wasm/em";
+import { boards as emBoards, espChecks } from "../wasm/em";
 import { loadEm } from "../../test/load-em";
 import { withDemoDevice } from "./demo";
 import {
@@ -33,7 +33,7 @@ const RELEASE = [
 
 /** A listed board of the real catalog, with the simulated node (demo ids) and a release. */
 function board(id: string, release: readonly ManifestFile[] = RELEASE): UiBoard {
-  const b = buildBoards(emBoards()).find((x) => x.id === id);
+  const b = buildBoards(emBoards(), espChecks !== null).find((x) => x.id === id);
   if (!b) throw new Error(`no board ${id}`);
   return withDemoDevice(withRelease(b, release));
 }
@@ -295,6 +295,11 @@ describe("new node: install without a backup", () => {
       false,
     );
     expect(newNodeOffered(board({ firmware: "Unknown" }), st({ tab: "erase" }), false)).toBe(false);
+  });
+  it("is not offered when the node's image does not say it is this board", () => {
+    const b = board({ firmware: "Unknown", mustBackUp: "why" });
+    expect(newNodeOffered(b, st({ keep: false }), false)).toBe(false);
+    expect(skipBackupChosen(b, st({ keep: false, newNode: true }), false)).toBe(false);
   });
   it("is never pre-ticked, not even on a node with no firmware; it follows the user", () => {
     const blank = board({ firmware: "Nothing installed (blank)" });

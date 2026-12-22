@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ESP_BRIDGE_READ_BYTES_PER_SECOND,
   espReadSeconds,
   formatDuration,
   formatSize,
@@ -88,6 +89,9 @@ describe("ESP read time", () => {
     expect(espReadSeconds(8 * MB)).toBe(55);
     expect(espReadSeconds(16 * MB)).toBe(115);
     expect(espReadSeconds(1)).toBe(5);
+  });
+  it("is about 3 and a half minutes for the 8 MB behind a USB-UART bridge", () => {
+    expect(espReadSeconds(8 * MB, ESP_BRIDGE_READ_BYTES_PER_SECOND)).toBe(205);
   });
   it("formats durations", () => {
     expect(formatDuration(55)).toBe("55 s");

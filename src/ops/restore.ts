@@ -20,6 +20,7 @@ import {
   type NrfDriver,
 } from "./common";
 import { opsDeps } from "./deps";
+import { checkEspLabel } from "./esp-board";
 import { prepareEspImage, prepareNrf54Image, prepareNrfImage, putBackAfter } from "./flash";
 import type { Session } from "./types";
 import type { RestoreRequest } from "./types";
@@ -168,6 +169,7 @@ export async function restore(
           "This backup has no full.bin, so it cannot restore everything.",
         );
       }
+      await checkEspLabel(d, full, "backup");
       writes.push({ file: "full.bin", data: full });
     } else {
       for (const f of DATA_ORDER) {
@@ -199,7 +201,7 @@ export async function restore(
             ? null
             : nrf54
               ? await prepareNrf54Image(d, app, null, true, ctx)
-              : await prepareEspImage(d, app, null, null, safety, true, ctx);
+              : await prepareEspImage(d, app, null, null, safety, id.espTable, true, ctx);
       } catch (e) {
         if (nrf) await leaveNrf(d, ctx);
         throw e;

@@ -36,6 +36,15 @@ export interface BoardInfo {
   backupFiles: BackupFile[];
   /** Absent in an em-web that predates it: policy then falls back to HIDDEN_BOARDS. */
   status?: BoardReleaseStatus;
+  // The next four are absent in an em-web older than the ESP32-S3 board checks (EspChecks).
+  /** How an ESP32-S3 board's USB port reaches the chip; null for the nRF boards. */
+  usb?: "usb-serial-jtag" | "uart-bridge" | null;
+  /** USB ids of that port (the bridge's, or the chip's own). */
+  usbIds?: { vid: number; pid: number }[];
+  /** Bytes of PSRAM inside the chip's package (0: none); null when the board does not say. */
+  embeddedPsram?: number | null;
+  /** How the project name of this board's images starts; null when they carry no marker. */
+  appMarker?: string | null;
 }
 export declare function boards(): BoardInfo[];
 
@@ -75,6 +84,34 @@ export interface EspReleaseLayout {
 }
 // throws unless table is ours for board
 export declare function espReleaseLayout(board: string, merged: Uint8Array): EspReleaseLayout;
+
+/** Which board an ESP32-S3 app's descriptor marks; `board` is the canonical name. */
+export type EspAppBoard =
+  { kind: "none" } | { kind: "unmarked" } | { kind: "marked"; alias: string; board: string };
+export type EspBoardGate = "pass" | "needs-backup" | "E_ESP_OTHER_BOARD";
+export type EspPsramCheck =
+  | { kind: "notChecked" }
+  | { kind: "match"; found: string }
+  | { kind: "unread"; expected: string }
+  | {
+      kind: "contradiction";
+      expected: string;
+      found: string;
+      looksLike: string | null;
+      alsoLooksLike: string | null;
+    };
+/**
+ * The ESP32-S3 board checks. Optional exports: an older em-web has none of them, so they are not
+ * declared as functions here; src/wasm/esp-checks.ts looks for them.
+ */
+export interface EspChecks {
+  /** `head`: the first bytes of the app, at least 0x70. */
+  espAppBoard(head: Uint8Array): EspAppBoard;
+  /** May an image for `board` go on a node of ours whose booted app starts with `head`. */
+  espBoardGate(board: string, head: Uint8Array): EspBoardGate;
+  /** eFuse block 1 words 4 and 5; leave `word5` undefined when it was not read. */
+  espPsramCheck(board: string, word4: number, word5: number | undefined): EspPsramCheck;
+}
 
 // ota_image (role = xtask role name; em-web maps it to the header spelling)
 export interface OtaInfo {

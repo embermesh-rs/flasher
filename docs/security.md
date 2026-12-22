@@ -44,6 +44,45 @@ the tags sorted by version, not by date. Those limits ship with the site image, 
 The manifest key and the OTA key are different keys. The release workflow refuses to run if they are
 equal.
 
+## How the page checks an ESP32-S3 board
+
+An image for the wrong board can drive a radio's pins or its power amplifier wrongly. Besides the chip,
+the flash size and the partition table, the page makes the checks of `cargo xtask flash`, with the
+rules in em-web:
+
+- **PSRAM.** Every action reads the chip's eFuse words on the PSRAM in its package. A contradiction
+  with the chosen board refuses, before anything else is read or written. A word that cannot be read
+  (the chip's answer says so) is a warning, never taken as "no PSRAM".
+- **The node's own firmware.** With an EmberMesh partition table, the page reads the start of the app
+  the bootloader boots. Marked for another board: refused, backup or not. Another board's table and no
+  mark for this one: refused. No mark on a board whose images all have one: an install needs a current
+  backup of that node, and Back up, Erase and Restore refuse. A read that fails stops the action.
+- **The backup.** A backup an install relies on must match the node's partition table now and, when the
+  data is at stake, its bond store and `/lfs`.
+- **A backup written whole.** Restore applies the same rules to the firmware in the backup. Recover, the
+  last way back, refuses one marked for another board and asks about one that does not say its board.
+- **The image.** A release file is bound to its board by the signed manifest. A local file marked for
+  another board is refused, and so is an EmberMesh file without a mark for a board that marks its own,
+  or with another board's flash layout.
+  Other firmware has no mark, so there the page can only ask you.
+- **The same chip.** The MAC is compared at every reconnect. Behind a CP2102 bridge (Heltec V3) it is
+  the only thing that tells two boards apart.
+
+A site whose em-web lacks these checks does not list, or connect to, the boards that need them.
+
+Their limits:
+
+- The eFuses do not tell a Heltec V3 from a T-Beam Supreme (both have none), or the 16 MB boards with
+  8 MB of PSRAM (V4-R8, T-Beam 1W, Station G2, T-Deck, RAK3112) from each other. The T-Beam Supreme's radio
+  version (SX1262 or LR1121) cannot be read either.
+- A node that runs other firmware, or none, cannot be recognised at all. What you pick is then
+  trusted.
+- **Recover** accepts a node with any firmware on it, because it is the way back from a wrong image. It
+  still checks the PSRAM and that the backup is this chip's own.
+- Two nRF52840 boards of one model are told apart only while the browser knows both ports. When the page
+  sees two that fit, it asks which one you mean, or refuses if it cannot tell which one it checked; it
+  cannot see a port you never allowed.
+
 ## What signing does and does not protect
 
 Signing protects against:

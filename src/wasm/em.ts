@@ -6,6 +6,7 @@ import type * as Api from "./types";
 import * as raw from "../../vendor/em-web/em_web.js";
 import init from "../../vendor/em-web/em_web.js";
 import wasmUrl from "../../vendor/em-web/em_web_bg.wasm?url";
+import { readEspChecks } from "./esp-checks";
 import { makeInspectOta } from "./ota-inspect";
 
 export type * from "./types";
@@ -46,6 +47,9 @@ export const {
  * `inspectOta` (design I6): the vendored em-web's, with its result checked by ./ota-inspect.ts.
  */
 export const inspectOta = makeInspectOta(raw);
+
+/** The ESP32-S3 board checks, or null with an em-web that does not have all of them. */
+export const espChecks = readEspChecks(raw);
 
 let ready: Promise<void> | null = null;
 

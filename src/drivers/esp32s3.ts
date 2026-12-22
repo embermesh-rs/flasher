@@ -2,16 +2,33 @@
 //
 // Facts it relies on (FLASHER-RESEARCH.md, spike):
 // - readFlash is reliable at about 145 KiB/s over USB-Serial-JTAG and a baud change does not help,
-//   so the baud is never changed. Reads go in 1 MiB windows so progress and abort work.
+//   so the baud is never changed there. Reads go in 1 MiB windows so progress and abort work.
 // - esptool-js has no region erase: erasing a region is writing 0xFF over it.
 // - After hard_reset the SerialPort is lost in Chrome; the port is re-acquired through PortBroker.
+// - A board behind a USB-UART bridge (Heltec V3, CP2102; em-web's `usb` "uart-bridge") is the
+//   exception to both: its line is a real UART, so the baud goes up once the stub runs, and its
+//   port belongs to the bridge, so it stays through a chip reset and is kept. Bridges cannot be
+//   told apart by USB, so the user always picks the port and the MAC is compared at every connect.
+//
+// The board checks (PSRAM, whose image the node runs) are em-web's, as in `cargo xtask`; see
+// esp-board.ts. An em-web without them gets no board that needs them (catalog/policy.ts).
 //
 // Device state in DeviceError: "untouched" until the first call that can change flash is issued,
 // "interrupted" from then on.
 //
 // Payload bytes are never logged; only names, addresses and lengths.
-import type { BackupFile, BackupFileName, BoardInfo, Region, TableKind } from "../wasm/types";
-import { PortBroker, waitGone } from "../transport/serial";
+import { boardUi } from "../catalog/boards-ui";
+import { needsEspChecks } from "../catalog/policy";
+import type {
+  BackupFile,
+  BackupFileName,
+  BoardInfo,
+  EspChecks,
+  EspPsramCheck,
+  Region,
+  TableKind,
+} from "../wasm/types";
+import { PortBroker, sleep, waitGone } from "../transport/serial";
 import { USB_IDS } from "../transport/usb-ids";
 import {
   APP_DESC_LEN,
@@ -23,6 +40,7 @@ import {
   parseAppDesc,
   parsePartitions,
 } from "./esp-appdesc";
+import { readEspNode, type EspBoardEm, type EspNode } from "./esp-board";
 import { md5Hex } from "./md5";
 import { firmwareText } from "./node-version";
 import {
@@ -41,7 +59,26 @@ export const SECTOR = 0x1000;
 export const WINDOW = 0x10_0000; // 1 MiB
 const TABLE_ADDR = 0x8000;
 const TABLE_LEN = 0x1000;
+/** The ROM loader's baud, and the one USB-Serial-JTAG keeps (it has no real one). */
 const BAUD = 115200;
+/** The baud behind a UART bridge once the stub runs: a rate every CP210x has. */
+const BRIDGE_BAUD = 460800;
+/** esptool-js's default (255 bytes) overruns at BRIDGE_BAUD. */
+const BRIDGE_BUFFER = 16384;
+/**
+ * The hard reset behind a bridge: GPIO0 released (DTR off), EN low for 100 ms (RTS). esptool-js's
+ * "hard_reset" only releases RTS, which resets nothing there.
+ */
+const BRIDGE_RESET = "D0|R1|W100|R0";
+/** EFUSE_RD_MAC_SPI_SYS words 4 and 5: the in-package PSRAM (xtask's espflash.rs reads the same). */
+const PSRAM_WORD4 = 0x6000_7054;
+const PSRAM_WORD5 = 0x6000_7058;
+/** How long letting go of a session waits: esptool-js waits for its streams without an end. */
+const RELEASE_MS = 2000;
+/** The chip on the port is not the board it should be: a bridge starts its app again. */
+const WRONG_BOARD: readonly string[] = ["ESP_FLASH_SIZE_MISMATCH", "ESP_PSRAM_MISMATCH"];
+/** Codes after which the link is not in step with the chip any more. */
+const LINK_BROKEN: readonly string[] = ["ESP_TIMEOUT", "SERIAL_LOST", "ESP_SHORT_READ"];
 
 /** The slice of esptool-js's ESPLoader this driver calls (what tests fake). */
 export interface EspLoaderLike {
@@ -64,7 +101,9 @@ export interface EspLoaderLike {
     calculateMD5Hash?: (image: Uint8Array) => string;
   }): Promise<void>;
   eraseFlash(): Promise<unknown>;
-  after(mode: "hard_reset"): Promise<void>;
+  /** A register. As a signed 32-bit number, or (a short answer) not a number at all. */
+  readReg(addr: number): Promise<unknown>;
+  after(mode: "hard_reset" | "custom_reset", usingUsbOtg?: boolean, seq?: string): Promise<void>;
 }
 export interface EspTransportLike {
   disconnect(): Promise<void>;
@@ -74,16 +113,56 @@ export interface EspSession {
   transport: EspTransportLike;
 }
 /** Builds a loader on a port. The default wraps the real esptool-js module; tests pass a fake. */
-export type EspSessionFactory = (port: SerialPort) => Promise<EspSession>;
+export type EspSessionFactory = (port: SerialPort, o: EspLink) => Promise<EspSession>;
+/** How the port reaches the chip. */
+export interface EspLink {
+  /** Through a USB-UART bridge, not the chip's own USB-Serial-JTAG. */
+  bridge: boolean;
+}
+
+/** The serial settings for a link: esptool-js changes to `baudrate` once its stub runs. */
+export function espLinkOptions(o: EspLink): {
+  baudrate: number;
+  romBaudrate: number;
+  serialOptions?: { bufferSize: number };
+} {
+  return o.bridge
+    ? {
+        baudrate: BRIDGE_BAUD,
+        romBaudrate: BAUD,
+        serialOptions: { bufferSize: BRIDGE_BUFFER },
+      }
+    : { baudrate: BAUD, romBaudrate: BAUD };
+}
+
+/**
+ * esptool-js's loader with register reads that check the status bytes of the answer, as its other
+ * commands do: its own readReg takes the value of a failed read (0) for the register's.
+ */
+export function checkedLoader(m: Pick<typeof import("esptool-js"), "ESPLoader">) {
+  return class extends m.ESPLoader {
+    override async readReg(addr: number, timeout?: number): Promise<number> {
+      const v = await this.checkCommand(
+        "read register",
+        this.ESP_READ_REG,
+        this._intToByteArray(addr),
+        undefined,
+        undefined,
+        timeout,
+      );
+      if (typeof v !== "number") throw new Error("The register read gave no value.");
+      return v;
+    }
+  };
+}
 
 /** The real esptool-js, loaded on first use so the module stays out of the initial bundle. */
-export const realEspSession: EspSessionFactory = async (port) => {
+export const realEspSession: EspSessionFactory = async (port, link) => {
   const m = await import("esptool-js");
   const transport = new m.Transport(port);
-  const loader = new m.ESPLoader({
+  const loader = new (checkedLoader(m))({
     transport,
-    baudrate: BAUD,
-    romBaudrate: BAUD,
+    ...espLinkOptions(link),
     // esptool-js's chatter (progress lines, register values) is not shown; errors are thrown.
     terminal: { clean: () => undefined, write: () => undefined, writeLine: () => undefined },
   });
@@ -91,8 +170,9 @@ export const realEspSession: EspSessionFactory = async (port) => {
 };
 
 /** The em-web functions this driver uses. */
-export interface EspEm {
-  espTableKind(board: string, table: Uint8Array): TableKind;
+export interface EspEm extends EspBoardEm {
+  /** The board checks; null with an em-web that does not have them. */
+  readonly espChecks: EspChecks | null;
 }
 
 export interface Esp32s3Options {
@@ -119,6 +199,14 @@ function normalizeMac(raw: string): string | null {
 
 function colonMac(id: string): string {
   return id.match(/../g)?.join(":") ?? id;
+}
+
+/** The board names a PSRAM contradiction points to. */
+function looksLike(c: Extract<EspPsramCheck, { kind: "contradiction" }>): string {
+  return [c.looksLike, c.alsoLooksLike]
+    .filter((b) => b !== null)
+    .map(boardLabel)
+    .join(" or ");
 }
 
 interface Run {
@@ -157,15 +245,19 @@ export class Esp32s3 implements DeviceDriver {
   readonly #broker: PortBroker;
   readonly #factory: EspSessionFactory;
   readonly #grace: number;
-  readonly #filters: SerialPortFilter[] = [
-    { usbVendorId: USB_IDS.esp32s3UsbJtag.vid, usbProductId: USB_IDS.esp32s3UsbJtag.pid },
-  ];
+  readonly #filters: SerialPortFilter[];
+  /** Behind a USB-UART bridge (Heltec V3), not the chip's own USB. */
+  readonly #bridge: boolean;
   #port: SerialPort | null = null;
   #session: EspSession | null = null;
   #mac: string | null = null;
   #wrote = false;
+  /** A write began and no reset has followed: the flash may be half written. */
+  #unfinished = false;
   /** The partition table identify read last. */
   #table: Uint8Array | null = null;
+  /** The start of the booted app, when identify's board gate read it. */
+  #appHead: Uint8Array | null = null;
 
   constructor(
     readonly board: BoardInfo,
@@ -176,6 +268,12 @@ export class Esp32s3 implements DeviceDriver {
     this.#broker = o.broker ?? new PortBroker();
     this.#factory = o.session ?? realEspSession;
     this.#grace = o.reacquireGraceMs ?? 8000;
+    this.#bridge = board.usb === "uart-bridge";
+    const ids = board.usbIds ?? [];
+    this.#filters = (ids.length > 0 ? ids : [USB_IDS.esp32s3UsbJtag]).map((id) => ({
+      usbVendorId: id.vid,
+      usbProductId: id.pid,
+    }));
   }
 
   get #state(): DeviceState {
@@ -196,7 +294,12 @@ export class Esp32s3 implements DeviceDriver {
     if (name === "TimeoutError") {
       return this.#err("ESP_TIMEOUT", `${what}: the chip stopped answering.`, e);
     }
-    if (name === "NetworkError" || /device has been lost|port.*(closed|lost)/i.test(msg)) {
+    // "Serial data stream stopped" is what esptool-js makes of an unplug. A silent chip gives it
+    // too; taking that for a lost port only means the next try looks the port up again.
+    if (
+      name === "NetworkError" ||
+      /device has been lost|port.*(closed|lost)|serial data stream stopped/i.test(msg)
+    ) {
       return this.#err("SERIAL_LOST", `${what}: the device went away.`, e);
     }
     if (/md5/i.test(msg)) {
@@ -213,8 +316,40 @@ export class Esp32s3 implements DeviceDriver {
     try {
       return await fn();
     } catch (e) {
-      throw this.#map(e, code, what);
+      const err = this.#map(e, code, what);
+      // Whatever esptool-js or the browser threw, or a broken link: the session may be dead or out
+      // of step, so the next call connects again (#mac stays, to compare).
+      if (!(e instanceof DeviceError) || LINK_BROKEN.includes(err.code)) {
+        const s = this.#session;
+        this.#session = null;
+        if (s) await this.#release(s);
+        if (err.code === "SERIAL_LOST") this.#port = null;
+        // Without the session startApp cannot reset a bridge board out of its loader.
+        if (s) throw this.#withResetHint(err);
+      }
+      throw err;
     }
+  }
+
+  /** A bridge board left in the loader stays off the air until reset: say how (not mid-write). */
+  #withResetHint(e: DeviceError): DeviceError {
+    if (!this.#bridge || this.#unfinished) return e;
+    return new DeviceError(
+      e.code,
+      e.state,
+      `${e.message.replace(/\.?$/, ".")} Press RST to start its firmware again.`,
+      { cause: e.cause },
+    );
+  }
+
+  /** Let go of the port; a stream that never unlocks does not hold up the caller for good. */
+  async #release(s: EspSession): Promise<void> {
+    const done = new AbortController();
+    await Promise.race([
+      s.transport.disconnect().catch(() => undefined),
+      sleep(RELEASE_MS, done.signal).catch(() => undefined),
+    ]);
+    done.abort();
   }
 
   #checkAbort(ctx: RunCtx): void {
@@ -223,19 +358,37 @@ export class Esp32s3 implements DeviceDriver {
 
   // ---- connection --------------------------------------------------------------------------
 
+  async #getPort(ctx: RunCtx): Promise<SerialPort> {
+    const name = boardLabel(this.board.name);
+    if (!this.#bridge) {
+      return this.#broker.get(this.#filters, ctx, {
+        purpose: `Choose the ${name} in the browser's list, then press Connect.`,
+        state: this.#state,
+      });
+    }
+    // Many devices have this bridge, and a remembered port does not say which one it is: ask.
+    const port = await ctx.ui.pickPort({
+      purpose: `Choose "CP2102 USB to UART Bridge" (the ${name}) in the browser's list, then press Connect. Unplug other devices with that name first: the browser cannot tell them apart.`,
+      filters: this.#filters,
+    });
+    this.#checkAbort(ctx);
+    return port;
+  }
+
   async #connect(ctx: RunCtx): Promise<EspSession> {
     if (this.#session) return this.#session;
     this.#checkAbort(ctx);
-    const port =
-      this.#port ??
-      (await this.#broker.get(this.#filters, ctx, {
-        purpose: `Choose the ${boardLabel(this.board.name)} in the browser's list, then press Connect.`,
-        state: this.#state,
-      }));
+    if (needsEspChecks(this.board) && this.#em.espChecks === null) {
+      throw this.#err(
+        "ESP_BOARD_UNCHECKED",
+        `This version of the site cannot check that a device is a ${boardLabel(this.board.name)}, so it does not connect to one.`,
+      );
+    }
+    const port = this.#port ?? (await this.#getPort(ctx));
     this.#port = port;
     let session: EspSession | null = null;
     try {
-      session = await this.#factory(port);
+      session = await this.#factory(port, { bridge: this.#bridge });
       await session.loader.main("default_reset");
       if (session.loader.chip.CHIP_NAME !== "ESP32-S3") {
         throw this.#err(
@@ -253,12 +406,22 @@ export class Esp32s3 implements DeviceDriver {
       }
       this.#mac = mac;
     } catch (e) {
-      if (session) await session.transport.disconnect().catch(() => undefined);
-      throw this.#map(
+      if (session) {
+        // Our own refusal (another chip, another device): behind a bridge, start its app again.
+        if (this.#bridge && e instanceof DeviceError) await this.#restartBridge(session);
+        await this.#release(session);
+      }
+      // The next try looks again: after an unplug this port object is dead, and behind a bridge
+      // it may not be the board's.
+      this.#port = null;
+      const hint = boardUi(this.board.name)?.downloadMode ?? "hold BOOT while plugging in";
+      const err = this.#map(
         e,
         "ESP_CONNECT_FAILED",
-        "Could not connect to the chip (hold BOOT while plugging in, then retry)",
+        `Could not connect to the chip (${hint}, then retry)`,
       );
+      // connect's own reset puts the chip in its loader, before the sync that may then fail.
+      throw session !== null && !(e instanceof DeviceError) ? this.#withResetHint(err) : err;
     }
     this.#session = session;
     return session;
@@ -303,6 +466,7 @@ export class Esp32s3 implements DeviceDriver {
   ): Promise<void> {
     this.#checkAbort(ctx);
     this.#wrote = true; // from here the flash may have changed
+    this.#unfinished = true;
     await s.loader.writeFlash({
       fileArray: [{ data, address: addr }],
       flashMode: "keep",
@@ -374,9 +538,58 @@ export class Esp32s3 implements DeviceDriver {
     }
   }
 
+  // ---- board checks ------------------------------------------------------------------------
+
+  /** One eFuse word as unsigned, or undefined when it could not be read (never 0 for that). */
+  async #efuse(s: EspSession, addr: number, ctx: RunCtx): Promise<number | undefined> {
+    let v: unknown;
+    try {
+      v = await s.loader.readReg(addr);
+    } catch {
+      // Unread is a warning, not a refusal, as in xtask; a cancel still cancels.
+      v = undefined;
+    }
+    this.#checkAbort(ctx);
+    return typeof v === "number" && Number.isInteger(v) ? v >>> 0 : undefined;
+  }
+
+  /**
+   * The PSRAM in the chip's package against the board's. A contradiction refuses, before anything
+   * else is read. Returns the fact to show, or null when em-web has nothing to check.
+   */
+  async #checkPsram(s: EspSession, ctx: RunCtx): Promise<{ label: string; value: string } | null> {
+    const checks = this.#em.espChecks;
+    if (checks === null || this.board.embeddedPsram == null) return null;
+    const word4 = await this.#efuse(s, PSRAM_WORD4, ctx);
+    const word5 = word4 === undefined ? undefined : await this.#efuse(s, PSRAM_WORD5, ctx);
+    const got = word4 === undefined ? null : checks.espPsramCheck(this.board.name, word4, word5);
+    if (got?.kind === "match") return { label: "PSRAM", value: got.found };
+    if (got?.kind === "contradiction") {
+      const like = looksLike(got);
+      throw this.#err(
+        "ESP_PSRAM_MISMATCH",
+        `This is not a ${boardLabel(this.board.name)}: its chip has ${got.found}, that board has ${got.expected}.${like === "" ? "" : ` It looks like a ${like}, or another board with the same memory.`} Nothing was read or written. Choose the board you really have. ${this.#bridge ? "It was told to start its firmware again; if it does not, press its reset button." : "To start its firmware again, press its reset button or replug it."}`,
+      );
+    }
+    ctx.log(
+      "warn",
+      `The chip's PSRAM could not be read, so it could not be compared with the ${boardLabel(this.board.name)}. Make sure this is the board you have.`,
+    );
+    return { label: "PSRAM", value: "Not read: make sure this is the board you chose" };
+  }
+
   // ---- DeviceDriver ------------------------------------------------------------------------
 
   async identify(ctx: RunCtx): Promise<Identity> {
+    try {
+      return await this.#identify(ctx);
+    } catch (e) {
+      if (e instanceof DeviceError && WRONG_BOARD.includes(e.code)) await this.startApp();
+      throw e;
+    }
+  }
+
+  async #identify(ctx: RunCtx): Promise<Identity> {
     return this.#guard("ESP_IDENTIFY_FAILED", "Identify", async () => {
       const s = await this.#connect(ctx);
       const mac = this.#mac;
@@ -394,6 +607,7 @@ export class Esp32s3 implements DeviceDriver {
         );
       }
 
+      const psram = await this.#checkPsram(s, ctx);
       const table = await this.#readRange(s, TABLE_ADDR, TABLE_LEN, "Reading partition table", ctx);
       this.#table = table;
       let kind: TableKind;
@@ -402,6 +616,15 @@ export class Esp32s3 implements DeviceDriver {
       } catch (e) {
         throw this.#err("ESP_TABLE_CLASSIFY", "The partition table could not be classified.", e);
       }
+      // Which board its firmware is for. A read that fails here fails the operation: the gate is
+      // never skipped.
+      const checks = this.#em.espChecks;
+      const read = (addr: number, len: number): Promise<Uint8Array> =>
+        this.#readRange(s, addr, len, "Reading which board the firmware is for", ctx);
+      const got =
+        checks === null ? null : await readEspNode(this.board, table, this.#em, checks, read);
+      this.#appHead = got?.head ?? null;
+      const node = got?.node ?? null;
       const firmware: Identity["firmware"] =
         kind.kind === "ours" ? "embermesh" : kind.kind === "blank" ? "blank" : "foreign";
       const tableFact =
@@ -409,7 +632,9 @@ export class Esp32s3 implements DeviceDriver {
           ? "EmberMesh layout"
           : kind.kind === "blank"
             ? "Blank (erased)"
-            : `Not EmberMesh: ${kind.why}`;
+            : node?.layout === "other"
+              ? `EmberMesh layout of the ${node.layoutOf.map(boardLabel).join(" or ")}`
+              : `Not EmberMesh: ${kind.why}`;
       return {
         chip: this.board.chip,
         board: this.board.name,
@@ -419,11 +644,30 @@ export class Esp32s3 implements DeviceDriver {
           { label: "Chip", value: "ESP32-S3" },
           { label: "MAC", value: colonMac(mac) },
           { label: "Flash", value: fmtSize(size) },
+          ...(psram === null ? [] : [psram]),
           { label: "Partition table", value: tableFact },
+          ...this.#boardFacts(node),
         ],
-        source: "web flasher (esptool-js, USB Serial/JTAG)",
+        source: this.#bridge
+          ? "web flasher (esptool-js, USB-UART bridge)"
+          : "web flasher (esptool-js, USB Serial/JTAG)",
+        espNode: node,
+        espTable: table,
       };
     });
+  }
+
+  /** Whose image the node runs, and what the person should check when nothing on it says so. */
+  #boardFacts(node: EspNode | null): Identity["facts"] {
+    const ui = boardUi(this.board.name);
+    const made = node?.app.kind === "marked" ? node.app.board : null;
+    const facts: Identity["facts"] = [];
+    if (made !== null) facts.push({ label: "Firmware made for", value: boardLabel(made) });
+    if (ui?.check !== undefined && made !== this.board.name) {
+      facts.push({ label: "Check the board", value: ui.check });
+    }
+    if (ui?.antenna !== undefined) facts.push({ label: "Antenna", value: ui.antenna });
+    return facts;
   }
 
   /**
@@ -435,14 +679,16 @@ export class Esp32s3 implements DeviceDriver {
     const id = await this.identify(ctx);
     // Still in the ROM loader from identify: read the running app's descriptor (esp-appdesc.ts),
     // a few hundred bytes. A failure here is "version not reported", never a failed Connect.
-    const version = id.firmware === "blank" ? null : await this.#readVersion(ctx);
+    const version = id.firmware === "blank" ? null : await this.#version(ctx);
     await this.reset(ctx);
     const fallback =
       id.firmware === "embermesh"
         ? "EmberMesh"
         : id.firmware === "blank"
           ? null
-          : "Other firmware (not EmberMesh)";
+          : id.espNode?.layout === "other"
+            ? "EmberMesh for another board"
+            : "Other firmware (not EmberMesh)";
     const value =
       fallback === null
         ? "Nothing installed (blank)"
@@ -450,6 +696,14 @@ export class Esp32s3 implements DeviceDriver {
           ? firmwareText(version, fallback)
           : fallback;
     return { ...id, facts: [...id.facts, { label: "Firmware", value }], version };
+  }
+
+  /** From the app head identify read, if it read one; else read now. */
+  async #version(ctx: RunCtx): Promise<NodeVersion | null> {
+    const head = this.#appHead;
+    if (head === null) return this.#readVersion(ctx);
+    const desc = parseAppDesc(head.subarray(APP_DESC_OFFSET));
+    return desc === null ? null : descVersion(desc);
   }
 
   /** The booted app's descriptor version, or null (not EmberMesh's form, unreadable, absent). */
@@ -592,7 +846,7 @@ export class Esp32s3 implements DeviceDriver {
     }
     const steps: { addr: number; data: Uint8Array; name: string }[] = img.writes.map((x) => ({
       ...x,
-      name: "image",
+      name: x.name ?? "image",
     }));
     if (img.blankOtadata) {
       const r: Region = img.blankOtadata;
@@ -619,6 +873,7 @@ export class Esp32s3 implements DeviceDriver {
       const s = await this.#connect(ctx);
       this.#checkAbort(ctx);
       this.#wrote = true;
+      this.#unfinished = true;
       ctx.progress({ step: "Erasing the whole chip", done: 0, total: 1 });
       await s.loader.eraseFlash();
       ctx.progress({ step: "Erasing the whole chip", done: 1, total: 1 });
@@ -629,11 +884,15 @@ export class Esp32s3 implements DeviceDriver {
     const s = await this.#guard("ESP_RESET_FAILED", "Reset", () => this.#connect(ctx));
     const old = this.#port;
     await this.#guard("ESP_RESET_FAILED", "Reset", async () => {
-      await s.loader.after("hard_reset");
+      if (this.#bridge) await s.loader.after("custom_reset", undefined, BRIDGE_RESET);
+      else await s.loader.after("hard_reset");
     });
+    this.#unfinished = false;
     // The port object is dead after the reset (Chrome): drop esptool's hold on it first.
     this.#session = null;
-    await s.transport.disconnect().catch(() => undefined);
+    await this.#release(s);
+    // The bridge has its own power and USB: its port is still there, and still the picked one.
+    if (this.#bridge) return;
     await this.#guard("SERIAL_LOST", "Reconnect", async () => {
       if (old) {
         try {
@@ -651,10 +910,25 @@ export class Esp32s3 implements DeviceDriver {
     });
   }
 
+  /** Pulses EN through the bridge; best effort. */
+  async #restartBridge(s: EspSession): Promise<void> {
+    await s.loader.after("custom_reset", undefined, BRIDGE_RESET).catch(() => undefined);
+  }
+
+  /** As xtask's reset_refused: only a bridge can start the app without touching a register. */
+  async startApp(): Promise<void> {
+    const s = this.#session;
+    if (!this.#bridge || s === null || this.#unfinished) return;
+    this.#session = null;
+    await this.#restartBridge(s);
+    await this.#release(s);
+  }
+
   async close(): Promise<void> {
+    await this.startApp();
     const s = this.#session;
     this.#session = null;
     this.#port = null;
-    if (s) await s.transport.disconnect().catch(() => undefined);
+    if (s) await this.#release(s);
   }
 }

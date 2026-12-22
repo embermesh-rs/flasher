@@ -3,6 +3,10 @@ import { describe, expect, it } from "vitest";
 import {
   Esp32s3,
   changedRuns,
+  checkedLoader,
+  espLinkOptions,
+  type EspEm,
+  type EspLink,
   type EspLoaderLike,
   type EspSession,
   type EspSessionFactory,
@@ -11,6 +15,22 @@ import { md5Hex } from "../../src/drivers/md5";
 import { DeviceError, type RunCtx } from "../../src/drivers/types";
 import { PortBroker } from "../../src/transport/serial";
 import type { BoardInfo, TableKind } from "../../src/wasm/types";
+import {
+  CHECKED,
+  G2,
+  PSRAM_WORDS,
+  RAK3112,
+  SUPREME,
+  V3,
+  V4,
+  V4R8,
+  appFor,
+  asOldEm,
+  nodeFlash,
+  projectOf,
+  standInChecks,
+  standInTableKind,
+} from "../esp-boards";
 import { FakeSerial, asPort, asSerial, type FakePort } from "../transport/fake-serial";
 import { appDesc, emberTable, otaEntry } from "./esp-fixtures";
 
@@ -33,7 +53,7 @@ const board: BoardInfo = {
 };
 
 class Hw {
-  flash = new Uint8Array(FLASH).fill(0xff);
+  flash: Uint8Array = new Uint8Array(FLASH).fill(0xff);
   chipName = "ESP32-S3";
   mac = "3c:dc:75:aa:bb:01";
   sizeText: string | undefined = "4MB";
@@ -45,11 +65,19 @@ class Hw {
   disconnects = 0;
   connectError: Error | null = null;
   writeError: Error | null = null;
+  /** The next flash read fails with this. */
+  readError: Error | null = null;
   corruptAfterWrite = false;
   onReset: () => void = () => undefined;
+  /** eFuse words by address; an Error fails that read. */
+  regs = new Map<number, unknown>();
+  regReads: number[] = [];
+  resetModes: unknown[][] = [];
+  links: EspLink[] = [];
 
-  factory: EspSessionFactory = () => {
+  factory: EspSessionFactory = (_port, link) => {
     this.sessions++;
+    this.links.push(link);
     const loader: EspLoaderLike = {
       chip: { CHIP_NAME: this.chipName, readMac: () => Promise.resolve(this.mac) },
       main: () => {
@@ -58,6 +86,9 @@ class Hw {
       detectFlashSize: () => Promise.resolve(this.sizeText),
       readFlash: (addr, size, onPacket) => {
         this.reads.push({ addr, size });
+        const bad = this.readError;
+        this.readError = null;
+        if (bad !== null) return Promise.reject(bad);
         onPacket?.(new Uint8Array(0), size, size);
         return Promise.resolve(this.flash.slice(addr, addr + size));
       },
@@ -80,8 +111,14 @@ class Hw {
         this.flash.fill(0xff);
         return Promise.resolve(0);
       },
-      after: () => {
+      readReg: (addr) => {
+        this.regReads.push(addr);
+        const v = this.regs.get(addr);
+        return v instanceof Error ? Promise.reject(v) : Promise.resolve(v);
+      },
+      after: (...a) => {
         this.resets++;
+        this.resetModes.push(a);
         this.onReset();
         return Promise.resolve();
       },
@@ -139,7 +176,7 @@ function setup(kind: TableKind = { kind: "ours" }): {
   };
   const drv = new Esp32s3(
     board,
-    { espTableKind: () => kind },
+    { boards: () => [board], espTableKind: () => kind, espChecks: null },
     { broker: new PortBroker(asSerial(serial)), session: hw.factory, reacquireGraceMs: 50 },
   );
   return { hw, drv, serial, port, ctx, ac, progress, logs, hook };
@@ -280,8 +317,8 @@ describe("connect", () => {
     const { hw, drv, ctx } = setup();
     hw.flash.set(emberTable(), 0x8000);
     const read = hw.factory;
-    hw.factory = async (port) => {
-      const s = await read(port);
+    hw.factory = async (port, link) => {
+      const s = await read(port, link);
       const inner = s.loader.readFlash.bind(s.loader);
       s.loader.readFlash = (addr, size, cb) =>
         addr === 0x8000 ? inner(addr, size, cb) : Promise.reject(new Error("timeout"));
@@ -552,5 +589,443 @@ describe("reset and re-acquire", () => {
     expect(hw.disconnects).toBe(1);
     await drv.close();
     expect(hw.disconnects).toBe(1);
+  });
+});
+
+// ---- the board checks --------------------------------------------------------------------------
+
+const WORD4 = 0x60007054;
+const WORD5 = 0x60007058;
+const MAC1 = "3c:dc:75:aa:bb:01";
+
+/** A `b` as chosen, on hardware whose flash holds `flash` and whose eFuses say `psram`. */
+function checked(
+  b: BoardInfo,
+  o: {
+    flash?: Uint8Array;
+    psram?: keyof typeof PSRAM_WORDS;
+    em?: Partial<EspEm>;
+  } = {},
+): {
+  hw: Hw;
+  drv: Esp32s3;
+  ctx: RunCtx;
+  ac: AbortController;
+  serial: FakeSerial;
+  port: FakePort;
+  picks: { purpose: string; filters: SerialPortFilter[] }[];
+  logs: string[];
+} {
+  const boards = [...CHECKED, RAK3112];
+  const hw = new Hw();
+  hw.flash = o.flash ?? nodeFlash(b.flashSize, appFor(projectOf(b)));
+  hw.sizeText = `${String(b.flashSize / MIB)}MB`;
+  const size = b.embeddedPsram ?? 0;
+  const [w4, w5] =
+    PSRAM_WORDS[o.psram ?? (size === 0 ? "none" : size === 2 * MIB ? "2 MB" : "8 MB")];
+  hw.regs.set(WORD4, w4);
+  hw.regs.set(WORD5, w5);
+  const id = b.usbIds?.[0] ?? { vid: 0x303a, pid: 0x1001 };
+  const serial = new FakeSerial();
+  const port = serial.add(id.vid, id.pid);
+  const picks: { purpose: string; filters: SerialPortFilter[] }[] = [];
+  const logs: string[] = [];
+  const ac = new AbortController();
+  const ctx: RunCtx = {
+    signal: ac.signal,
+    progress: () => undefined,
+    log: (level, t) => logs.push(`${level}: ${t}`),
+    ui: {
+      pickPort: (r) => {
+        picks.push(r);
+        return Promise.resolve(asPort(port));
+      },
+      pickDrive: () => Promise.reject(new Error("unused")),
+      instruct: () => Promise.reject(new Error("unused")),
+      confirm: () => Promise.reject(new Error("unused")),
+    },
+  };
+  const drv = new Esp32s3(
+    b,
+    {
+      boards: () => boards,
+      espTableKind: standInTableKind(boards),
+      espChecks: standInChecks,
+      ...o.em,
+    },
+    { broker: new PortBroker(asSerial(serial)), session: hw.factory, reacquireGraceMs: 20 },
+  );
+  return { hw, drv, ctx, ac, serial, port, picks, logs };
+}
+
+describe("PSRAM check", () => {
+  it("matches each board's own chip and shows it", async () => {
+    for (const b of CHECKED) {
+      const { drv, ctx, hw } = checked(b);
+      const id = await drv.identify(ctx);
+      expect(
+        id.facts.map((f) => f.label),
+        b.name,
+      ).toContain("PSRAM");
+      expect(hw.regReads).toEqual([WORD4, WORD5]);
+    }
+  });
+  it("refuses a contradiction before any flash is read, naming both look-alikes", async () => {
+    const { drv, ctx, hw } = checked(V4, { psram: "none" });
+    const e = await fails(drv.identify(ctx));
+    expect(e.code).toBe("ESP_PSRAM_MISMATCH");
+    expect(e.state).toBe("untouched");
+    expect(e.message).toContain("Heltec WiFi LoRa 32 V3 or LilyGo T-Beam Supreme (SX1262)");
+    expect(hw.reads).toEqual([]);
+    expect(hw.writes).toEqual([]);
+  });
+  it("refuses a V4 image's board on a V4-R8 and the reverse", async () => {
+    for (const [b, psram, name] of [
+      [V4, "8 MB", "V4-R8"],
+      [V4R8, "2 MB", "LoRa 32 V4,"],
+    ] as const) {
+      const { drv, ctx } = checked(b, { psram });
+      const e = await fails(drv.connect(ctx));
+      expect(e.code).toBe("ESP_PSRAM_MISMATCH");
+      expect(e.message).toContain(name);
+    }
+  });
+  it("takes a word with the top bit set, which esptool-js gives as a negative number", async () => {
+    const seen: (number | undefined)[] = [];
+    const { drv, ctx, hw } = checked(G2, {
+      em: {
+        espChecks: {
+          ...standInChecks,
+          espPsramCheck: (b, w4, w5) => {
+            seen.push(w4, w5);
+            return standInChecks.espPsramCheck(b, w4, w5);
+          },
+        },
+      },
+    });
+    hw.regs.set(WORD4, 0x80000000 | (1 << 3) | 0);
+    hw.regs.set(WORD5, -1);
+    await drv.identify(ctx);
+    expect(seen).toEqual([0x80000008, 0xffffffff]);
+  });
+  it("a word that cannot be read warns and goes on, and is never taken for zero", async () => {
+    for (const [addr, bad] of [
+      [WORD4, new Error("timeout")],
+      [WORD5, new Error("timeout")],
+      [WORD4, undefined],
+      [WORD5, undefined],
+      [WORD5, Number.NaN],
+    ] as const) {
+      // Read as zero, these would be a contradiction (or, on a V3, a false match).
+      for (const b of [V4, V3]) {
+        const { drv, ctx, hw, logs } = checked(b);
+        hw.regs.set(addr, bad);
+        const id = await drv.identify(ctx);
+        expect(id.facts.find((f) => f.label === "PSRAM")?.value).toContain("Not read");
+        expect(logs.some((l) => l.startsWith("warn: The chip's PSRAM could not be read"))).toBe(
+          true,
+        );
+      }
+    }
+  });
+  it("a cancel during the read cancels", async () => {
+    const { drv, ctx, hw, ac } = checked(V4);
+    hw.regs.set(WORD4, new Error("aborted"));
+    const get = hw.regs.get.bind(hw.regs);
+    hw.regs.get = (k) => {
+      ac.abort();
+      return get(k);
+    };
+    expect((await fails(drv.identify(ctx))).code).toBe("ABORTED");
+  });
+  it("reads no eFuse for a board without a known PSRAM, or with an em-web without the checks", async () => {
+    const rak = checked(RAK3112);
+    await rak.drv.identify(rak.ctx);
+    expect(rak.hw.regReads).toEqual([]);
+    const old = checked(asOldEm(RAK3112), { em: { espChecks: null } });
+    const id = await old.drv.identify(old.ctx);
+    expect(old.hw.regReads).toEqual([]);
+    expect(id.espNode).toBeNull();
+    expect(old.hw.reads).toEqual([{ addr: 0x8000, size: 0x1000 }]);
+  });
+});
+
+describe("board gate at identify", () => {
+  it("refuses to connect to a board that needs the checks when em-web has none", async () => {
+    for (const b of [...CHECKED, ...CHECKED.map(asOldEm)]) {
+      const { drv, ctx, hw } = checked(b, { em: { espChecks: null } });
+      expect((await fails(drv.identify(ctx))).code, b.name).toBe("ESP_BOARD_UNCHECKED");
+      expect(hw.sessions).toBe(0);
+    }
+  });
+  it("reads the app otadata selects and says whose it is", async () => {
+    const flash = nodeFlash(V3.flashSize, appFor(projectOf(V3)));
+    flash.set(otaEntry(1), 0xd000);
+    flash.set(otaEntry(2), 0xe000);
+    flash.set(appFor(projectOf(SUPREME)), 0x3e0000); // ota_1 boots
+    const { drv, ctx, hw } = checked(V3, { flash });
+    const id = await drv.identify(ctx);
+    expect(id.espNode).toMatchObject({
+      layout: "ours",
+      app: { kind: "marked", board: "lilygo-tbeam-supreme" },
+      gate: "E_ESP_OTHER_BOARD",
+    });
+    expect(id.facts).toContainEqual({
+      label: "Firmware made for",
+      value: "LilyGo T-Beam Supreme (SX1262)",
+    });
+    expect(hw.reads.map((r) => r.addr)).toEqual([0x8000, 0xd000, 0xe000, 0x3e0000]);
+  });
+  it("a node marked for the board needs no look-alike warning; another does", async () => {
+    const own = checked(V3);
+    const labels = (await own.drv.identify(own.ctx)).facts.map((f) => f.label);
+    expect(labels).not.toContain("Check the board");
+    const foreign = checked(V3, { flash: new Uint8Array(V3.flashSize).fill(0xff) });
+    const id = await foreign.drv.identify(foreign.ctx);
+    expect(id.espNode?.layout).toBe("none");
+    expect(id.facts.find((f) => f.label === "Check the board")?.value).toContain("Supreme");
+  });
+  it("a failed read of otadata or the app fails identify; the gate is not skipped", async () => {
+    for (const at of [0xd000, 0x10000]) {
+      const { hw, ctx, port, serial } = checked(V4);
+      const inner = await hw.factory(asPort(port), { bridge: false });
+      const read = inner.loader.readFlash.bind(inner.loader);
+      inner.loader.readFlash = (addr, size, cb) =>
+        addr === at ? Promise.reject(new Error("read failed")) : read(addr, size, cb);
+      const drv = new Esp32s3(
+        V4,
+        { boards: () => [V4], espTableKind: standInTableKind([V4]), espChecks: standInChecks },
+        {
+          broker: new PortBroker(asSerial(serial)),
+          session: () => Promise.resolve(inner),
+        },
+      );
+      expect((await fails(drv.identify(ctx))).code).toBe("ESP_IDENTIFY_FAILED");
+    }
+  });
+  it("connect shows the version from the same read", async () => {
+    const { hw, drv, ctx } = checked(V4);
+    const id = await drv.connect(ctx);
+    expect(id.version).toMatchObject({ version: "1.19.0.1" });
+    expect(hw.reads.map((r) => r.addr)).toEqual([0x8000, 0xd000, 0xe000, 0x10000]);
+  });
+});
+
+describe("register reads", () => {
+  /** esptool-js's own loader, answering each command with this value and status. */
+  async function loader(value: number, status: number[]) {
+    const m = await import("esptool-js");
+    const l = new (checkedLoader(m))({
+      transport: new m.Transport(asPort(new FakeSerial().add(0x303a, 0x1001))),
+      baudrate: 115200,
+      terminal: { clean: () => undefined, write: () => undefined, writeLine: () => undefined },
+    });
+    const ops: (number | null | undefined)[] = [];
+    l.command = (op) => {
+      ops.push(op);
+      return Promise.resolve([value, Uint8Array.from(status)]);
+    };
+    return { l, ops };
+  }
+  it("give the value when the chip says the read worked", async () => {
+    const { l, ops } = await loader(0x18, [0, 0]);
+    await expect(l.readReg(WORD4)).resolves.toBe(0x18);
+    expect(ops).toEqual([0x0a]);
+  });
+  it("fail when the chip says the read failed, or says nothing: never a 0", async () => {
+    for (const status of [[1, 5], []]) {
+      const { l } = await loader(0, status);
+      await expect(l.readReg(WORD4)).rejects.toThrow();
+    }
+  });
+});
+
+describe("a session that broke", () => {
+  it("is let go of after a timeout or a lost port, and the next try connects and compares the MAC", async () => {
+    for (const [error, code] of [
+      [Object.assign(new Error("slow"), { name: "TimeoutError" }), "ESP_TIMEOUT"],
+      [new Error("Serial data stream stopped: Possible serial noise."), "SERIAL_LOST"],
+      [new Error("boom"), "ESP_READ_FAILED"],
+      [new DOMException("The device has been lost.", "NetworkError"), "SERIAL_LOST"],
+    ] as const) {
+      const { hw, drv, ctx } = setup();
+      await drv.identify(ctx);
+      hw.readError = error;
+      expect((await fails(drv.read(["bond.bin"], ctx))).code).toBe(code);
+      expect(hw.disconnects).toBe(1);
+      await drv.read(["bond.bin"], ctx);
+      expect(hw.sessions).toBe(2);
+      hw.readError = error;
+      await fails(drv.read(["bond.bin"], ctx));
+      hw.mac = "3c:dc:75:aa:bb:02";
+      expect((await fails(drv.read(["bond.bin"], ctx))).code).toBe("DEVICE_CHANGED");
+    }
+  });
+  it("a Stop keeps the session: the link is fine", async () => {
+    const { hw, drv, ctx, ac } = setup();
+    await drv.identify(ctx);
+    ac.abort();
+    expect((await fails(drv.read(["bond.bin"], ctx))).code).toBe("ABORTED");
+    expect(hw.disconnects).toBe(0);
+  });
+});
+
+describe("an unplug", () => {
+  it("drops the dead port after a failed connect on USB-Serial-JTAG", async () => {
+    const hw = new Hw();
+    const serial = new FakeSerial();
+    const first = serial.add(0x303a, 0x1001);
+    const used: unknown[] = [];
+    const drv = new Esp32s3(
+      board,
+      { boards: () => [board], espTableKind: () => ({ kind: "ours" }), espChecks: null },
+      {
+        broker: new PortBroker(asSerial(serial)),
+        session: (p, link) => {
+          used.push(p);
+          return hw.factory(p, link);
+        },
+      },
+    );
+    const { ctx } = setup();
+    hw.connectError = new Error("The port is closed.");
+    await fails(drv.identify(ctx));
+    first.unplug();
+    serial.granted.delete(first);
+    const again = serial.add(0x303a, 0x1001);
+    hw.connectError = null;
+    await drv.identify(ctx);
+    expect(used).toEqual([asPort(first), asPort(again)]);
+  });
+});
+
+describe("behind a USB-UART bridge (Heltec V3)", () => {
+  const EN = ["custom_reset", undefined, "D0|R1|W100|R0"];
+  const RST = "Press RST to start its firmware again.";
+  it("says to press RST when a broken link leaves the board in its loader", async () => {
+    const a = checked(V3);
+    await a.drv.identify(a.ctx);
+    a.hw.readError = Object.assign(new Error("slow"), { name: "TimeoutError" });
+    const e = await fails(a.drv.read(["bond.bin"], a.ctx));
+    expect(e.message).toContain(`stopped answering. ${RST}`);
+    a.hw.connectError = new Error("no answer");
+    expect((await fails(a.drv.read(["bond.bin"], a.ctx))).message).toContain(`no answer. ${RST}`);
+    const b = checked(G2);
+    await b.drv.identify(b.ctx);
+    b.hw.readError = new Error("boom");
+    expect((await fails(b.drv.read(["bond.bin"], b.ctx))).message).not.toContain(RST);
+  });
+  it("does not say so when the flash may be partly written", async () => {
+    const { drv, ctx, hw } = checked(V3);
+    await drv.identify(ctx);
+    hw.writeError = new Error("boom");
+    const data = new Uint8Array(0x4000);
+    const e = await fails(drv.writeData([{ file: "bond.bin", data }], ctx));
+    expect(e.state).toBe("interrupted");
+    expect(e.message).not.toContain(RST);
+    hw.connectError = new Error("no sync");
+    expect((await fails(drv.identify(ctx))).message).not.toContain(RST);
+  });
+  it("a refused board is started again; on USB-Serial-JTAG it is left as it is", async () => {
+    const v3 = checked(V3, { psram: "8 MB" });
+    const e = await fails(v3.drv.identify(v3.ctx));
+    expect(e.code).toBe("ESP_PSRAM_MISMATCH");
+    expect(e.message).toContain("told to start its firmware again");
+    expect(v3.hw.resetModes).toEqual([EN]);
+    expect(v3.hw.disconnects).toBe(1);
+    const size = checked(V3);
+    size.hw.sizeText = "16MB";
+    expect((await fails(size.drv.identify(size.ctx))).code).toBe("ESP_FLASH_SIZE_MISMATCH");
+    expect(size.hw.resetModes).toEqual([EN]);
+    const chip = checked(V3);
+    chip.hw.chipName = "ESP32";
+    expect((await fails(chip.drv.identify(chip.ctx))).code).toBe("ESP_WRONG_CHIP");
+    expect(chip.hw.resetModes).toEqual([EN]);
+    const v4 = checked(V4, { psram: "none" });
+    await fails(v4.drv.identify(v4.ctx));
+    await v4.drv.startApp();
+    expect(v4.hw.resetModes).toEqual([]);
+  });
+  it("startApp and close start the app, once, but not after a write that did not finish", async () => {
+    const a = checked(V3);
+    await a.drv.identify(a.ctx);
+    await a.drv.startApp();
+    await a.drv.close();
+    expect(a.hw.resetModes).toEqual([EN]);
+    const b = checked(V3);
+    await b.drv.identify(b.ctx);
+    await b.drv.close();
+    expect(b.hw.resetModes).toEqual([EN]);
+    const c = checked(V3);
+    c.hw.corruptAfterWrite = true;
+    const data = new Uint8Array(0x4000);
+    await fails(c.drv.writeData([{ file: "bond.bin", data }], c.ctx));
+    await c.drv.startApp();
+    await c.drv.close();
+    expect(c.hw.resetModes).toEqual([]);
+  });
+  it("reading for a backup does not start the app, so its data stays as backed up", async () => {
+    const { drv, ctx, hw } = checked(V3);
+    await drv.identify(ctx);
+    await drv.read(["full.bin", "bond.bin", "lfs.bin"], ctx);
+    await drv.identify(ctx);
+    expect(hw.resetModes).toEqual([]);
+    expect(hw.sessions).toBe(1);
+  });
+  it("asks for the CP2102, even with one remembered, and raises the baud after the stub", async () => {
+    const { drv, ctx, picks, hw } = checked(V3);
+    await drv.identify(ctx);
+    expect(picks).toHaveLength(1);
+    expect(picks[0]?.filters).toEqual([{ usbVendorId: 0x10c4, usbProductId: 0xea60 }]);
+    expect(picks[0]?.purpose).toContain("CP2102 USB to UART Bridge");
+    expect(hw.links).toEqual([{ bridge: true }]);
+    expect(espLinkOptions({ bridge: true })).toEqual({
+      baudrate: 460800,
+      romBaudrate: 115200,
+      serialOptions: { bufferSize: 16384 },
+    });
+    expect(espLinkOptions({ bridge: false })).toEqual({ baudrate: 115200, romBaudrate: 115200 });
+  });
+  it("resets through RTS and keeps the port: no wait, no second question", async () => {
+    const { drv, ctx, picks, hw } = checked(V3);
+    await drv.connect(ctx);
+    expect(hw.resetModes).toEqual([["custom_reset", undefined, "D0|R1|W100|R0"]]);
+    await drv.read(["bond.bin"], ctx);
+    expect(picks).toHaveLength(1);
+    expect(hw.sessions).toBe(2);
+    expect(hw.disconnects).toBe(1);
+  });
+  it("still compares the MAC at every reconnect", async () => {
+    const { drv, ctx, hw } = checked(V3);
+    await drv.connect(ctx);
+    hw.mac = "3c:dc:75:aa:bb:02";
+    const e = await fails(drv.writeData([{ file: "bond.bin", data: new Uint8Array(0x4000) }], ctx));
+    expect(e.code).toBe("DEVICE_CHANGED");
+    expect(hw.writes).toEqual([]);
+    // The next try may choose another port, and the first device is taken again.
+    hw.mac = MAC1;
+    await drv.read(["bond.bin"], ctx);
+  });
+  it("a failed connect gives the board's own way into download mode", async () => {
+    const { drv, ctx, hw } = checked(G2);
+    hw.connectError = new Error("no sync");
+    expect((await fails(drv.identify(ctx))).message).toContain("press RESET, then release BOOT");
+  });
+  it("asks again after a failed connect", async () => {
+    const { drv, ctx, hw, picks } = checked(V3);
+    hw.connectError = new Error("no sync");
+    const e = await fails(drv.identify(ctx));
+    expect(e.code).toBe("ESP_CONNECT_FAILED");
+    expect(e.message).toContain("hold BOOT while plugging in");
+    hw.connectError = null;
+    await drv.identify(ctx);
+    expect(picks).toHaveLength(2);
+  });
+  it("USB-Serial-JTAG boards keep the hard reset and the port search", async () => {
+    const { drv, ctx, hw, picks } = checked(G2);
+    await drv.connect(ctx);
+    expect(hw.resetModes).toEqual([["hard_reset"]]);
+    expect(hw.links).toEqual([{ bridge: false }]);
+    expect(picks).toEqual([]);
   });
 });

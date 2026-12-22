@@ -1,6 +1,7 @@
 // Device driver contract (FLASHER-DESIGN.md, "Device drivers").
 /// <reference types="w3c-web-usb" />
 import type { BackupFileName, BoardInfo, Chip, Region } from "../wasm/types";
+import type { EspNode } from "./esp-board";
 
 /**
  * What the running firmware said about itself (Connect only, read-only). `version` is in the
@@ -26,6 +27,10 @@ export interface Identity {
   source: string; // board.txt source line
   /** Connect's read of the running firmware: null when asked and not reported, absent when not asked. */
   version?: NodeVersion | null;
+  /** ESP32-S3: which board the node's table and app are for; null when em-web cannot tell. */
+  espNode?: EspNode | null;
+  /** ESP32-S3: the partition table as read now (0x1000 bytes), to compare a backup with. */
+  espTable?: Uint8Array;
 }
 export interface RunCtx {
   signal: AbortSignal; // honoured only between blocks/sectors
@@ -55,7 +60,13 @@ export interface UserPort {
   pickUsbDevice?(r: { purpose: string; filters: USBDeviceFilter[] }): Promise<USBDevice>;
 }
 export type InstallImage =
-  | { kind: "esp"; writes: { addr: number; data: Uint8Array }[]; blankOtadata: Region | null }
+  // `writes` go on in the given order; `blankOtadata` (a foreign plan's last step) after them.
+  // `name` is for the progress text.
+  | {
+      kind: "esp";
+      writes: { addr: number; data: Uint8Array; name?: string }[];
+      blankOtadata: Region | null;
+    }
   | {
       kind: "nrf-dfu";
       bin: Uint8Array;
@@ -91,6 +102,12 @@ export interface DeviceDriver {
   install(img: InstallImage, ctx: RunCtx): Promise<void>;
   eraseChip?(ctx: RunCtx): Promise<void>; // ESP recover only
   reset(ctx: RunCtx): Promise<void>;
+  /**
+   * After a refusal: start the node's app again, where that takes no more than a pin (an ESP32-S3
+   * behind a USB-UART bridge). Does nothing elsewhere, or after a write that did not finish.
+   * Never rejects.
+   */
+  startApp?(): Promise<void>;
   /**
    * nRF52: after `reset`, where the board was left because there was no app to put back
    * (null or absent: the app is running, or the user was asked to restart the board).

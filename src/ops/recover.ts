@@ -4,6 +4,7 @@
 // compared with the backup's before anything is written.
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import { OpError, Run, ask, begin, isEsp, isNrf54 } from "./common";
+import { recoverAsk } from "./esp-board";
 import { openBackup } from "./restore";
 import type { RecoverRequest, Session } from "./types";
 
@@ -25,6 +26,9 @@ export async function recover(
     "Recover this device",
     "This erases the whole chip and writes your backup back.",
     ctx,
+    // Any firmware is accepted here: this is the way back from a wrong image, and the backup must
+    // be this chip's own (as `cargo xtask recover`). identify still checks the chip itself.
+    () => undefined,
   );
   const parsed = await openBackup(d, r.archive, r.passphrase, ctx);
   try {
@@ -44,6 +48,8 @@ export async function recover(
     if (full === undefined || spec === undefined || full.length !== spec.size) {
       throw new OpError("E_BAD_BACKUP", "This backup has no complete full.bin.");
     }
+    const doubt = await recoverAsk(d, full);
+    if (doubt !== null) await ask(ctx, doubt);
     await ask(ctx, {
       title: "Erase the whole chip?",
       body: `Everything on the chip is erased, then the backup is written. What is on the device now is not saved first.${

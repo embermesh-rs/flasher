@@ -6,7 +6,7 @@ import {
   type Nrf52Options,
   type Nrf52Tools,
 } from "../../../src/drivers/nrf52/driver";
-import { crc16, parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
+import { crc16, makeInitPacket, parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
 import { DeviceError, type DeviceState, type RunCtx } from "../../../src/drivers/types";
 import { putBackAfter } from "../../../src/ops/flash";
 import { boardUsb } from "../../../src/transport/usb-ids";
@@ -14,7 +14,7 @@ import type { BoardInfo } from "../../../src/wasm/types";
 import * as em from "../../../vendor/em-web/em_web.js";
 import { loadEm } from "../../load-em";
 import { verified } from "../../ops/verified";
-import { asSerial } from "../../transport/fake-serial";
+import { asPort, asSerial } from "../../transport/fake-serial";
 import { DEVICE_HEX, FakeBoard, dfuZip, type BoardOptions } from "./fake-nrf";
 
 vi.mock("../../../src/config/keys", async () => (await import("../../ops/keys-mock")).mock);
@@ -1047,3 +1047,122 @@ describe("an app on Adafruit's Arduino core (stock MeshCore, 239a:8029)", () => 
     expect(fb.touches).toBe(0);
   });
 });
+
+describe("a second node of the same model, attached", () => {
+  it("in the maint tool: the user chooses, and the node Connect read is the one worked on", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { bootGranted: true });
+    const other = fb.serial.add(0x2fe3, 0x0008);
+    expect((await d.connect(ctx)).firmware).toBe("embermesh");
+    await d.identify(ctx);
+    expect(fb.picks[0]?.got).toBe("app");
+    expect(fb.picks[0]?.purpose).toContain("More than one node is attached");
+    expect(fb.touches).toBe(1);
+    expect(other.openCalls).toEqual([]);
+  });
+  it("running its app: the node in the maint tool can be chosen", async () => {
+    const { fb, d, ctx } = await setup(XIAO, {
+      start: "maint",
+      maintGranted: true,
+      bootGranted: true,
+    });
+    fb.appArea.set(fb.maintBin, 0);
+    const other = fb.serial.add(0x2fe3, 0x0006);
+    expect((await d.identify(ctx)).firmware).toBe("maint");
+    expect(fb.picks.map((p) => p.got)).toEqual(["maint"]);
+    expect(other.openCalls).toEqual([]);
+  });
+  it("refuses the other node's maint port picked after the maint DFU", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { bootGranted: true });
+    const other = fb.serial.add(0x2fe3, 0x0008);
+    await d.identify(ctx);
+    const purposes: string[] = [];
+    fb.ui.pickPort = (r) => {
+      purposes.push(r.purpose);
+      return Promise.resolve(asPort(other));
+    };
+    const e = await failure(d.learnDeviceId(ctx));
+    expect(e.code).toBe("DEVICE_CHANGED");
+    expect(e.message).toContain("another node that was already attached");
+    expectState(e, "in-maint");
+    expect(purposes.join()).toContain("Unplug other nodes of the same kind");
+    expect(other.openCalls).toEqual([]);
+  });
+  it("takes a port noted as another's when its USB serial number is the device's", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { bootGranted: true });
+    const own = fb.serial.add(0x2fe3, 0x0008);
+    own.getInfo = () => ({ usbVendorId: 0x2fe3, usbProductId: 0x0008, serialNumber: DEVICE_HEX });
+    await d.identify(ctx);
+    d.expectDevice(DEVICE_HEX);
+    fb.ui.pickPort = () => Promise.resolve(asPort(own));
+    await d.learnDeviceId(ctx).catch(() => undefined);
+    expect(own.openCalls).not.toEqual([]);
+  });
+  it("one node in the maint tool is taken without a question", async () => {
+    const { fb, d, ctx } = await setup(XIAO, {
+      start: "maint",
+      maintGranted: true,
+      bootGranted: true,
+    });
+    fb.appArea.set(fb.maintBin, 0);
+    expect((await d.identify(ctx)).firmware).toBe("maint");
+    expect(fb.picks).toEqual([]);
+  });
+});
+
+describe("a second board of the same model, remembered and in its bootloader", () => {
+  const wrote = (p: { written: Uint8Array[]; openCalls: unknown[] }): boolean =>
+    p.written.length > 0 || p.openCalls.length > 0;
+
+  it("is not taken for the board that runs its app: the user chooses, then its own port", async () => {
+    const { fb, d, ctx } = await setup(XIAO);
+    const other = fb.serial.add(0x2886, 0x0044);
+    await d.identify(ctx);
+    // The touched board's own bootloader port is not remembered: it is asked for as well.
+    expect(fb.picks.map((p) => p.got)).toEqual(["app", "boot"]);
+    expect(fb.touches).toBe(1);
+    await d.learnDeviceId(ctx);
+    expect(fb.dfus).toHaveLength(1);
+    expect(wrote(other)).toBe(false);
+  });
+
+  it("is not taken for the board that comes back from maint", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { bootGranted: true });
+    await d.identify(ctx);
+    await d.learnDeviceId(ctx);
+    fb.serial.granted.delete(fb.bootPort);
+    const other = fb.serial.add(0x2886, 0x0044);
+    fb.picks.length = 0;
+    await d.install({ kind: "nrf-dfu", ...app(20_000), label: "app" }, ctx);
+    expect(wrote(other)).toBe(false);
+    expect(fb.dfus).toHaveLength(2);
+  });
+
+  it("is refused when the port was only found and a second one is there", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { start: "boot", bootGranted: true });
+    await d.identify(ctx);
+    const other = fb.serial.add(0x2886, 0x0044);
+    const e = await failure(d.learnDeviceId(ctx));
+    expect(e.code).toBe("DEVICE_AMBIGUOUS");
+    expectState(e, "in-bootloader");
+    expect(fb.dfus).toHaveLength(0);
+    expect(wrote(other)).toBe(false);
+    // Unplugged, the run goes on.
+    other.unplug();
+    await d.learnDeviceId(ctx);
+    expect(fb.dfus).toHaveLength(1);
+  });
+
+  it("makes the user choose when both are there from the start", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { start: "boot", bootGranted: true });
+    const other = fb.serial.add(0x2886, 0x0044);
+    await d.identify(ctx);
+    expect(fb.picks.map((p) => p.got)).toEqual(["boot"]);
+    await d.learnDeviceId(ctx);
+    expect(wrote(other)).toBe(false);
+  });
+});
+
+function app(n: number): { bin: Uint8Array; dat: Uint8Array } {
+  const bin = Uint8Array.from({ length: n }, (_, i) => (i * 3 + 9) & 0xff);
+  return { bin, dat: makeInitPacket({ bin, sdReq: [0xb6], deviceRev: 0xffff }) };
+}

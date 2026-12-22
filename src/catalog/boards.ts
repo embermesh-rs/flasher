@@ -1,6 +1,6 @@
 // The board catalog: layouts from em-web `boards()`, display data from boards-ui, filtered by
 // policy. Pure over its inputs so tests can feed it; `catalogBoards()` reads the loaded wasm.
-import { boards as emBoards } from "../wasm/em";
+import { boards as emBoards, espChecks } from "../wasm/em";
 import type { BoardInfo } from "../wasm/types";
 import type { RegionId, TabId, UiBoard, UiRegion } from "../ui/state";
 import { formatSize } from "../ui/format";
@@ -51,6 +51,7 @@ function flashLabel(b: BoardInfo): string {
 }
 
 function viaLabel(b: BoardInfo): string {
+  if (b.usb === "uart-bridge") return "Web Serial, CP2102 USB to UART bridge (10C4:EA60)";
   return b.chip === "ESP32-S3"
     ? "Web Serial, USB-Serial-JTAG (303A:1001)"
     : b.chip === "nRF52840"
@@ -90,12 +91,18 @@ export function toUiBoard(b: BoardInfo): UiBoard | null {
     defaultRole: "companion",
     images: {},
     otafixImage: null,
+    aliases: ui.aliases ?? "",
+    notes: [ui.check, ui.antenna, ui.connect].filter((n) => n !== undefined),
+    slowLink: b.usb === "uart-bridge",
   };
 }
 
-/** The listed boards from a `boards()` result. A board without display data is an error. */
-export function buildBoards(all: readonly BoardInfo[]): UiBoard[] {
-  return listedBoards(all).map((b) => {
+/**
+ * The listed boards from a `boards()` result; `checks`: em-web has the ESP32-S3 board checks. A
+ * board without display data is an error.
+ */
+export function buildBoards(all: readonly BoardInfo[], checks = false): UiBoard[] {
+  return listedBoards(all, checks).map((b) => {
     const ui = toUiBoard(b);
     if (ui === null) throw new Error(`board ${b.name} has no display data in boards-ui`);
     return ui;
@@ -104,7 +111,7 @@ export function buildBoards(all: readonly BoardInfo[]): UiBoard[] {
 
 /** The listed boards, from the loaded wasm (call `initEm()` first). */
 export function catalogBoards(): UiBoard[] {
-  return buildBoards(emBoards());
+  return buildBoards(emBoards(), espChecks !== null);
 }
 
 /** The board with the roles and image names of a release: what its manifest lists for it. */

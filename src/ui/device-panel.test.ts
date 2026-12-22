@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { modeFact } from "./device-panel";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { G2, TBEAM1W, V3, V4 } from "../../test/esp-boards";
+import { FakeDocument } from "../../test/ui/fake-dom";
+import { toUiBoard } from "../catalog/boards";
+import { modeFact, renderDevicePanel, type DevicePanelDeps } from "./device-panel";
 
 describe("modeFact", () => {
   it("says where the board is while an action has it out of its app", () => {
@@ -15,5 +18,45 @@ describe("modeFact", () => {
     expect(modeFact("app", "backup")).toBeNull();
     expect(modeFact("unknown", null)).toBeNull();
     expect(modeFact(undefined, "backup")).toBeNull();
+  });
+});
+
+describe("what to know before connecting", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  function text(info: typeof V3, status: "disconnected" | "connected"): string {
+    const doc = new FakeDocument();
+    vi.stubGlobal("document", doc);
+    const el = (): HTMLElement => doc.createElement("div") as unknown as HTMLElement;
+    const host = el();
+    const deps = {
+      picker: { element: el() },
+      map: { element: el() },
+      connection: {
+        status,
+        error: null,
+        note: null,
+        facts: [],
+        stale: false,
+        simulated: false,
+      },
+      releaseTag: null,
+      onConnect: () => undefined,
+      onDisconnect: () => undefined,
+    } as unknown as DevicePanelDeps;
+    renderDevicePanel(host, toUiBoard(info), deps);
+    return host.textContent;
+  }
+  it("shows a board's look-alikes, antenna and port notes until it is connected", () => {
+    expect(text(V3, "disconnected")).toContain("CP2102 USB to UART Bridge");
+    expect(text(V4, "disconnected")).toMatch(/not the V4-R8.*Attach an antenna/s);
+    expect(text(V4, "connected")).not.toContain("Before you connect");
+  });
+  it("names only real look-alikes: same flash size and embedded PSRAM", () => {
+    for (const b of [TBEAM1W, G2]) {
+      expect(text(b, "disconnected"), b.name).toMatch(/V4-R8.*T-Deck.*RAK3112/);
+      expect(text(b, "disconnected"), b.name).not.toContain("Supreme");
+    }
   });
 });
