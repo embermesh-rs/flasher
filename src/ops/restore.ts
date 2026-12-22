@@ -215,7 +215,7 @@ export async function restore(
         // After a partial write the node stays in maint: the restore can be finished from there
         // (the device error's advice and the journal's resume prompt say so).
         if (nrf && !d.wroteData) {
-          await putBackAfter(d, e, "Nothing in the data was changed.", ctx);
+          await putBackAfter(d, e, "Nothing in the data was changed.", ctx, false);
         }
         throw e;
       }

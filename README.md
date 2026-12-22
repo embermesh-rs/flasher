@@ -1,9 +1,11 @@
 # EmberMesh web flasher
 
 A web page that installs EmberMesh firmware on a node, backs up and restores its identity and
-contacts, erases them, and updates the bootloader of nRF52840 boards. It is a static site: there is
-no server code, and nothing you do on the page is sent anywhere.
+contacts, erases them, and updates the bootloader of nRF52840 boards. It is a static site with no
+server code of its own, and nothing you do on the page is sent anywhere. Firmware files are fetched
+from the same site, which caches the GitHub releases of the firmware repository.
 
+- Updating a T-Deck over Bluetooth: `update.html` (see [docs/using.md](docs/using.md))
 - Using it: [docs/using.md](docs/using.md)
 - How it protects you, and what it does not: [docs/security.md](docs/security.md)
 - Releasing and deploying (maintainers): [docs/maintaining.md](docs/maintaining.md)
@@ -26,13 +28,20 @@ no server code, and nothing you do on the page is sent anywhere.
 | RAK3401 + RAK13302 1 W | nRF52840 | Web Serial, plus the bootloader drive       |
 | Seeed XIAO nRF54L15    | nRF54L15 | WebUSB, to the board's on-board debug probe |
 
-The RAK3112 and the AB Labs LR2021 carrier are never listed (`src/catalog/policy.ts`). Which roles
+The page is also ready for the Seeed T1000-E, the Seeed SenseCAP Solar Node P1, the Heltec Mesh Node
+T114, the Seeed Wio Tracker L1 (not the L1 1W) and the RAK WisMesh Tag (all nRF52840). They appear
+once an EmberMesh release that knows them is out and the page's em-web comes from it. The release also
+says which other boards are listed and which are marked untested.
+
+The AB Labs LR2021 carrier is not listed, and neither are the Heltec WiFi LoRa 32 V3, V4 and V4-R8
+and the LilyGo T-Beam 1W, which the page cannot check safely yet (`src/catalog/policy.ts`). Which roles
 you can install (companion, repeater, room server, sensor, KISS modem, observer) depends on what the
 release lists for your board.
 
 ## Privacy
 
-The page runs in your browser. Firmware files come from the same site, not from a third party. Backup
+The page runs in your browser. Firmware files are requested from the same site (a caching proxy of the
+EmberMesh GitHub releases), not from a third-party origin, and the page checks them before use. Backup
 files are built and (optionally) encrypted in your browser and saved to your computer. The only
 state kept between page loads is a short note in `sessionStorage` saying which operation was running,
 so the page can warn you if you closed it half-way. It holds no keys and no data. Fonts are
@@ -51,35 +60,43 @@ npm run typecheck       # tsc --noEmit
 npm test                # vitest
 npm run build           # production build into dist/
 npm run preview         # serve dist/
-npm run fetch           # mirror the releases in firmware.json (see below)
-npm run verify-firmware # re-check public/firmware against the pinned keys
+npm run fetch           # local dev only: verify and mirror the releases into public/firmware
 ```
 
 Add `?demo=1` to the page URL for a demo mode that simulates a node and its runs. It cannot touch a
 real device.
 
-`npm run dev` has no firmware unless you have run `npm run fetch`, and `fetch` refuses to run while
-the keys in `src/config/keys.ts` are the all-zero placeholder. The page then shows "No firmware in
-this build"; back up, restore and erase still work.
+On the deployed site, `/firmware/*` comes from the caching proxy (see "How firmware gets in"). `npm run
+dev` has no proxy, so it has no firmware unless you have run `npm run fetch`, which writes
+`public/firmware/` in the same layout. `fetch` refuses to run while the keys in `src/config/keys.ts`
+are the all-zero placeholder. The page then shows "Release list unavailable" (with a Retry button) or
+"No releases"; back up, restore, erase and installing a local file still work.
 
 The bench harness in `tools/hil/` runs the drivers against real boards. See
 [tools/hil/README.md](tools/hil/README.md).
 
 ## How firmware gets in
 
-Firmware is not built here. Each EmberMesh release publishes a signed `manifest.json`.
+Firmware is not built here and is not part of the Docker image. Each EmberMesh release publishes a
+signed `manifest.json` on GitHub.
 
-1. `firmware.json` lists the release tags to ship, and the tag whose tools (maint, wipe and OTAFIX
-   packages) to use.
-2. `npm run fetch` downloads each release from GitHub, checks the manifest signature against the
-   keys pinned in `src/config/keys.ts`, checks the size and SHA-256 of every listed file, and writes
-   `public/firmware/<tag>/` and `src/generated/releases.ts`. Any mismatch stops the run.
-3. `npm run verify-firmware` runs again inside the Docker build and fails it on any difference.
-4. In the browser, the page checks the manifest signature again and each file's SHA-256 before it
-   writes anything to a node.
+1. A same-origin caching proxy serves `GET /firmware/releases.json` (the GitHub "list releases"
+   answer for the firmware repository, newest 10) and `GET /firmware/<tag>/<asset>` (the bytes of a
+   release asset). It is configured in `deploy/`.
+2. The page reads `releases.json` and offers the releases that are published (not drafts), carry
+   `manifest.json` and `manifest.json.sig`, and have a tag like `v1.19.0.1` or `v1.19.0.1-rc.5`.
+   `firmware.json` (`{"exclude": [], "minimum": "v1.19.0.1-rc.5"}`) lists tags never to offer and the
+   oldest tag the page accepts; the page also refuses a release whose signed manifest tag is
+   excluded or below the minimum. Releases are sorted by version. The list is not trusted: a wrong
+   list can offer an older signed release, which is why the minimum is enforced in the page.
+   Deleting a GitHub release does not revoke it; adding it to `exclude` (or raising `minimum`) and
+   redeploying does.
+3. For the chosen release the page fetches the manifest, checks its Ed25519 signature against the keys
+   pinned in `src/config/keys.ts`, and checks the size and SHA-256 of every file before it writes
+   anything to a node. Files under `tools/` are read out of `embermesh-tools-<tag>.tar.gz`.
 
-Details and the exact checks are in [docs/security.md](docs/security.md) and
-[docs/maintaining.md](docs/maintaining.md).
+The proxy and the release list are not trusted: the browser's checks are the trust boundary. Details
+are in [docs/security.md](docs/security.md) and [docs/maintaining.md](docs/maintaining.md).
 
 ## Licence and third-party notices
 

@@ -1,4 +1,5 @@
 // Small helpers shared by the drivers (and the operations): error shapes, hashing, hex.
+import { boardUi } from "../catalog/boards-ui";
 import { DeviceError, type DeviceState } from "./types";
 
 export function isAborted(signal: AbortSignal): boolean {
@@ -19,6 +20,11 @@ export function messageOf(e: unknown): string {
     return e.message;
   }
   return String(e);
+}
+
+/** The name a person knows the board by ("RAK3401 + RAK13302 1 W"), not its id. */
+export function boardLabel(board: string): string {
+  return boardUi(board)?.name ?? board;
 }
 
 export function hex(b: Uint8Array): string {

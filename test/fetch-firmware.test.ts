@@ -5,17 +5,23 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { runFetch } from "../scripts/fetch-firmware.mjs";
+import { gunzipSync } from "node:zlib";
 import { dirSource } from "../scripts/lib/release.mjs";
+import { eligibleReleases } from "../scripts/lib/releases-list.mjs";
+import { readUstarMember } from "../src/catalog/ustar";
 import { updateEmWeb } from "../scripts/update-em-web.mjs";
 import { makeFixture, newKey, OTA_KEY, type FixtureOpts, type TestKey } from "./helpers";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const key = newKey();
+const anyNumber = expect.any(Number) as unknown as number;
+const PUBLISHED = "2026-01-02T03:04:05.000Z";
 
 async function fetchWith(o: FixtureOpts, keys = [key.hex], dryRun = false, k: TestKey = key) {
   const f = await makeFixture(k, o);
   await runFetch({
     root: f.root,
+    list: [{ tag: f.tag, publishedAt: PUBLISHED }],
     keys: { pubkeysHex: keys, otaKeyHex: OTA_KEY },
     makeSource: (tag) => dirSource(f.dir, tag),
     dryRun,
@@ -25,19 +31,69 @@ async function fetchWith(o: FixtureOpts, keys = [key.hex], dryRun = false, k: Te
 }
 
 describe("fetch-firmware", () => {
-  it("mirrors a good release and writes releases.ts", async () => {
-    const f = await fetchWith({});
+  it("mirrors a good release in GitHub's layout and writes releases.json", async () => {
+    const f = await fetchWith({ tag: "v1.19.0.2" });
     const out = path.join(f.root, "public/firmware", f.tag);
     expect(readFileSync(path.join(out, "xiao_esp32s3_companion-merged.bin"), "utf8")).toBe(
       "esp merged image",
     );
-    expect(readFileSync(path.join(out, "tools/xiao_nrf52840_maint-ota.zip"), "utf8")).toBe(
-      "maint zip bytes",
-    );
-    expect(existsSync(path.join(out, "tools/unlisted.bin"))).toBe(false);
+    expect(existsSync(path.join(out, "manifest.json"))).toBe(true);
+    expect(existsSync(path.join(out, "manifest.json.sig"))).toBe(true);
+    // The tools bundle is kept as published, not unpacked; unlisted and unknown files are not kept.
+    expect(existsSync(path.join(out, `embermesh-tools-${f.tag}.tar.gz`))).toBe(true);
+    expect(existsSync(path.join(out, "tools"))).toBe(false);
     expect(existsSync(path.join(out, "mystery.bin"))).toBe(false);
-    expect(readFileSync(path.join(f.root, "src/generated/releases.ts"), "utf8")).toContain(
-      '["v1.0.0"]',
+    expect(existsSync(path.join(f.root, "src/generated"))).toBe(false);
+    const list: unknown = JSON.parse(
+      readFileSync(path.join(f.root, "public/firmware/releases.json"), "utf8"),
+    );
+    expect(list).toEqual([
+      {
+        tag_name: f.tag,
+        name: f.tag,
+        draft: false,
+        prerelease: false,
+        published_at: PUBLISHED,
+        assets: expect.arrayContaining([
+          { name: "manifest.json", size: anyNumber },
+          { name: "manifest.json.sig", size: anyNumber },
+          { name: `embermesh-tools-${f.tag}.tar.gz`, size: anyNumber },
+          { name: "xiao_esp32s3_companion-merged.bin", size: 16 },
+        ]) as unknown,
+      },
+    ]);
+    // What the site reads from it: this tag is offered, and its tools file verifies from the bundle.
+    expect(eligibleReleases(list).map((c) => [c.tag, c.hasTools])).toEqual([[f.tag, true]]);
+    const tar = gunzipSync(readFileSync(path.join(out, `embermesh-tools-${f.tag}.tar.gz`)));
+    expect(
+      Buffer.from(readUstarMember(tar, "tools/xiao_nrf52840_maint-ota.zip") ?? []).toString(),
+    ).toBe("maint zip bytes");
+  });
+
+  it("replaces an earlier mirror, dropping tags that are no longer listed", async () => {
+    const f = await fetchWith({});
+    await mkdir(path.join(f.root, "public/firmware/v0.0.0.1"), { recursive: true });
+    await runFetch({
+      root: f.root,
+      list: [{ tag: f.tag, publishedAt: PUBLISHED }],
+      keys: { pubkeysHex: [key.hex], otaKeyHex: OTA_KEY },
+      makeSource: (tag) => dirSource(f.dir, tag),
+      log: () => undefined,
+    });
+    expect(existsSync(path.join(f.root, "public/firmware/v0.0.0.1"))).toBe(false);
+  });
+
+  it("writes an empty list, without needing keys, when nothing is offered", async () => {
+    const f = await makeFixture(key, {});
+    await runFetch({
+      root: f.root,
+      list: [],
+      keys: () => Promise.reject(new Error("keys must not be read")),
+      makeSource: (tag) => dirSource(f.dir, tag),
+      log: () => undefined,
+    });
+    expect(readFileSync(path.join(f.root, "public/firmware/releases.json"), "utf8").trim()).toBe(
+      "[]",
     );
   });
 
@@ -61,6 +117,7 @@ describe("fetch-firmware", () => {
     await expect(
       runFetch({
         root: f.root,
+        list: [{ tag: f.tag, publishedAt: PUBLISHED }],
         keys: { pubkeysHex: [key.hex], otaKeyHex: OTA_KEY },
         makeSource: (t) => dirSource(f.dir, t),
         log: () => undefined,
@@ -160,10 +217,11 @@ describe("fetch-firmware CLI", () => {
     });
   }
 
-  const listed = '{ "tags": ["v1.19.0.2"], "tools": "v1.19.0.2" }';
+  const listed = '{ "exclude": [] }';
   it("refuses the placeholder keys without --allow-placeholder", async () => {
+    const f = await makeFixture(key, { tag: "v1.19.0.2" });
     const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
-    const r = await runIn(root, listed, ["--dry-run"]);
+    const r = await runIn(root, listed, ["--dry-run", "--fixture-dir", f.dir]);
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/placeholder/);
   });
@@ -192,35 +250,62 @@ describe("fetch-firmware CLI", () => {
     expect(r.stdout).toContain(key.hex); // the key used is printed
   });
   it("refuses the override flags when CI is set", async () => {
+    const f = await makeFixture(key, { tag: "v1.19.0.2" });
     const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
-    const r = await runIn(root, listed, ["--dry-run", "--allow-placeholder"], { CI: "true" });
+    const r = await runIn(
+      root,
+      listed,
+      ["--dry-run", "--allow-placeholder", "--fixture-dir", f.dir],
+      { CI: "true" },
+    );
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/refused in CI/);
   });
 
-  it("writes an empty releases.ts and exits 0 even with placeholder keys", async () => {
+  it("writes an empty releases.json and exits 0 even with placeholder keys when no tag is offered", async () => {
+    const empty = await mkdtemp(path.join(tmpdir(), "em-fixtures-"));
     const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
-    const r = await runIn(root, '{ "tags": [], "tools": null }');
+    const r = await runIn(root, listed, ["--fixture-dir", empty]);
     expect(r.status, r.stderr).toBe(0);
-    const out = readFileSync(path.join(root, "src/generated/releases.ts"), "utf8");
-    expect(out).toContain("RELEASE_TAGS: readonly string[] = []");
-    expect(out).toContain("TOOLS_TAG: string | null = null");
+    expect(readFileSync(path.join(root, "public/firmware/releases.json"), "utf8").trim()).toBe(
+      "[]",
+    );
+    expect(existsSync(path.join(root, "src/generated"))).toBe(false);
+  });
+
+  it("does not offer a fixture tag that firmware.json excludes", async () => {
+    const f = await makeFixture(key, { tag: "v1.19.0.2" });
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const r = await runIn(root, '{ "exclude": ["v1.19.0.2"] }', ["--fixture-dir", f.dir]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(path.join(root, "public/firmware/releases.json"), "utf8").trim()).toBe(
+      "[]",
+    );
+  });
+
+  it("refuses a fixture tag the site would not offer", async () => {
+    const f = await makeFixture(key, { tag: "v1.0.0" });
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const r = await runIn(root, listed, ["--allow-placeholder", "--fixture-dir", f.dir]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/not a release tag/);
+  });
+
+  it("rejects an old-format firmware.json", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const empty = await mkdtemp(path.join(tmpdir(), "em-fixtures-"));
+    const r = await runIn(root, '{ "tags": [], "tools": null }', ["--fixture-dir", empty]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/firmware\.json/);
+  });
+
+  it("still refuses placeholder keys once a tag is offered", async () => {
+    const f = await makeFixture(key, { tag: "v1.19.0.2" });
+    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
+    const r = await runIn(root, listed, ["--fixture-dir", f.dir]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/placeholder/);
     expect(existsSync(path.join(root, "public/firmware"))).toBe(false);
-  });
-
-  it("still refuses placeholder keys once a tag is listed", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
-    const r = await runIn(root, '{ "tags": ["v1.0.0"], "tools": null }');
-    expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/placeholder/);
-    expect(existsSync(path.join(root, "src/generated/releases.ts"))).toBe(false);
-  });
-
-  it("refuses placeholder keys when only tools is listed", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "em-fetch-"));
-    const r = await runIn(root, '{ "tags": [], "tools": "v1.0.0" }');
-    expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/placeholder/);
   });
 });
 

@@ -6,8 +6,10 @@ import type * as Api from "./types";
 import * as raw from "../../vendor/em-web/em_web.js";
 import init from "../../vendor/em-web/em_web.js";
 import wasmUrl from "../../vendor/em-web/em_web_bg.wasm?url";
+import { makeInspectOta } from "./ota-inspect";
 
 export type * from "./types";
+export type { InspectOta, OtaInspected } from "./ota-inspect";
 
 // Compile-time check that the vendored build still has the API this site declares.
 const api: typeof Api = raw;
@@ -40,6 +42,11 @@ export const {
   decryptBackup,
   MaintReceiver,
 } = api;
+
+/**
+ * `inspectOta` (design I6): the vendored em-web's, with its result checked by ./ota-inspect.ts.
+ */
+export const inspectOta = makeInspectOta(raw);
 
 let ready: Promise<void> | null = null;
 

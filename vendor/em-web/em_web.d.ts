@@ -18,6 +18,8 @@ export interface BackupFile {
     addr: number;
     size: number;
 }
+export type BoardReleaseStatus = "released" | "untested" | "unreleased";
+
 export interface BoardInfo {
     name: string;
     alias: string;
@@ -27,6 +29,7 @@ export interface BoardInfo {
     data: Region[];
     ext: Region | null;
     backupFiles: BackupFile[];
+    status: BoardReleaseStatus;
 }
 
 export type Format = "EspMerged" | "EspApp" | "Uf2" | "IntelHex" | "Elf" | "RawBin";
@@ -60,6 +63,16 @@ export interface OtaInfo {
     version: string;
     bodyOffset: 160;
     bodyLen: number;
+}
+
+export interface OtaInspect {
+    board: string;
+    role: string;
+    version: string;
+    bodyOffset: 160;
+    bodyLen: number;
+    sha256: string;
+    unsigned: boolean;
 }
 
 export interface BootInfo {
@@ -214,6 +227,12 @@ export function espReleaseLayout(board: string, merged: Uint8Array): EspReleaseL
 export function espTableKind(board: string, table: Uint8Array): TableKind;
 
 /**
+ * Checks an ESP32-S3 OTA package for `board` and `role` (the xtask role name) without its
+ * signature, which the device checks itself: for a page that sends a local file to a device.
+ */
+export function inspectOta(pkg: Uint8Array, board: string, role: string): OtaInspect;
+
+/**
  * Checks the payload of a maint INFO reply against the board's layout. If `expectDevice` is
  * given (16 hex digits) the device id must equal it.
  */
@@ -310,6 +329,7 @@ export interface InitOutput {
     readonly envelopeParse: (a: number, b: number) => [number, number, number];
     readonly espReleaseLayout: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly espTableKind: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly inspectOta: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly maintCheckInfo: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly maintEncode: (a: any, b: any, c: number, d: number) => [number, number, number, number];
     readonly maintReadArgs: (a: any, b: any, c: any) => [number, number, number, number];

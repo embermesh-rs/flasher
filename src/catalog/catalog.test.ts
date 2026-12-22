@@ -3,10 +3,42 @@ import { loadEm } from "../../test/load-em";
 import { boards as emBoards } from "../wasm/em";
 import { buildBoards, internalRegions, withRelease } from "./boards";
 import { BOARD_UI } from "./boards-ui";
-import { CHIPS_WITH_DRIVER, HIDDEN_BOARDS, listedBoards, rolesFor } from "./policy";
+import {
+  CHIPS_WITH_DRIVER,
+  HIDDEN_BOARDS,
+  WITHHELD_BOARDS,
+  listedBoards,
+  rolesFor,
+} from "./policy";
 import type { ManifestFile } from "./types";
 
 beforeAll(loadEm);
+
+// The boards the vendored em-web of v1.19.0.1-rc.6 has and lists, and the ones the release after it
+// adds. The tests hold for either: the em-web bump changes only vendor/em-web.
+const LISTED = [
+  "heltec-t1",
+  "heltec-t096",
+  "lilygo-techo",
+  "lilygo-tdeck",
+  "rak3112",
+  "rak3401-1w",
+  "rak4631",
+  "xiao-esp32s3",
+  "xiao-nrf52840",
+  "xiao-nrf54l15",
+];
+const NEXT = [
+  "seeed-t1000e",
+  "seeed-sensecap-solar",
+  "heltec-t114",
+  "seeed-wio-tracker-l1",
+  "rak-wismesh-tag",
+];
+
+const has = (name: string): boolean => emBoards().some((b) => b.name === name);
+const isNext = (): boolean => has("seeed-t1000e");
+const expectedListed = (): string[] => [...LISTED, ...(isNext() ? NEXT : [])].sort();
 
 function entry(board: string, kind: string, role: string | null, path?: string): ManifestFile {
   return {
@@ -20,15 +52,22 @@ function entry(board: string, kind: string, role: string | null, path?: string):
 }
 
 describe("boards-ui parity with em-web", () => {
-  it("has display data for exactly the boards em-web has", () => {
-    expect(Object.keys(BOARD_UI).sort()).toEqual(
-      emBoards()
-        .map((b) => b.name)
-        .sort(),
-    );
+  it("has display data for every board em-web has that is not withheld", () => {
+    for (const b of emBoards().filter((x) => !WITHHELD_BOARDS.includes(x.name))) {
+      expect(Object.keys(BOARD_UI), b.name).toContain(b.name);
+    }
+  });
+  it("has display data for no board outside the known ones", () => {
+    const known = [...LISTED, ...NEXT, "ablabs-xiao-nrf54l15-lr2021"];
+    expect(Object.keys(BOARD_UI).sort()).toEqual(known.sort());
+  });
+  it("gets all of the next release's boards from em-web, or none", () => {
+    expect([0, NEXT.length]).toContain(NEXT.filter(has).length);
   });
   it("agrees with em-web on each board's chip", () => {
-    for (const b of emBoards()) expect(BOARD_UI[b.name]?.chip).toBe(b.chip);
+    for (const b of emBoards().filter((x) => !WITHHELD_BOARDS.includes(x.name))) {
+      expect(BOARD_UI[b.name]?.chip, b.name).toBe(b.chip);
+    }
   });
   it("has serial filters for every listed board that talks over Web Serial", () => {
     // nRF54L15 boards use WebUSB; their probe filter lives in the driver.
@@ -40,23 +79,27 @@ describe("boards-ui parity with em-web", () => {
 });
 
 describe("policy", () => {
-  it("hides rak3112 and the ABLabs carrier, lists the XIAO nRF54L15", () => {
-    const names = listedBoards(emBoards()).map((b) => b.name);
-    expect(names).not.toContain("rak3112");
-    expect(names).not.toContain("rak4631");
+  it("lists the untested boards from em-web's status, hides the unreleased ABLabs carrier", () => {
+    const boards = emBoards();
+    const names = listedBoards(boards).map((b) => b.name);
     expect(names).not.toContain("ablabs-xiao-nrf54l15-lr2021");
-    expect(names.sort()).toEqual(
-      [
-        "heltec-t1",
-        "heltec-t096",
-        "lilygo-techo",
-        "rak3401-1w",
-        "xiao-esp32s3",
-        "xiao-nrf52840",
-        "xiao-nrf54l15",
-      ].sort(),
-    );
-    expect(HIDDEN_BOARDS).toEqual(["rak3112", "rak4631", "ablabs-xiao-nrf54l15-lr2021"]);
+    expect(names.sort()).toEqual(expectedListed());
+    const status = (n: string) => boards.find((b) => b.name === n)?.status;
+    expect(status("rak3112")).toBe("untested");
+    expect(status("rak4631")).toBe(isNext() ? "released" : "untested");
+    if (isNext()) {
+      expect(status("seeed-t1000e")).toBe("released");
+      for (const n of NEXT.slice(1)) expect(status(n), n).toBe("untested");
+    }
+    expect(status("lilygo-tdeck")).toBe("untested");
+    expect(status("ablabs-xiao-nrf54l15-lr2021")).toBe("unreleased");
+    // The fallback for an em-web without a status field.
+    expect(HIDDEN_BOARDS).toEqual([
+      "rak3112",
+      "rak4631",
+      "lilygo-tdeck",
+      "ablabs-xiao-nrf54l15-lr2021",
+    ]);
     expect(CHIPS_WITH_DRIVER).toContain("nRF54L15");
   });
   it("offers the nRF54L15 the usual tabs plus Recover, and its flash map from em-web", () => {
@@ -93,7 +136,7 @@ describe("policy", () => {
 describe("boards", () => {
   it("builds the listed boards with no roles before a release is loaded", () => {
     const ui = buildBoards(emBoards());
-    expect(ui).toHaveLength(7);
+    expect(ui.map((b) => b.id).sort()).toEqual(expectedListed());
     for (const b of ui) {
       expect(b.roles).toEqual([]);
       expect(b.regions.length).toBeGreaterThan(1);

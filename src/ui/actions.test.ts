@@ -132,6 +132,30 @@ describe("install", () => {
     expect(req.ota.entry.kind).toBe("esp-ota");
   });
 
+  it("passes the new-node box as skipBackup only when it is offered and ticked", async () => {
+    const calls: Call[] = [];
+    const esp = board("ESP32-S3", "xiao-esp32s3");
+    // A running EmberMesh node keeps its data without a backup: the box is not offered.
+    await runAction(
+      "install",
+      input({ newNode: true }, { ...esp, firmware: "EmberMesh" }),
+      fakeOps(calls),
+    );
+    await runAction(
+      "install",
+      input({ newNode: true }, { ...esp, firmware: "Unknown" }),
+      fakeOps(calls),
+    );
+    await runAction("install", input({}, { ...esp, firmware: "Unknown" }), fakeOps(calls));
+    await runAction(
+      "install",
+      input({}, { ...esp, firmware: "Nothing installed (blank)" }),
+      fakeOps(calls),
+    );
+    const skips = calls.map((c) => (c.req as { skipBackup: boolean }).skipBackup);
+    expect(skips).toEqual([false, true, false, false]);
+  });
+
   it("uses the default role and passes start fresh as keepData false", async () => {
     const calls: Call[] = [];
     await runAction("install", input({ keep: false }), fakeOps(calls));
@@ -220,6 +244,27 @@ describe("backup, saved under another name", () => {
     };
     const r = await runAction("backup", i, fakeOps([]));
     expect(r.backup?.name).toBe("mine.embackup");
+  });
+});
+
+describe("backup, save callback", () => {
+  it("hands the chosen name back to the op, so its log names the saved file", async () => {
+    let returned: unknown;
+    const ops: Ops = {
+      ...fakeOps([]),
+      backup: async (_d, req) => {
+        returned = await req.save("suggested.embackup", new Uint8Array(5));
+        return {
+          board: "xiao-esp32s3",
+          deviceId: "AABBCCDDEEFF",
+          files: new Map(),
+          savedSha256: "ab".repeat(32),
+        };
+      },
+    };
+    const i = { ...input({}), save: () => Promise.resolve("mine.embackup") };
+    await runAction("backup", i, ops);
+    expect(returned).toBe("mine.embackup");
   });
 });
 

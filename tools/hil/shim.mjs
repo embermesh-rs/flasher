@@ -73,6 +73,10 @@ export class ShimPort extends EventTarget {
   #readable = null;
   #writable = null;
   #gone = false;
+  /** Writes handed to the OS and not yet drained (or failed). */
+  #writing = 0;
+  /** A write was aborted before the device took it (its USB receiver stopped). */
+  #stalled = false;
   /** Bytes moved, for the run summary. */
   stats = { rx: 0, tx: 0, opens: 0 };
 
@@ -178,14 +182,44 @@ export class ShimPort extends EventTarget {
       },
       { highWaterMark: 64 * 1024, size: (c) => c.byteLength },
     );
+    // As Chrome's serial sink: abort() (controller.signal) flushes the transmit buffer and fails
+    // the write in flight at once, so a device that stopped reading cannot hold the writer.
+    let controller = null;
+    this.#stalled = false;
     this.#writable = new WritableStream({
+      start: (c) => {
+        controller = c;
+      },
       write: (chunk) =>
         new Promise((res, rej) => {
           this.stats.tx += chunk.length;
+          const signal = controller?.signal;
+          if (signal?.aborted) return rej(signal.reason);
+          this.#writing++;
+          let settled = false;
+          const done = (e) => {
+            if (settled) return;
+            settled = true;
+            this.#writing--;
+            signal?.removeEventListener("abort", onAbort);
+            if (e) rej(e);
+            else res();
+          };
+          const onAbort = () => {
+            this.#stalled = true;
+            sp.flush(() => undefined);
+            done(signal.reason ?? domError("AbortError", "The write was aborted."));
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
           sp.write(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.length), (e) => {
-            if (e) return rej(domError("NetworkError", `The device has been lost: ${e.message}`));
-            sp.drain((e2) => (e2 ? rej(domError("NetworkError", e2.message)) : res()));
+            if (e) return done(domError("NetworkError", `The device has been lost: ${e.message}`));
+            sp.drain((e2) => done(e2 ? domError("NetworkError", e2.message) : undefined));
           });
+        }),
+      abort: () =>
+        new Promise((res) => {
+          if (sp.isOpen) sp.flush(() => res());
+          else res();
         }),
     });
   }
@@ -208,7 +242,15 @@ export class ShimPort extends EventTarget {
     this.#writable = null;
     this.#signals?.close();
     this.#signals = null;
-    if (sp.isOpen) await new Promise((res) => sp.close(() => res()));
+    if (!sp.isOpen) return;
+    const closed = new Promise((res) => sp.close(() => res()));
+    // After a write the device never took, the kernel's close waits up to closing_wait (30 s)
+    // for the output to drain. Do not wait for that: the port is already released here.
+    if (this.#writing > 0 || this.#stalled) {
+      void closed;
+      return;
+    }
+    await closed;
   }
 }
 

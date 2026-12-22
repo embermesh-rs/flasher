@@ -18,6 +18,7 @@ npx vite --port 5174 --strictPort &           # dev server, only for harness/dia
 
 export NODE_PATH=/path/to/node_modules
 node test/e2e/checks.mjs                # goal checks; PASS/FAIL lines, exit 1 on failure
+node test/e2e/backup-viewer.mjs         # the T-Deck backup page
 node test/e2e/axe.mjs                   # axe-core over the main screens
 node test/e2e/screenshots.mjs [filter]  # SHOT_DIR=... (default: the session scratchpad ux/)
 ```
@@ -30,6 +31,6 @@ operations use, for dialogs the demo cannot reach.
 
 ## Not reachable in this checkout
 
-The build has no firmware mirror (`src/generated/releases.ts` is the empty placeholder), so Install
+The build has no firmware mirror (no `/firmware/*` proxy answers, so the release list is unavailable), so Install
 and the Bootloader (OTAFIX) Go buttons stay disabled: the OTAFIX pin, power warning and
 "start fresh needs a saved backup" flow cannot be exercised until a signed release is present.

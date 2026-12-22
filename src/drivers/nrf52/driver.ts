@@ -54,16 +54,19 @@ import {
   type RunCtx,
   type WriteOptions,
 } from "../types";
-import { emCode, isAborted, messageOf, restate, sha256Hex } from "../util";
+import { boardLabel, emCode, isAborted, messageOf, restate, sha256Hex } from "../util";
 import { firmwareText } from "../node-version";
 import { queryAppVersion, type AppQueryOptions } from "./app-query";
-import { DFU_BAUD, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
+import { DFU_BAUD, dfuDurationMs, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
 import { NRF52840_UNLOCK_REV, makeInitPacket, parseInitPacket, readDfuZip } from "./dfupkg";
 import {
   bluetoothDfuText,
   doublePressText,
+  drivePromptText,
   driveText,
+  leaveBootloaderText,
   lowerFirst as lower,
+  restartText,
   WAITING_IN_BOOTLOADER,
   waitingInBootloaderText,
 } from "./hints";
@@ -77,6 +80,7 @@ import {
   type MaintCodec,
   type MaintTimeouts,
 } from "./maint";
+import { sharedBootloaderWarning } from "./shared-bootloader";
 
 /** The em-web functions this driver calls. */
 export interface Nrf52Em extends MaintCodec {
@@ -91,6 +95,8 @@ export interface Nrf52Em extends MaintCodec {
 /** Where the driver gets the board's maint tool package (a manifest entry of kind maint-dfu). */
 export interface Nrf52Tools {
   maint(board: string): Promise<VerifiedImage>;
+  /** The board's wipe tool package (kind wipe-dfu); without it a wipe tool in the app area reads as foreign. */
+  wipe?(board: string): Promise<VerifiedImage>;
 }
 
 export interface Nrf52Options {
@@ -122,6 +128,9 @@ export interface Nrf52Options {
 
 /** Said while the wipe tool erases a board's external flash (a press then would spoil it). */
 export const WIPE_EXT_TEXT = "Wiping the external flash, about 15 s. Don't press anything.";
+
+/** An open that reports busy (a port just re-enumerated, a stale handle) is retried this long. */
+const OPEN_RETRY_MS = 3000;
 
 type Mode = "unknown" | "app" | "bootloader" | "maint";
 type DfuLabel = Extract<InstallImage, { kind: "nrf-dfu" }>["label"];
@@ -219,6 +228,8 @@ export class Nrf52 implements DeviceDriver {
    * longer earlier image is left behind.
    */
   #appEnd = 0;
+  #noAppLeft: "bootloader" | "maint" | null = null;
+  #leftUnwritten = false;
 
   constructor(
     readonly board: BoardInfo,
@@ -313,7 +324,7 @@ export class Nrf52 implements DeviceDriver {
             this.#usb.bootloader,
             ctx,
             o.purpose ??
-              `Choose the ${this.board.name}'s bootloader port in the list, then press Connect.`,
+              `Choose the ${boardLabel(this.board.name)}'s bootloader port in the list, then press Connect.`,
             this.#tapMs,
           )
         : await waitBack(this.#usb.bootloader, this.#autoWaitMs(ctx), {
@@ -518,7 +529,7 @@ export class Nrf52 implements DeviceDriver {
     const port =
       granted ??
       (await ctx.ui.pickPort({
-        purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
+        purpose: `Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
         filters,
       }));
     this.#checkAbort(ctx);
@@ -555,7 +566,7 @@ export class Nrf52 implements DeviceDriver {
       this.#getPort(
         this.#usb.bootloader,
         ctx,
-        `The ${this.board.name} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, ${lower(doublePressText(this.board.name))}.`,
+        `The ${boardLabel(this.board.name)} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, ${lower(doublePressText(this.board.name))}.`,
       ),
     );
     this.#atBootloader(boot, this.#picked);
@@ -586,8 +597,7 @@ export class Nrf52 implements DeviceDriver {
     await this.#orWaiting(
       ctx,
       ctx.ui.instruct({
-        title: "Double-press reset to open the bootloader drive",
-        body: `This firmware's reset only opens a serial updater, without the drive the flasher reads. ${doublePressText(name)} now; ${driveText(name)} will appear. Then continue.`,
+        ...drivePromptText(name),
         action: "Continue",
       }),
     );
@@ -598,7 +608,7 @@ export class Nrf52 implements DeviceDriver {
       this.#getPort(
         this.#drivePortFilters(),
         ctx,
-        `Choose the ${name}'s bootloader port in the list (it came with ${driveText(name)}), then press Connect.`,
+        `Choose the ${boardLabel(name)}'s bootloader port in the list (it came with ${driveText(name)}), then press Connect.`,
         this.#tapMs,
       ),
     );
@@ -662,7 +672,7 @@ export class Nrf52 implements DeviceDriver {
     if (loose.length === 0 || !matchesFilters(port, loose)) return false;
     const yes = await ctx.ui.confirm({
       title: "Is the board in its bootloader?",
-      body: `This port could be the ${this.board.name}'s bootloader or the app running on it. Answer yes only if its bootloader drive (with INFO_UF2.TXT) is showing right now.`,
+      body: `This port could be the ${boardLabel(this.board.name)}'s bootloader or the app running on it. Answer yes only if its bootloader drive (with INFO_UF2.TXT) is showing right now.`,
       action: "Yes, in its bootloader",
       cancel: "No",
     });
@@ -681,21 +691,25 @@ export class Nrf52 implements DeviceDriver {
       ));
     const done = { asked: false };
     try {
-      await withPort(port, { baudRate: MAINT_BAUD, state: this.#state }, async (io) => {
-        const c = new MaintClient(io, this.#em, {
-          timeouts: this.#maintTimeouts,
-          state: this.#state,
-          log: (level, text) => {
-            ctx.log(level, text);
-          },
-        });
-        try {
-          await c.requestBootloader();
-          done.asked = true;
-        } finally {
-          c.dispose();
-        }
-      });
+      await withPort(
+        port,
+        { baudRate: MAINT_BAUD, state: this.#state, busyRetryMs: OPEN_RETRY_MS },
+        async (io) => {
+          const c = new MaintClient(io, this.#em, {
+            timeouts: this.#maintTimeouts,
+            state: this.#state,
+            log: (level, text) => {
+              ctx.log(level, text);
+            },
+          });
+          try {
+            await c.requestBootloader();
+            done.asked = true;
+          } finally {
+            c.dispose();
+          }
+        },
+      );
     } catch (e) {
       // The port vanishing with the reset is the expected outcome, not a failure.
       if (!(done.asked && e instanceof DeviceError && /^SERIAL_(IO|LOST)$/.test(e.code))) {
@@ -731,7 +745,7 @@ export class Nrf52 implements DeviceDriver {
     return this.#getPort(
       this.#usb.bootloader,
       ctx,
-      `Choose the ${this.board.name}'s bootloader port in the list, then press Connect.`,
+      `Choose the ${boardLabel(this.board.name)}'s bootloader port in the list, then press Connect.`,
     );
   }
 
@@ -767,18 +781,32 @@ export class Nrf52 implements DeviceDriver {
         `The image there before reaches further than this app: the DFU also clears ${String(Math.ceil((padded.bin.length - pkg.bin.length) / 1024))} KiB past it, so it takes longer.`,
       );
     }
-    ctx.log("info", `Sending ${label} (${String(send.bin.length)} bytes) over serial DFU.`);
+    const secs = Math.max(1, Math.round(dfuDurationMs(send.bin.length, this.#dfuTiming) / 1000));
+    ctx.log(
+      "info",
+      `Sending ${label} (${String(send.bin.length)} bytes) over serial DFU; this takes about ${String(secs)} s.`,
+    );
+    const restart = restartText(this.board.name);
     const done = { sent: false };
     try {
-      await withPort(port, { baudRate: DFU_BAUD, state: this.#state }, async (io) => {
-        await dfuSend(
-          io,
-          { bin: send.bin, dat: send.dat, kind: label === "otafix" ? "bootloader" : "application" },
-          ctx,
-          this.#dfuTiming,
-        );
-        done.sent = true;
-      });
+      await withPort(
+        port,
+        { baudRate: DFU_BAUD, state: this.#state, busyRetryMs: OPEN_RETRY_MS },
+        async (io) => {
+          await dfuSend(
+            io,
+            {
+              bin: send.bin,
+              dat: send.dat,
+              kind: label === "otafix" ? "bootloader" : "application",
+            },
+            ctx,
+            this.#dfuTiming,
+            restart === null ? null : { restart, enter: doublePressText(this.board.name) },
+          );
+          done.sent = true;
+        },
+      );
     } catch (e) {
       // After STOP the bootloader resets, so releasing the port may fail; the update is done.
       if (!(done.sent && e instanceof DeviceError && /^SERIAL_(IO|LOST)$/.test(e.code))) {
@@ -856,6 +884,40 @@ export class Nrf52 implements DeviceDriver {
       bin.fill(0);
       throw this.#restate(e, "DFU_PACKAGE", "Padding the app");
     }
+  }
+
+  /**
+   * Whether `app` (the whole app area) is the maint or the wipe tool: it starts with that tool's
+   * app bin and the rest is erased (0xFF). A tool that cannot be fetched or verified is not
+   * matched, so the app stays "foreign" (the safe reading).
+   */
+  async #toolInApp(app: Uint8Array): Promise<"maint" | "wipe" | null> {
+    const holds = (bin: Uint8Array): boolean =>
+      bin.length > 0 &&
+      bin.length <= app.length &&
+      bin.every((b, i) => app[i] === b) &&
+      app.subarray(bin.length).every((b) => b === 0xff);
+    try {
+      if (holds((await this.#maintPackage()).bin)) return "maint";
+    } catch {
+      // No maint tool available: not matched.
+    }
+    try {
+      if (this.#tools.wipe !== undefined) {
+        const img = await this.#tools.wipe(this.board.name);
+        if (
+          VerifiedImage.is(img) &&
+          img.entry.kind === "wipe-dfu" &&
+          img.entry.board === this.board.name
+        ) {
+          const z = readDfuZip(img.bytes);
+          if (z.kind === "application" && holds(z.bin)) return "wipe";
+        }
+      }
+    } catch {
+      // No wipe tool available: not matched.
+    }
+    return null;
   }
 
   async #maintPackage(): Promise<DfuPackage & { sdReq: number[] }> {
@@ -966,7 +1028,7 @@ export class Nrf52 implements DeviceDriver {
     this.#maintPort ??= await this.#getPort(
       this.#usb.maint,
       ctx,
-      `Choose the maintenance tool's port in the list, then press Connect. The ${this.board.name} now runs the backup tool in place of its app.`,
+      `Choose the maintenance tool's port in the list, then press Connect. The ${boardLabel(this.board.name)} now runs the backup tool in place of its app.`,
     );
     return this.#maintPort;
   }
@@ -1002,50 +1064,54 @@ export class Nrf52 implements DeviceDriver {
     ) => Promise<T>,
   ): Promise<T> {
     const port = await this.#enterMaint(ctx);
-    return withPort(port, { baudRate: MAINT_BAUD, state: this.#state }, async (io) => {
-      const c = new MaintClient(io, this.#em, {
-        timeouts: this.#maintTimeouts,
-        state: this.#state,
-        log: (level, text) => {
-          ctx.log(level, text);
-        },
-      });
-      try {
-        const payload = await c.info();
-        let checked: MaintChecked;
+    return withPort(
+      port,
+      { baudRate: MAINT_BAUD, state: this.#state, busyRetryMs: OPEN_RETRY_MS },
+      async (io) => {
+        const c = new MaintClient(io, this.#em, {
+          timeouts: this.#maintTimeouts,
+          state: this.#state,
+          log: (level, text) => {
+            ctx.log(level, text);
+          },
+        });
         try {
-          checked = this.#em_(
-            () => this.#em.maintCheckInfo(this.board.name, payload, null),
-            "E_MAINT_INFO",
-            "maint INFO",
-          );
+          const payload = await c.info();
+          let checked: MaintChecked;
+          try {
+            checked = this.#em_(
+              () => this.#em.maintCheckInfo(this.board.name, payload, null),
+              "E_MAINT_INFO",
+              "maint INFO",
+            );
+          } finally {
+            payload.fill(0);
+          }
+          // The device must be the one identified (or the one the caller expects), whatever port
+          // or double-tap brought maint back. A different chip is refused before anything else.
+          const want = this.#deviceId ?? this.#expectId;
+          if (want !== null && checked.deviceId.toUpperCase() !== want.toUpperCase()) {
+            this.#deviceId = null;
+            this.#expectId = null;
+            throw this.#err(
+              "DEVICE_CHANGED",
+              `maint reports device ${checked.deviceId}, but ${want} was expected: a different board answered.`,
+            );
+          }
+          const regions = this.#regions(checked);
+          if (this.#deviceId === null) {
+            ctx.log(
+              "info",
+              `maint: device ${checked.deviceId}${checked.wdtMs > 0 ? `, watchdog ${String(checked.wdtMs)} ms` : ""}.`,
+            );
+          }
+          this.#deviceId = checked.deviceId;
+          return await fn(c, checked, regions);
         } finally {
-          payload.fill(0);
+          c.dispose();
         }
-        // The device must be the one identified (or the one the caller expects), whatever port
-        // or double-tap brought maint back. A different chip is refused before anything else.
-        const want = this.#deviceId ?? this.#expectId;
-        if (want !== null && checked.deviceId.toUpperCase() !== want.toUpperCase()) {
-          this.#deviceId = null;
-          this.#expectId = null;
-          throw this.#err(
-            "DEVICE_CHANGED",
-            `maint reports device ${checked.deviceId}, but ${want} was expected: a different board answered.`,
-          );
-        }
-        const regions = this.#regions(checked);
-        if (this.#deviceId === null) {
-          ctx.log(
-            "info",
-            `maint: device ${checked.deviceId}${checked.wdtMs > 0 ? `, watchdog ${String(checked.wdtMs)} ms` : ""}.`,
-          );
-        }
-        this.#deviceId = checked.deviceId;
-        return await fn(c, checked, regions);
-      } finally {
-        c.dispose();
-      }
-    });
+      },
+    );
   }
 
   /** A maint session that may write. A write-disabled maint gets one power-cycle and a retry. */
@@ -1054,7 +1120,10 @@ export class Nrf52 implements DeviceDriver {
     fn: (c: MaintClient, regions: Map<BackupFileName, MaintRegion>) => Promise<T>,
   ): Promise<T> {
     const guarded = (c: MaintClient, ch: MaintChecked, r: Map<BackupFileName, MaintRegion>) => {
-      if (ch.writeDisabled) throw this.#err("MAINT_WRITE_DISABLED", writeDisabledText(ch.wdtMs));
+      if (ch.writeDisabled) {
+        const text = writeDisabledText(ch.wdtMs, restartText(this.board.name));
+        throw this.#err("MAINT_WRITE_DISABLED", text);
+      }
       return fn(c, r);
     };
     try {
@@ -1063,7 +1132,11 @@ export class Nrf52 implements DeviceDriver {
       if (!(e instanceof DeviceError && e.code === "MAINT_WRITE_DISABLED")) throw e;
       await ctx.ui.instruct({
         title: "Power-cycle the board",
-        body: `${e.message} Nothing was written. Unplug the ${this.board.name}, plug it back in, then continue.`,
+        body: `${e.message} Nothing was written. ${
+          restartText(this.board.name) === null
+            ? `Unplug the ${boardLabel(this.board.name)}, plug it back in, then continue.`
+            : "Restart it that way, then continue."
+        }`,
         action: "Continue",
       });
       this.#checkAbort(ctx);
@@ -1101,7 +1174,7 @@ export class Nrf52 implements DeviceDriver {
       const drive = await this.#orWaiting(
         ctx,
         ctx.ui.pickDrive({
-          purpose: `Open the drive that appeared on your computer (${driveText(name)}). Choose that folder and press Allow, or choose its two files INFO_UF2.TXT and CURRENT.UF2. The flasher only reads them, to confirm the board.\n\nNo drive? ${doublePressText(name)}, then choose it.`,
+          purpose: `Open the drive that appeared on your computer (${driveText(name)}). The flasher only reads its two files, to confirm the board.\n\nNo drive? ${doublePressText(name)}, then choose it.`,
         }),
       );
       this.#checkAbort(ctx);
@@ -1136,7 +1209,10 @@ export class Nrf52 implements DeviceDriver {
       } finally {
         drive.currentUf2.fill(0);
       }
-      const kind = this.#em_(() => this.#em.classifyApp(this.board.name, app), "E_APP", "app.bin");
+      let kind = this.#em_(() => this.#em.classifyApp(this.board.name, app), "E_APP", "app.bin");
+      // em-web's classifier has no tool images to compare with: a maint or wipe tool in the app
+      // area comes out "foreign". Compare with the verified tool packages here.
+      if (kind === "foreign") kind = (await this.#toolInApp(app)) ?? kind;
 
       const usbText = seen ? `${hex4(seen.vid)}:${hex4(seen.pid)}` : null;
       const wasMaint =
@@ -1225,6 +1301,13 @@ export class Nrf52 implements DeviceDriver {
         label: "Board-ID",
         value: known === "match" ? info.boardId : `${info.boardId} (not one known for this board)`,
       });
+      // A fact, so it is in the confirm before the first write and in the device panel. It never
+      // blocks: the refusals are em-web's.
+      const shared = sharedBootloaderWarning(this.board.name, info);
+      if (shared !== null) {
+        ctx.log("warn", shared);
+        facts.push({ label: "Check the board", value: shared });
+      }
       facts.push({ label: "App", value: appFact });
       facts.push({
         label: "App size",
@@ -1261,7 +1344,7 @@ export class Nrf52 implements DeviceDriver {
       const port =
         granted ??
         (await ctx.ui.pickPort({
-          purpose: `Choose the ${this.board.name}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
+          purpose: `Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
           filters: [...this.#usb.app, ...this.#usb.maint, ...this.#usb.bootloader],
         }));
       this.#checkAbort(ctx);
@@ -1560,7 +1643,17 @@ export class Nrf52 implements DeviceDriver {
     }
   }
 
+  get leftWithoutApp(): "bootloader" | "maint" | null {
+    return this.#noAppLeft;
+  }
+
+  get leftUnwritten(): boolean {
+    return this.#leftUnwritten;
+  }
+
   async reset(ctx: RunCtx): Promise<void> {
+    this.#noAppLeft = null;
+    this.#leftUnwritten = false;
     try {
       if (this.#mode === "app" || this.#mode === "unknown") {
         ctx.log("info", "The board is running its app.");
@@ -1569,15 +1662,17 @@ export class Nrf52 implements DeviceDriver {
       if (!this.#appAreaChanged && !this.#broken && this.#mode === "bootloader") {
         await ctx.ui.instruct({
           title: "Restart the board",
-          body: `Press the reset button of the ${this.board.name} once (or unplug it and plug it back in) so it leaves its bootloader and starts its app. Nothing was written to it.`,
+          body: leaveBootloaderText(this.board.name),
           action: "Done",
         });
         this.#mode = "unknown";
         this.#bootPort = null;
+        this.#leftUnwritten = true;
         return;
       }
       const pkg = await this.#appToRestore();
       if (pkg === null) {
+        this.#noAppLeft = this.#mode === "maint" ? "maint" : "bootloader";
         ctx.log(
           "warn",
           `There is no app to put back, so the board stays ${this.#mode === "maint" ? "in the maint tool" : "in its bootloader"}. Install firmware to finish.`,

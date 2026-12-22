@@ -3,15 +3,15 @@
 For the maintainer who releases firmware and deploys the site. For what the checks protect, see
 [security.md](security.md).
 
-The flasher does not build firmware. The firmware repository (`embermesh-rs/embermesh`) builds and
-signs a release. This repository mirrors chosen releases into a static site, checks them, and
-deploys the site as a Docker image.
+The flasher does not build firmware and does not store it. The firmware repository
+(`embermesh-rs/embermesh`) builds and signs a release. A caching proxy in front of the site serves
+the GitHub releases, and the browser checks everything it downloads.
 
 ```text
 firmware repo: tag v1.19.0.2-rc.1 --> Release workflow --> GitHub pre-release
                                          (files + signed manifest.json)
-flasher repo:  firmware.json --> npm run fetch --> public/firmware/<tag>/
-                                 --> docker build (verify again) --> image --> deploy
+browser --> /firmware/releases.json, /firmware/<tag>/<asset> --> fwproxy (cache) --> GitHub
+browser: verify manifest signature (pinned keys), then size + SHA-256 of each file
 ```
 
 ## 1. Release to manifest
@@ -75,6 +75,15 @@ the air to a build with a new key.
 
 ## 2. Put a release on the site
 
+There is nothing to do per release. Publish it on GitHub and the site offers it: the proxy serves the
+list, and the page offers the newest 10 releases that are published (not drafts; pre-releases count),
+carry `manifest.json` and `manifest.json.sig`, and have a tag of the form `vA.B.C.D` or
+`vA.B.C.D-rc.N`, and are at or above `"minimum"` in `firmware.json`. They are sorted by the version in
+the tag (a final release above its release candidates), not by publication date. The newest is
+labelled "latest" and loads first. Next to the selected version the page shows the `created` date of
+its signed manifest, and a note when it is not the newest offered. A new release shows up after the
+proxy's list cache (5 minutes) expires and the page is reloaded.
+
 ### Pin the keys
 
 Edit `src/config/keys.ts`:
@@ -86,78 +95,42 @@ Edit `src/config/keys.ts`:
 
 The scripts read these with a regular expression, so keep each value a plain string literal.
 
-The file ships with the all-zero placeholder. With the placeholder, `fetch` refuses to run, and
-`verify-firmware` fails if any firmware is present. Pin the real keys before you deploy firmware.
+The file ships with the all-zero placeholder. With the placeholder, `npm run fetch` refuses to run
+and no manifest can verify in the browser. Pin the real keys before you deploy.
 
-### List the tags
+### What the page checks
 
-Edit `firmware.json`:
+For the release you choose, the browser:
 
-```json
-{ "tags": ["v1.19.0.2"], "tools": "v1.19.0.2" }
-```
+1. fetches `/firmware/<tag>/manifest.json` and `manifest.json.sig` and checks the signature against
+   the pinned keys, then the tag, the `otaKey` and every path, size and hash field;
+2. for each file it installs, fetches `/firmware/<tag>/<path>` and checks the size and SHA-256;
+3. for a manifest path starting `tools/` (the maint and wipe packages, the OTAFIX updaters), fetches
+   `/firmware/<tag>/embermesh-tools-<tag>.tar.gz` once (at most 32 MiB), gunzips it (output at most
+   128 MiB) and reads the member of that exact name, then checks size and SHA-256 as above. The
+   release job packs the members as `tools/<file>`, the same string as the manifest path.
 
-With nothing to ship, use `{ "tags": [], "tools": null }`. `npm run fetch` then writes an empty
-`src/generated/releases.ts` and exits 0 without checking keys (it fetches and trusts nothing). It
-refuses the placeholder keys as soon as any tag or tools tag is listed.
-
-- `tags`: the releases the site offers, newest first. The first is labelled "latest" and loads first.
-- `tools`: the release whose maint, wipe and OTAFIX packages the site uses. It may be a tag that is
-  not in `tags`; it is mirrored too.
-
-### Automatic updates
-
-`.github/workflows/firmware-update.yml` keeps `firmware.json` current, so a release needs no change
-here. It runs hourly, on a manual run, and when the embermesh release workflow sends the
-`embermesh-release` event. `scripts/update-firmware-list.mjs` lists the releases of
-`embermesh-rs/embermesh` and keeps the newest 10 that are published (not drafts, pre-releases
-included) and have `manifest.json` and `manifest.json.sig`. `tools` becomes the newest listed tag that
-has `embermesh-tools-<tag>.tar.gz`. If the list changed, the workflow runs `fetch-firmware.mjs`
-(full verification against the pinned keys; a bad signature or hash fails the run and pushes
-nothing), commits `firmware.json` to a `firmware/<run id>` branch as `github-actions[bot]`, opens a
-pull request and merges it itself (the `main` ruleset requires pull requests, and GitHub Actions cannot
-be on a ruleset's bypass list), then starts `docker.yml` on `main` with `gh workflow run`, which
-publishes `latest`. The explicit start is needed because a merge made with `GITHUB_TOKEN` does not
-start other workflows.
-
-Things to set up or know:
-
-- The bot merges its own pull request. That works while the `main` ruleset requires no approvals and
-  no status checks, and "Allow GitHub Actions to create and approve pull requests" is on (Settings →
-  Actions → General). If you add required approvals or checks, the merge is refused: the pull request
-  stays open for you to merge, and the image is built when you do.
-- Deploy: in Arcane, turn on the image update watcher and auto-update for the flasher stack, and run
-  the stack on `ghcr.io/embermesh-rs/flasher:latest`. Arcane's hourly check then redeploys the new image.
-  The digest-pinned `deploy/stack.yml` flow is for manual deploys only.
-- Revoking: a release that still exists upstream would be listed again. Add its tag to an `"exclude"`
-  array in `firmware.json` (the script keeps that key); deleting or drafting the release also works.
-- GitHub turns off scheduled workflows after 60 days without repository activity; the dispatch event
-  and a manual run still work.
-
-### Mirror and check
-
-```sh
-npm ci --ignore-scripts
-npm run fetch
-```
-
-`fetch` downloads each release from GitHub, verifies the manifest signature, tag, prerelease flag and
-`otaKey`, checks the size and SHA-256 of every file, and only then writes `public/firmware/<tag>/` and
-`src/generated/releases.ts`. It aborts, writing nothing, on any failure. `npm run fetch -- --dry-run`
-verifies without writing.
-
-Environment: `EM_RELEASE_REPO` (default `embermesh-rs/embermesh`) and `GITHUB_TOKEN` (for rate limits
-or a private repository).
-
-`public/firmware/` and `src/generated/releases.ts` are generated. Check the repository's
-`.gitignore` for what is committed (unverified).
+The release list and the proxy are not trusted, but they are not harmless either. A wrong or stale
+list can hide releases, and it can offer an OLDER release that is genuinely signed (it passes every
+check above). Two things limit that: `firmware.json` is part of the site image, and the page refuses
+any release whose signed manifest tag is in `"exclude"` or below `"minimum"`, whatever the list says.
 
 ### Revoke a release
 
-Remove its tag from `firmware.json` and deploy. With automatic updates, also add the tag to
-`"exclude"` in `firmware.json` (see "Automatic updates"), or the next run lists it again. `verify-firmware` fails the Docker build if
-`public/firmware/` holds a tag that `src/generated/releases.ts` does not list, so a revoked release
-cannot ride along in a stale directory. To drop a signing key, remove it from `MANIFEST_PUBKEYS_HEX`.
+Deleting a GitHub release, or turning it back into a draft, does NOT revoke it for users: the proxy
+caches release assets as immutable, and a stale list can keep offering the tag. What revokes it is the
+site image:
+
+- Add its tag to `"exclude"` in `firmware.json` (`{ "exclude": ["v1.19.0.2-rc.1"] }`), and/or raise
+  `"minimum"` (a tag such as `"v1.19.0.1-rc.5"`: everything below it is refused), then deploy a new
+  image. The page checks both against the tag in the signed manifest, so a cached list or cached
+  files cannot get around it.
+- Delete or draft the GitHub release as well if you want it gone from the list; that alone is not
+  enough.
+
+Wait for the proxy's list cache (5 minutes), and ask users to reload. A page that someone already has open keeps what it loaded until they reload it. To stop trusting a
+signing key, remove it from `MANIFEST_PUBKEYS_HEX` and deploy: no manifest signed only by that key
+verifies any more.
 
 ### Update em-web
 
@@ -169,13 +142,33 @@ node scripts/update-em-web.mjs v1.19.0.2
 git diff --stat vendor/em-web
 ```
 
-The script verifies the release like `fetch` and writes `vendor/em-web/VENDOR.md` with the tag and
-SHA-256 of each file.
+The script verifies the release like the page does (signature, tag, `otaKey`, sizes and hashes) and
+writes `vendor/em-web/VENDOR.md` with the tag and SHA-256 of each file. `scripts/pick-em-web.mjs`
+chooses the newest listed release that has an em-web entry; it uses the same release rules and
+`firmware.json`'s `exclude` and `minimum`.
 
-### Test without real keys
+### Local development without the proxy
+
+`npm run dev` and `npm run preview` have no `/firmware/*` route. To get firmware locally:
+
+```sh
+npm ci --ignore-scripts
+npm run fetch
+```
+
+`fetch` lists the releases of `embermesh-rs/embermesh` on GitHub (the same rules as the page, minus
+`exclude`), verifies the manifest signature, tag, prerelease flag and `otaKey` of each, checks the
+size and SHA-256 of every file, and only then writes `public/firmware/releases.json` and
+`public/firmware/<tag>/<asset>` in GitHub's layout (the tools bundle stays a `.tar.gz`). It aborts,
+writing nothing, on any failure. `npm run fetch -- --dry-run` verifies without writing.
+
+Environment: `EM_RELEASE_REPO` (default `embermesh-rs/embermesh`) and `GITHUB_TOKEN` (for rate limits
+or a private repository). `public/firmware/` is generated, ignored by git and kept out of the Docker
+image by `.dockerignore`.
 
 For local tests only, `fetch-firmware.mjs` and `update-em-web.mjs` accept `--fixture-dir DIR`
-(releases laid out as `DIR/<tag>/`, with a `release.json` holding `{"prerelease": true|false}`),
+(releases laid out as `DIR/<tag>/`, with a `release.json` holding `{"prerelease": true|false}`; for
+`fetch-firmware.mjs` the tags must have the form the page offers),
 `--allow-placeholder`, and `--pubkey-hex HEX[,HEX] --ota-key-hex HEX` (the last two only with
 `--allow-placeholder`). They are refused when `CI` is set, in a Docker build, and inside a container.
 Every run prints the keys it used.
@@ -183,28 +176,17 @@ Every run prints the keys it used.
 ## 3. Build and deploy the image
 
 The image is Caddy serving the static build on plain HTTP port 8080, run as user 65532 with a
-read-only filesystem. TLS comes from the reverse proxy in front of it.
-
-Firmware gets into the image only through a named build context, `firmware`. `public/firmware` is in
-`.dockerignore`, so `COPY . .` never carries it. The Dockerfile copies the context to
-`public/firmware/` and runs `node scripts/verify-firmware.mjs`, which fails the build if anything is
-wrong: a bad signature, a wrong tag, a file whose size or SHA-256 differs, an unlisted file or
-symlink, or tags that differ from `src/generated/releases.ts`.
-
-Build with firmware, on a clean runner, in this order:
+read-only filesystem. TLS comes from the reverse proxy in front of it. It contains no firmware:
+`/firmware/*` is answered by the `fwproxy` service of the stack. See `deploy/README.md` for the
+stack, the proxy routes and the deploy steps.
 
 ```sh
 npm ci --ignore-scripts
-npm run fetch
-docker build -f deploy/Dockerfile -t embermesh-flasher:dev \
-  --build-context firmware=public/firmware .
+docker build -f deploy/Dockerfile -t embermesh-flasher:dev .
 ```
 
-Without `--build-context` the image has an empty catalog ("No firmware in this build"). That is what CI
-builds. Use a fresh runner or `--no-cache` for deploy builds: BuildKit may reuse cached layers from an
-earlier build when only the `firmware` context changed.
-
-Run it locally:
+Run it locally (without the proxy, so `/firmware/*` answers an error and the page shows "Release list
+unavailable"):
 
 ```sh
 docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
@@ -212,27 +194,8 @@ docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-pr
 curl -sI http://127.0.0.1:8080/
 ```
 
-Deploy (Docker Swarm), by hand:
-
-1. Push the image and note its digest.
-2. In `deploy/stack.yml`, replace `sha256:REPLACE` with the digest and `REPLACE_WITH_PROXY_NETWORK`
-   with your proxy's overlay network. The image name there is `ghcr.io/embermesh-rs/flasher`.
-3. Add your ingress labels (a Traefik example is commented in the file).
-4. `docker stack deploy -c deploy/stack.yml flasher`
-
-The stack uses `start-first` updates and rolls back on failure. The server answers only GET and
-HEAD, returns 404 for unknown paths, and sets the security headers (CSP, Permissions-Policy
-`serial=(self), usb=(self)`, HSTS, COOP, CORP) in `deploy/Caddyfile`. `/assets/*` and `/firmware/*` are
-cached for a year as immutable; everything else is `no-cache`. Base images are pinned by digest in
-the Dockerfile: change tag and digest together.
-
-This repository has `.github/workflows/ci.yml` (lint, typecheck, tests, build, and `verify-firmware`
-on an empty catalog) and `.github/workflows/docker.yml`, which runs `ci.yml`, then fetches and verifies
-firmware and pushes `ghcr.io/embermesh-rs/flasher` on pushes to `main` (tag `latest`) and `dev` (tag
-`dev`) and on `v*` tags (tag name), each also as `sha-<short>`. The fetch step fails while
-`src/config/keys.ts` has placeholder keys and `firmware.json` lists any tag. `firmware-update.yml` bumps `firmware.json` and starts this workflow (see "Automatic updates"). There is no
-deploy workflow, so a digest-pinned deploy stays manual: take the digest from the workflow's job summary, put it in `deploy/stack.yml` as
-`ghcr.io/embermesh-rs/flasher@sha256:<digest>` and run `docker stack deploy`.
+A new firmware release needs no new image. A new image is for site changes: the pinned keys and
+`firmware.json`'s `exclude`.
 
 ## 4. Pages fallback
 
@@ -242,12 +205,16 @@ GitHub Pages can host the same `dist/` if the Docker host is unavailable. It has
 - Pages cannot set response headers, so the CSP, Permissions-Policy and HSTS that Caddy sets are
   lost. Put the CSP in a `<meta http-equiv="Content-Security-Policy">` tag in `index.html` for that
   build. `index.html` has no such tag today. (A meta tag cannot carry `frame-ancestors`.)
+- `update.html` (Bluetooth update) must not be published there. With the response headers gone, any
+  site could frame it with `allow="bluetooth"` over the device chooser. The page refuses to run when
+  `top !== self`, which stops that, but leave it out of a Pages build anyway.
 - The page asks for `/assets/...`, `/fonts/...` and `/firmware/...` from the site root, and
   `vite.config.ts` sets no `base`. Serve it from the root of a domain (a custom domain), not from
   `/<repo>/`.
 
-Build `dist/` as above (with firmware fetched and verified first) and publish it. The fallback is not
-set up in this repository (unverified end to end).
+Build `dist/` with `npm run build` and publish it. A Pages build has no firmware proxy, so it offers
+no release unless you add one for `/firmware/*` (unverified end to end). The fallback is not set up in
+this repository.
 
 ## 5. Bench harness
 
@@ -276,10 +243,9 @@ and backups hold private keys, so write them to a private directory and delete t
 ## Release checklist
 
 1. Firmware repo: tag an `-rc.<n>`; wait for the Release workflow; check the pre-release has
-   `manifest.json` and `manifest.json.sig`.
-2. Flasher repo: pin the keys (first time), update `firmware.json`, run `npm run fetch`.
+   `manifest.json`, `manifest.json.sig` and `embermesh-tools-<tag>.tar.gz`.
+2. Flasher repo, first time only: pin the keys in `src/config/keys.ts`.
 3. If the release changed em-web, run `node scripts/update-em-web.mjs <tag>` and commit the diff.
 4. Run `npm run lint && npm run typecheck && npm test && npm run build`.
-5. Push to `main` (or a `v*` tag): the `docker` workflow builds and pushes the image. Put its digest in
-   `deploy/stack.yml`, deploy.
-6. Open the site, check the badge says **Manifest signed**, and try a board on the bench.
+5. After the proxy's list cache expires (5 minutes), open the site, choose the release, check the badge
+   says **Manifest signed**, and try a board on the bench.

@@ -73,7 +73,7 @@ export function toUiBoard(b: BoardInfo): UiBoard | null {
     name: ui.name,
     maker: ui.maker,
     chip: b.chip,
-    status: "ok",
+    status: b.status === "untested" ? "untested" : "ok",
     via: viaLabel(b),
     idKind: b.chip === "ESP32-S3" ? "MAC" : b.chip === "nRF52840" ? "USB serial" : "Device ID",
     deviceId: "",

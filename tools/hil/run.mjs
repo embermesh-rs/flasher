@@ -290,17 +290,27 @@ try {
   }));
   const ctrl = new AbortController();
   process.on("SIGINT", () => ctrl.abort());
+  // Last printed percentage and last count per step name. A step name comes back in a later
+  // stage (a second DFU in one run reports "Sending firmware" again from the start), so a count
+  // that goes back, or a new total, starts the step afresh.
   const lastPct = new Map();
   const ctx = {
     signal: ctrl.signal,
     ui: user,
     log: (level, text) => log(`${level.toUpperCase()} ${text}`),
     progress: ({ step, done, total }) => {
+      const prev = lastPct.get(step);
+      const fresh = prev === undefined || done < prev.done || total !== prev.total;
       const pct = total === 0 ? 100 : Math.floor((done * 100) / total);
-      if (pct >= (lastPct.get(step) ?? -10) + 10 || done === total) {
-        lastPct.set(step, pct);
+      if (fresh || pct >= prev.pct + 10 || (done === total && prev.done !== total)) {
+        lastPct.set(step, { pct, done, total });
         log(`progress ${step} ${pct}%`);
+      } else {
+        lastPct.set(step, { ...prev, done });
       }
+    },
+    endStep: () => {
+      lastPct.clear();
     },
   };
   driver = nrf

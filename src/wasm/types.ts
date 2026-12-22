@@ -20,6 +20,11 @@ export interface BackupFile {
   addr: number;
   size: number;
 }
+/**
+ * How far a board has come, as em-web reports it: "released" is proven on hardware, "untested"
+ * ships but has not been proven on real hardware, "unreleased" is never shipped.
+ */
+export type BoardReleaseStatus = "released" | "untested" | "unreleased";
 export interface BoardInfo {
   name: string;
   alias: string;
@@ -29,6 +34,8 @@ export interface BoardInfo {
   data: Region[];
   ext: Region | null;
   backupFiles: BackupFile[];
+  /** Absent in an em-web that predates it: policy then falls back to HIDDEN_BOARDS. */
+  status?: BoardReleaseStatus;
 }
 export declare function boards(): BoardInfo[];
 
@@ -83,6 +90,18 @@ export declare function verifyOta(
   role: string,
   otaPubkey: Uint8Array,
 ): OtaInfo;
+export interface OtaInspect {
+  board: string;
+  role: string;
+  version: string;
+  bodyOffset: 160;
+  bodyLen: number;
+  /** SHA-256 of the app image after the header: 64 lowercase hex characters. */
+  sha256: string;
+  unsigned: boolean;
+}
+/** Structure, size, app prefix and hash like verifyOta, but no signature check (the device does that). */
+export declare function inspectOta(pkg: Uint8Array, board: string, role: string): OtaInspect;
 export declare function verifyManifest(
   pubkey: Uint8Array,
   manifest: Uint8Array,

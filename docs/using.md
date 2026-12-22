@@ -41,6 +41,35 @@ This is also what to do when the node runs other firmware that does not show thi
 
 ### nRF52840 (XIAO nRF52840, Heltec T1 and T096, LilyGo T-Echo, RAK3401)
 
+The Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1 and RAK WisMesh Tag work the
+same way. They appear in the list once an EmberMesh release that knows them is out.
+
+| Board                  | Bootloader drive          | Bluetooth update name |
+| ---------------------- | ------------------------- | --------------------- |
+| XIAO nRF52840          | `XIAO-BOOT`               | `XIAO_DFU`            |
+| Heltec T1              | `HeltecT1`                | `T1_DFU`              |
+| Heltec T096            | `HeltecT096`              | `T096_DFU`            |
+| LilyGo T-Echo          | `TECHOBOOT`               | `LGTE_DFU`            |
+| RAK3401                | `RAK3401` or `RAK4631`    | `3401_DFU`            |
+| RAK4631                | `RAK4631`                 | `4631_DFU`            |
+| Seeed T1000-E          | `T1000-E`                 | `T1KE_DFU`            |
+| SenseCAP Solar Node P1 | `SENSECAP` or `XIAO-BOOT` | `SCAP_DFU`            |
+| Heltec T114            | `HT-n5262`                | `T114_DFU`            |
+| Wio Tracker L1         | `TRACKER L1`              | `WTL1_DFU`            |
+| RAK WisMesh Tag        | `RAK4631`                 | `RTAG_DFU`            |
+
+Some boards share a bootloader, so the drive cannot say which one is attached: a XIAO and a Solar
+Node, a RAK4631 and a factory WisMesh Tag, and a Wio Tracker L1 and the unsupported L1 1W. The first
+confirmation of an action then has a **Check the board** line. Read it and make sure the board you
+picked is the one attached.
+
+**Seeed T1000-E.** It has no reset button. The page gets it into its bootloader over USB, from
+EmberMesh. The other way in, also from other firmware, is the button: press and hold the device
+button, then quickly connect the charging cable twice. The green LED stays solid, and the `T1000-E`
+drive appears after 10 to 15 seconds. It can take several tries. To force a restart (a unit stuck in
+its bootloader): unplug the cable, press and hold the button, then connect the cable again. It has a
+battery, so unplugging alone may not restart it.
+
 These boards have a bootloader that shows a USB drive. **Connect** asks for one thing: the node's
 port (the App port below). It reads only which USB device that is (EmberMesh app, maint tool, other
 firmware, or a bootloader), does not restart the node, and does not read the drive. Every action
@@ -49,12 +78,12 @@ then starts by restarting the node into its bootloader and reading the drive, to
 pickers); every other action also asks for the maint port (3 pickers). The pickers have different
 jobs:
 
-| Picker                                                | What to choose                                                                                                                                                                                                                                                                                                                     | Why                                                                                                                                                     |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| App port (Connect)                                    | The node's serial port (EmberMesh, or its bootloader).                                                                                                                                                                                                                                                                             | The page reads its USB ID. When an action starts, it sends the node a signal that restarts it into its bootloader.                                      |
-| Bootloader port                                       | The port of the bootloader, after the node restarted.                                                                                                                                                                                                                                                                              | The page sends firmware over this port.                                                                                                                 |
-| Drive (**Choose folder** or **Choose the two files**) | The UF2 drive that appeared: either its folder (the browser asks you to allow read access) or its two files `INFO_UF2.TXT` and `CURRENT.UF2`, chosen together. On Linux use the two files: Chrome refuses the drive folder there with "This folder contains system files", because Linux mounts drives under a path Chrome blocks. | The page reads the bootloader's name and the node's app from it, and checks it is the board you picked. It only reads; nothing is written to the drive. |
-| Maint port                                            | The port of the "EmberMesh maint tool".                                                                                                                                                                                                                                                                                            | To read or write data, the page puts a small tool called maint in place of the app for a minute. It then puts your app back.                            |
+| Picker                           | What to choose                                                                                                                                                                                                                       | Why                                                                                                                                                     |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| App port (Connect)               | The node's serial port (EmberMesh, or its bootloader).                                                                                                                                                                               | The page reads its USB ID. When an action starts, it sends the node a signal that restarts it into its bootloader.                                      |
+| Bootloader port                  | The port of the bootloader, after the node restarted.                                                                                                                                                                                | The page sends firmware over this port.                                                                                                                 |
+| Drive (**Choose the two files**) | The two files of the UF2 drive that appeared, `INFO_UF2.TXT` and `CURRENT.UF2`, selected together. Chrome won't open a drive's root as a folder ("This folder contains system files") on any system, so the page asks for the files. | The page reads the bootloader's name and the node's app from it, and checks it is the board you picked. It only reads; nothing is written to the drive. |
+| Maint port                       | The port of the "EmberMesh maint tool".                                                                                                                                                                                              | To read or write data, the page puts a small tool called maint in place of the app for a minute. It then puts your app back.                            |
 
 Chrome remembers ports you have chosen, so on later runs some pickers do not appear.
 
@@ -99,6 +128,18 @@ writes anything.
 
 A backup taken earlier in the same browser tab counts. Reloading the page loses it.
 
+**A new node.** When a backup would be required (and the node is not an nRF54L15), Install shows
+**This is a new node: install without a backup**. Tick it and the page skips the backup. It asks
+once, before it writes, and says plainly what is at risk: anything on the node now, including any
+identity, contacts and settings, will not be saved and may be lost. If the node has no firmware at
+all (blank), the box starts ticked and reads **This node has no firmware, so there's nothing to back
+up**; you still confirm. The box is only on Install: OTAFIX, Restore, Recover and Erase keep their
+own rules. The other checks stay: the node's device ID, Keep identity against a file that would
+overwrite the data, and the data-window refusals.
+
+If an install stops on a node with no app, the page says the board is waiting in its bootloader with
+no app, and to run Install again.
+
 How it installs:
 
 - ESP32-S3: the app goes into the first app slot and the boot slot is reset. Identity and contacts
@@ -118,6 +159,30 @@ again before it writes. The page still checks that the file fits your board and 
 would write over the node's identity and contacts while you chose to keep them. Back up first. The
 accepted file types: an EmberMesh or other ESP32-S3 image, a UF2 for nRF52840, Intel HEX for
 nRF54L15.
+
+## Untested boards
+
+Some boards in the list carry an **Untested** mark, in the picker and next to the board's name once
+you choose it. It means EmberMesh ships firmware for the board, but nobody has yet proven that
+firmware on real hardware. **Expect bugs**, and do not install it on a node you rely on. The mark is
+a word in an outlined badge, not just a colour, and the warning above the actions stays on screen
+while an untested board is chosen. Boards are listed with the tested ones first, then the untested
+ones. Searching for "untested" finds them all.
+
+**The acknowledgement.** To install a release on an untested board, tick **I understand this may
+have bugs.** on the Install tab. Until you do, **Install** does nothing: choosing it moves you to the
+box and says "Tick the box above to install". The page remembers the tick for that board, in this
+browser only. It then says "You acknowledged this for <board> on this browser", with a **Clear**
+button that forgets it. Nothing else is held back: **Back up** and **Restore** never ask, and
+updating a node that already runs EmberMesh on that board needs no tick either. You can still back
+up and restore the node as usual.
+
+**Tell us how it went.** We are looking for testers. After an install on an untested board the page
+asks you to report how it went, and a failed install offers **Report this failure**. Both open the
+hardware test report form on GitHub in a new tab, with only the board name and the release filled
+in. Describe what you did and what happened. Do not put keys, PINs or passwords in the report. The
+run log can show your node's ID (its MAC address, USB serial or device ID), its name and public
+key, and a GPS position, so remove all of those from the log before you paste it.
 
 ## Back up
 
@@ -185,7 +250,8 @@ On an nRF52840, restore writes the data (external flash, bonds, then `/lfs`) and
 back. With **Everything** that is the app saved in the backup, sent through the bootloader (DFU).
 With **Data only** it is the one already running, or, if the node has none, the one in the backup.
 If the node does not start, double-tap its reset button so the bootloader drive appears, then
-connect and restore.
+connect and restore. A T1000-E has no reset button: use its
+[button sequence](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401) instead.
 
 ### Restore onto another node (clone an identity)
 
@@ -277,7 +343,7 @@ Steps the page runs:
 5. Asks you to **double-press reset**: two presses within half a second (on the Heltec T1,
    double-click the power button). Until you do, the node shows nothing on USB. This is expected:
    the update erased the app, and with no app OTAFIX waits in Bluetooth update mode. It advertises
-   as `<BOARD>_DFU` (`T1_DFU`, `T096_DFU`, `3401_DFU`, `XIAO_DFU`, `LGTE_DFU`). The double-press brings the UF2
+   under its Bluetooth update name (the table under [nRF52840](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401)). The double-press brings the UF2
    drive and the bootloader port back. If the drive does not appear, the page offers the port
    chooser and then **Try again**.
 6. Asks you to choose the bootloader drive again. It must report the new version.
@@ -334,6 +400,26 @@ Dropping this file on the node's bootloader drive erases the node with no browse
 file name and your board before you copy it to a drive. Do not use it on a node you have not backed
 up.
 
+## Update a T-Deck over Bluetooth
+
+`update.html` ("Update over Bluetooth" in the header) sends a firmware `.ota` file to a T-Deck over
+Bluetooth, with no cable. It needs Chrome or Edge on a computer, or Chrome on Android; other browsers
+get a page that says so. It never touches a USB port.
+
+1. **Connect.** Choose the T-Deck in the browser's list. The first time, your computer or phone asks
+   for the T-Deck's Bluetooth PIN. Bluetooth updates need a PIN of your own: if the T-Deck still has
+   123456, or was paired while it did, the page tells you how to fix it (Settings, Bluetooth, PIN on the
+   T-Deck, then restart it and pair again).
+2. **Choose the file.** The page checks the file on your computer and asks the T-Deck about its header.
+   A file that is not signed with the T-Deck's key, or is not newer than the running version, is
+   marked, and the T-Deck will ask you to confirm on its own screen.
+3. **Upload.** Cancel is offered while the file is sent. Once the T-Deck is waiting for you, there is
+   no Cancel on the page: choose Discard on the T-Deck.
+4. **Status.** After a signed, newer image the T-Deck offers Restart now or Later. A lost connection
+   during the upload starts again from the beginning; nothing is installed.
+
+Add `?demo=1` to the URL (`update.html?demo=1`) for a simulated T-Deck. It cannot reach a real device.
+
 ## If you closed the page in the middle of a run
 
 When you load the page after a run did not finish, a red banner shows at the top: "A restore on
@@ -345,7 +431,7 @@ What to do:
 1. Plug the node in and choose **Connect**. The page reads what state it is in (an nRF52840 shows
    its USB port; the action's first dialog shows the rest).
 2. If it did not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840:
-   double-tap reset).
+   double-tap reset; on a T1000-E, hold its button and connect the cable twice).
 3. Use **Recover** (ESP32-S3) or **Restore** (nRF52840) with your backup file, or **Install** to put
    firmware back.
 
@@ -370,7 +456,8 @@ data lines. On an ESP32-S3, hold BOOT while you plug it in. On an nRF52840, doub
 bootloader drive appears.
 
 **Double-tap reset.** Press the reset button twice quickly, within half a second. The Heltec T1 uses
-a double-click of the power button. The bootloader drive appears. This is how you reach a board that
+a double-click of the power button. The T1000-E has no reset button: press and hold its button,
+then quickly connect the charging cable twice. The bootloader drive appears. This is how you reach a board that
 runs other firmware or does not start.
 
 **An nRF52840 with OTAFIX shows nothing on USB.** With no working app, OTAFIX waits in Bluetooth

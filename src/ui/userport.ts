@@ -79,14 +79,12 @@ export function portStep(purpose: string): PickStep {
 }
 
 /**
- * "Step 2 of 3: choose the bootloader port" (counted among `steps`), or just "Choose the
- * bootloader port" when the run does not count (or has one step) or the step is not one of its steps.
+ * "Step 2: choose the bootloader drive", where 2 counts the pickers this run has shown so far
+ * (a port the browser already granted is not asked again, so the steps are not a fixed list), or
+ * just "Choose the bootloader drive" when the run does not count (`n` is null).
  */
-export function stepTitle(step: PickStep, steps: readonly PickStep[] | null): string {
-  const at = steps === null ? -1 : steps.indexOf(step);
-  return steps === null || steps.length < 2 || at < 0
-    ? `Choose ${STEP_NOUN[step]}`
-    : `Step ${String(at + 1)} of ${String(steps.length)}: choose ${STEP_NOUN[step]}`;
+export function stepTitle(step: PickStep, n: number | null): string {
+  return n === null ? `Choose ${STEP_NOUN[step]}` : `Step ${String(n)}: choose ${STEP_NOUN[step]}`;
 }
 
 /** The orientation shown before the first pick: what will be asked, and that nothing is written. */
@@ -126,6 +124,11 @@ export function createUserPort(): UserPortUi {
   // One dialog at a time; later requests wait for the earlier one to close.
   let queue: Promise<unknown> = Promise.resolve();
   let steps: readonly PickStep[] | null = null;
+  // How many pickers this run has shown (counted only while the run counts: an nRF52 run).
+  let shown = 0;
+  const nextStep = (): number => ++shown;
+  // A run with a single possible choice (Connect) is not counted.
+  const counted = (n: number): number | null => (steps !== null && steps.length >= 2 ? n : null);
 
   function show<T>(title: string, build: Build<T>, onCancel: (api: Api<T>) => void): Promise<T> {
     const run = (): Promise<T> =>
@@ -188,6 +191,7 @@ export function createUserPort(): UserPortUi {
   return {
     setSteps(next) {
       steps = next;
+      shown = 0;
     },
 
     pickPort(req) {
@@ -196,12 +200,14 @@ export function createUserPort(): UserPortUi {
         return Promise.reject(new Error("pickPort needs at least one device filter"));
       }
       // Only an nRF52 run counts its steps; any other board keeps the plain title.
-      const step = steps === null ? null : portStep(req.purpose);
+      const step = portStep(req.purpose);
+      const n = nextStep();
       return show<SerialPort>(
-        step === null ? "Choose the node's port" : stepTitle(step, steps),
+        steps === null ? "Choose the node's port" : stepTitle(step, counted(n)),
         (api) => {
           api.body.append(...paragraphs(req.purpose));
-          if (steps !== null && step === steps[0]) api.body.append(pickStepList(steps));
+          if (steps !== null && n === 1)
+            api.body.append(pickStepList(steps.filter((x) => x >= step)));
           const choose = button("Choose port…", "btn primary");
           const cancel = button("Cancel");
           cancel.addEventListener("click", () => {
@@ -289,54 +295,44 @@ export function createUserPort(): UserPortUi {
     },
 
     pickDrive(req) {
+      const n = nextStep();
       return show<{ infoUf2: string; currentUf2: Uint8Array }>(
-        stepTitle(3, steps),
+        stepTitle(3, steps === null ? null : counted(n)),
         (api) => {
           api.body.append(...paragraphs(req.purpose));
-          // Chrome refuses folders where Linux mounts removable drives ("This folder contains
-          // system files"), so on Linux picking the two files is the way that works.
-          const linux = isLinux();
-          if (linux) {
-            api.body.append(
-              h(
-                "p",
-                {},
-                "On Linux, Chrome won't open the drive as a folder. Open the drive and choose its two files, INFO_UF2.TXT and CURRENT.UF2, together.",
-              ),
-            );
-          }
-          const folder = button("Choose folder…", linux ? "btn" : "btn primary");
-          const files = button("Choose the two files…", linux ? "btn primary" : "btn");
+          // The bootloader drive is always the root of a removable drive, and Chrome refuses a
+          // drive root as a folder ("This folder contains system files") on Windows, macOS and
+          // Linux. Picking its two files works everywhere, so that is the only way offered.
+          api.body.append(
+            h(
+              "p",
+              {},
+              "Select its two files, INFO_UF2.TXT and CURRENT.UF2, together (Ctrl-click or Cmd-click the second one).",
+            ),
+          );
+          const files = button("Choose the two files…", "btn primary");
           const cancel = button("Cancel");
           cancel.addEventListener("click", () => {
             cancelByRejecting(api);
           });
-          const pick = (mode: "folder" | "files", self: HTMLButtonElement): void => {
-            folder.disabled = true;
+          files.addEventListener("click", () => {
             files.disabled = true;
             api.setError("");
             // fsa.pickDrive() opens the picker synchronously (before its first await), so it
             // runs inside this click's user gesture. It also owns the size caps.
-            void pickDrive(mode).then(
+            void pickDrive("files").then(
               (got) => {
                 api.resolve(got);
               },
               (e: unknown) => {
-                folder.disabled = false;
                 files.disabled = false;
                 api.setError(driveMessage(e));
-                self.focus();
+                files.focus();
               },
             );
-          };
-          folder.addEventListener("click", () => {
-            pick("folder", folder);
           });
-          files.addEventListener("click", () => {
-            pick("files", files);
-          });
-          api.footer.append(cancel, linux ? folder : files, linux ? files : folder);
-          return linux ? files : folder;
+          api.footer.append(cancel, files);
+          return files;
         },
         cancelByRejecting,
       );
@@ -437,9 +433,7 @@ function driveMessage(e: unknown): string {
     return "That folder is not the bootloader drive: INFO_UF2.TXT or CURRENT.UF2 is missing.";
   }
   if (e instanceof DOMException) {
-    if (e.name === "AbortError") {
-      return "Nothing was chosen. If Chrome said the folder contains system files, use Choose the two files instead.";
-    }
+    if (e.name === "AbortError") return "Nothing was chosen. Choose again, or cancel.";
     if (e.name === "NotFoundError") {
       return "That folder is not the bootloader drive: INFO_UF2.TXT or CURRENT.UF2 is missing.";
     }
@@ -448,11 +442,4 @@ function driveMessage(e: unknown): string {
     }
   }
   return e instanceof Error ? e.message : "The drive could not be read.";
-}
-
-/** Whether the browser runs on Linux, where Chrome blocks folder access under the removable-media mounts. */
-function isLinux(): boolean {
-  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
-  const platform = nav.userAgentData?.platform ?? nav.platform;
-  return /linux/i.test(platform) && !/android/i.test(nav.userAgent);
 }

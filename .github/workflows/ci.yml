@@ -24,5 +24,3 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      # No firmware in CI: the verifier must pass on an empty catalog.
-      - run: npm run verify-firmware

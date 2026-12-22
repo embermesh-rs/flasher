@@ -17,7 +17,17 @@ export interface Session {
   current(board: string, deviceId: string | null): SessionBackup | null;
 }
 
-export type FlashRequest = { image: ImageSource; role: string | null; keepData: boolean };
+export type FlashRequest = {
+  image: ImageSource;
+  role: string | null;
+  keepData: boolean;
+  /**
+   * "This is a new node": install without the session backup requirement, after one confirm that
+   * says what is at risk. Honoured by flash only, and not on the nRF54L15 (its backup is always
+   * required). Everything else (device id, keep-data and data-window refusals) still applies.
+   */
+  skipBackup?: boolean;
+};
 /**
  * Hands a sealed backup file to the user. May resolve with the name the file was saved under when
  * the user changed it in the save dialog; nothing means the suggested name was kept.

@@ -14,6 +14,7 @@ export const envelopeHeader: (a: any) => [number, number, number, number];
 export const envelopeParse: (a: number, b: number) => [number, number, number];
 export const espReleaseLayout: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const espTableKind: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const inspectOta: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const maintCheckInfo: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const maintEncode: (a: any, b: any, c: number, d: number) => [number, number, number, number];
 export const maintReadArgs: (a: any, b: any, c: any) => [number, number, number, number];

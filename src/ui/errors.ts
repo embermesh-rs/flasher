@@ -1,9 +1,16 @@
 // Human messages for what a run, a connect or a file read can throw.
 import { BackupError } from "../backup/envelope";
 import { ManifestError } from "../catalog/manifest";
+import { ReleaseListError } from "../catalog/releases";
 import { DriverUnavailableError } from "../drivers";
 import { DeviceError, type DeviceState } from "../drivers/types";
-import { WAITING_IN_BOOTLOADER, bluetoothDfuText, doublePressText } from "../drivers/nrf52/hints";
+import {
+  WAITING_IN_BOOTLOADER,
+  bluetoothDfuText,
+  doublePressText,
+  lowerFirst,
+  nrfBoardHints,
+} from "../drivers/nrf52/hints";
 import { OpError } from "../ops/common";
 import { otafixResumable } from "../ops/otafix";
 import type { JournalEntry, JournalOp } from "../ops/session";
@@ -90,6 +97,34 @@ export function describeError(e: unknown, advise = false): Described {
     const hint = e.code === "E_DECRYPT" ? " Check the passphrase, or the file may be damaged." : "";
     return { kind: "failed", text: plain(`${e.message}${hint}`), code: e.code };
   }
+  if (e instanceof ReleaseListError) {
+    const text =
+      e.code === "E_RELEASES_FETCH"
+        ? "The list of releases could not be loaded. Check your connection and try again. You can still install a file from your computer."
+        : "The list of releases from this site was not understood. Try again later. You can still install a file from your computer.";
+    return { kind: "failed", text, code: e.code };
+  }
+  if (e instanceof ManifestError && (e.code === "E_TOOLS_FETCH" || e.code === "E_TOOLS_FORMAT")) {
+    const text =
+      e.code === "E_TOOLS_FETCH"
+        ? "The release's tools bundle could not be downloaded. Check your connection and try again."
+        : "The release's tools bundle is damaged or does not hold this file, so it was not used. Nothing was written to the node.";
+    return { kind: "failed", text, code: e.code };
+  }
+  if (e instanceof ManifestError && e.code === "E_RELEASE_TOO_OLD") {
+    return {
+      kind: "failed",
+      text: "This release is older than the oldest this site allows, so it was not used. Choose a newer release.",
+      code: e.code,
+    };
+  }
+  if (e instanceof ManifestError && e.code === "E_RELEASE_EXCLUDED") {
+    return {
+      kind: "failed",
+      text: "This release has been withdrawn, so it was not used. Choose another release.",
+      code: e.code,
+    };
+  }
   if (e instanceof FsaError || e instanceof ManifestError) {
     return { kind: "failed", text: plain(e.message), code: e.code };
   }
@@ -118,12 +153,16 @@ export function journalNotice(e: JournalEntry): { title: string; body: string } 
       body: `The page was closed or reloaded during the bootloader update on ${e.board}, at the step "${e.step}", after the new bootloader may have gone on. ${bluetoothDfuText(e.board)} ${doublePressText(e.board)} so its USB drive appears. Then choose Finish bootloader update below, press Connect, and start it on the Bootloader tab: it wipes the node, puts your data back and installs the app. A backup held in a tab is gone once the tab closes; if the node's data was already wiped, use Restore with the backup file you saved afterwards.`,
     };
   }
+  const nrfWayIn =
+    nrfBoardHints(e.board).reset === null
+      ? lowerFirst(doublePressText(e.board))
+      : "double-press reset quickly, two presses within half a second";
   // An nRF52 backup puts the app back through the bootloader: that step writes.
   const writes = e.op !== "backup" || e.step === "put app back";
   return {
     title: `Your last run (${what}) didn't finish`,
     body: writes
-      ? `This page was closed or reloaded during the ${what} on ${e.board}, at the step "${e.step}", after the node may have been changed. Plug the node in and choose Connect: the flasher reads what state it is in. If it does not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840: double-press reset quickly, two presses within half a second), then use Recover (ESP32-S3) or Restore (nRF52840) with your backup file, or Install to put firmware back. A backup held in a tab is gone once the tab closes, so keep your saved backup file.`
+      ? `This page was closed or reloaded during the ${what} on ${e.board}, at the step "${e.step}", after the node may have been changed. Plug the node in and choose Connect: the flasher reads what state it is in. If it does not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840: ${nrfWayIn}), then use Recover (ESP32-S3) or Restore (nRF52840) with your backup file, or Install to put firmware back. A backup held in a tab is gone once the tab closes, so keep your saved backup file.`
       : `This page was closed or reloaded during the ${what} on ${e.board}, at the step "${e.step}". A backup only reads the node, so nothing on it was changed. Connect and run it again.`,
   };
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DFU_TIMING,
   DFU_UPDATE_MODE_APP,
@@ -10,6 +10,7 @@ import {
   parseAck,
   slipDecode,
   slipEncode,
+  dfuDurationMs,
   type DfuTiming,
 } from "../../../src/drivers/nrf52/dfu";
 import { crc16 } from "../../../src/drivers/nrf52/dfupkg";
@@ -64,6 +65,19 @@ describe("framing against adafruit-nrfutil vectors", () => {
     expect(DFU_TIMING.pageEraseMs).toBe(89.7);
     expect(DFU_TIMING.pageWriteMs).toBeCloseTo(102.4, 6);
   });
+  it("paces data frames 60 ms apart and bounds each write at 5 s by default", () => {
+    expect(DFU_TIMING.frameGapMs).toBe(60);
+    expect(DFU_TIMING.writeTimeoutMs).toBe(5000);
+  });
+  it("estimates the duration: erase wait + frames x gap + page writes", () => {
+    // The OTAFIX package: 39168 bytes = 77 frames, 10 pages.
+    expect(dfuDurationMs(39_168)).toBeCloseTo(10 * 89.7 + 77 * 60 + 10 * 102.4, 6);
+    expect(dfuDurationMs(1)).toBeCloseTo(500 + 60 + 102.4, 6);
+    expect(dfuDurationMs(39_168, { frameGapMs: 0, pageWriteMs: 0, minEraseWaitMs: 0 })).toBeCloseTo(
+      10 * 89.7,
+      6,
+    );
+  });
 });
 
 // --- A fake bootloader ----------------------------------------------------------------------
@@ -81,6 +95,22 @@ interface Behaviour {
   failWriteAt?: { n: number; error: Error };
   /** Called after each frame. */
   onFrame?: (n: number) => void;
+  /**
+   * At this frame index the SLIP receiver overflows, as OTAFIX's does on more than 600 bytes
+   * without a frame end (hci_transport.c, HCI_SLIP_RX_OVERFLOW: it then receives into the 5-byte
+   * ack buffer). From then on every longer frame overflows again and is dropped without an ack,
+   * until a frame of at most 5 bytes arrives (RX_RDY re-registers the 600-byte buffer).
+   */
+  overflowAt?: number;
+  /**
+   * From this frame index on, write() never settles: the bootloader stopped taking USB data. Stock
+   * RAK 0.4.3 (Adafruit 0.4.x, TinyUSB 4e6aa0d): once its SLIP receiver falls back to the 5-byte
+   * ack buffer, tud_cdc_rx_cb stops reading, the 1 KiB CDC FIFO fills, the OUT endpoint is never
+   * re-armed, and the host's write/tcdrain blocks for good (bench, lab RAK3401, 2026-12-09).
+   */
+  stallWriteFrom?: number;
+  /** Answer the 4-byte revive frame with the current ack, as stock 0.4.3 was seen to do. */
+  ackRevive?: boolean;
 }
 
 interface Received {
@@ -94,6 +124,7 @@ class FakeBootloader {
   frames = 0;
   #expected = 1;
   #queue: number[] = [];
+  #deaf = false;
   #waiter: (() => void) | null = null;
   readonly #b: Behaviour;
 
@@ -124,9 +155,23 @@ class FakeBootloader {
     write: (data) => {
       const n = this.frames++;
       if (this.#b.failWriteAt?.n === n) return Promise.reject(this.#b.failWriteAt.error);
+      if (this.#b.stallWriteFrom !== undefined && n >= this.#b.stallWriteFrom) {
+        return new Promise<void>(() => undefined);
+      }
       this.#b.onFrame?.(n);
       if (this.#b.silentFrom !== undefined && n >= this.#b.silentFrom) return Promise.resolve();
       if (this.#b.dropFrame?.(n) === true) return Promise.resolve();
+      if (n === this.#b.overflowAt) this.#deaf = true;
+      if (this.#deaf) {
+        if (data[0] === 0xc0 && data[data.length - 1] === 0xc0 && data.length - 2 <= 5) {
+          this.#deaf = false;
+        }
+        return Promise.resolve();
+      }
+      if (this.#b.ackRevive === true && data.length === 6) {
+        this.#reply(this.#expected);
+        return Promise.resolve();
+      }
       const rx = this.#parse(data);
       if (rx === null) return Promise.resolve(); // corrupt: bootloader ignores it
       let ack = this.#expected;
@@ -189,6 +234,8 @@ const FAST: Partial<DfuTiming> = {
   pageWriteMs: 0,
   pageEraseMs: 0,
   minEraseWaitMs: 0,
+  frameGapMs: 0,
+  writeTimeoutMs: 200,
 };
 
 function pkg(size = 10_000): { bin: Uint8Array; dat: Uint8Array } {
@@ -266,7 +313,19 @@ describe("dfuSend", () => {
     const fake = new FakeBootloader({ dropAck: (n) => n === 4 });
     await dfuSend(fake.io, pkg(), makeCtx().ctx, FAST);
     expect(fake.accepted.length).toBe(23);
-    expect(fake.frames).toBe(24);
+    expect(fake.frames).toBe(24 + 1); // plus the 4-byte revive frame before the resend
+  });
+
+  it("revives a bootloader whose SLIP receiver overflowed before resending (OTAFIX deaf state)", async () => {
+    // Bench, lab RAK3401, OTAFIX 0.9.2: after 700 bytes without C0 the bootloader acked none of 4
+    // sends of the next data packet (1 s apart); one C0 00 00 00 00 C0 frame made it ack again.
+    const fake = new FakeBootloader({ overflowAt: 10 });
+    const p = pkg();
+    await dfuSend(fake.io, p, makeCtx().ctx, FAST);
+    expect(fake.accepted.length).toBe(2 + 20 + 1);
+    expect(Buffer.concat(fake.accepted.slice(2, -1).map((r) => r.payload.subarray(4)))).toEqual(
+      Buffer.from(p.bin),
+    );
   });
 
   it("retries after a refusal (ack for the same seq)", async () => {
@@ -280,7 +339,7 @@ describe("dfuSend", () => {
     const e = await failure(dfuSend(fake.io, pkg(), makeCtx().ctx, FAST));
     expect(e.code).toBe("DFU_NACK");
     expect(e.state).toBe("interrupted");
-    expect(fake.frames).toBe(3 + 4); // 3 good, then 1 + 3 retries
+    expect(fake.frames).toBe(3 + 4 + 3); // 3 good, then 1 + 3 retries, each retry after a revive frame
   });
 
   it("fails with DFU_TIMEOUT after the retries when the bootloader goes silent", async () => {
@@ -288,7 +347,124 @@ describe("dfuSend", () => {
     const e = await failure(dfuSend(fake.io, pkg(), makeCtx().ctx, FAST));
     expect(e.code).toBe("DFU_TIMEOUT");
     expect(e.state).toBe("interrupted");
-    expect(fake.frames).toBe(6 + 4);
+    expect(fake.frames).toBe(6 + 4 + 3); // each of the 3 retries follows a revive frame
+  });
+
+  it("names no reset press in the stall message of a board without a reset button", async () => {
+    const fake = new FakeBootloader({ stallWriteFrom: 12 });
+    const e = await failure(
+      dfuSend(fake.io, pkg(), makeCtx().ctx, FAST, {
+        restart: "Hold its button, then connect the cable",
+        enter: "Connect the cable twice",
+      }),
+    );
+    expect(e.code).toBe("DFU_TIMEOUT");
+    expect(e.message).toContain("no reset button");
+    expect(e.message).toContain("To restart it: hold its button, then connect the cable.");
+    expect(e.message).toContain("does not come back: connect the cable twice.");
+    expect(e.message).not.toContain("unplug it, plug it back in");
+    expect(e.message).not.toMatch(/double-press|press reset/i);
+  });
+
+  it(
+    "fails with DFU_TIMEOUT, not a hang, when the bootloader stops taking data mid-transfer (stock 0.4.3 CDC stall)",
+    { timeout: 3000 },
+    async () => {
+      const fake = new FakeBootloader({ stallWriteFrom: 12 });
+      const e = await failure(dfuSend(fake.io, pkg(), makeCtx().ctx, FAST));
+      expect(e.code).toBe("DFU_TIMEOUT");
+      expect(e.state).toBe("interrupted");
+      expect(e.message).toMatch(/USB stopped responding/);
+      expect(e.message).toMatch(/Double-press reset/);
+      expect(e.message).toMatch(/run this step again/);
+      expect(fake.frames).toBe(13); // no retry after a write that never completed
+    },
+  );
+
+  it("the default write bound applies when the timing leaves it out", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = new FakeBootloader({ stallWriteFrom: 0 });
+      const noBound: Partial<DfuTiming> = { ...FAST };
+      delete noBound.writeTimeoutMs;
+      const p = failure(dfuSend(fake.io, pkg(), makeCtx().ctx, noBound));
+      await vi.advanceTimersByTimeAsync(4900);
+      let settled = false;
+      void p.then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      const e = await p;
+      expect(e.code).toBe("DFU_TIMEOUT");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a write that stalls on START says a single reset may return to the app", async () => {
+    const fake = new FakeBootloader({ stallWriteFrom: 0 });
+    const e = await failure(dfuSend(fake.io, pkg(), makeCtx().ctx, FAST));
+    expect(e.code).toBe("DFU_TIMEOUT");
+    expect(e.state).toBe("interrupted"); // START may have reached the bootloader
+    expect(e.message).toMatch(/USB stopped responding/);
+    expect(e.message).toMatch(/press reset once to return to the app/);
+    expect(e.message).toMatch(/double-press reset/);
+  });
+
+  it("ignores a stalled write that fails after the bound (no unhandled rejection)", async () => {
+    let fail: ((e: Error) => void) | undefined;
+    const fake = new FakeBootloader();
+    const io: PortIO = {
+      read: (o) => fake.io.read(o),
+      write: (d) =>
+        fake.frames === 12
+          ? new Promise<void>((_, reject) => {
+              fake.frames++;
+              fail = reject;
+            })
+          : fake.io.write(d),
+    };
+    const e = await failure(dfuSend(io, pkg(), makeCtx().ctx, FAST));
+    expect(e.code).toBe("DFU_TIMEOUT");
+    fail?.(new Error("the device went away later"));
+    await new Promise((r) => setTimeout(r, 10));
+  });
+
+  it("drops a stale ack (the answer to the revive frame) instead of reading it as a refusal", async () => {
+    const fake = new FakeBootloader({ dropFrame: (n) => n === 3, ackRevive: true });
+    const { ctx, logs } = makeCtx();
+    await dfuSend(fake.io, pkg(512 * 6), ctx, FAST);
+    expect(logs.filter((l) => l.includes("refused"))).toEqual([]);
+    expect(logs.filter((l) => l.includes("resending"))).toHaveLength(1);
+    // 2 + 6 + 1 frames, plus one revive and one resend; no packet is sent a third time
+    expect(fake.frames).toBe(9 + 2);
+    expect(fake.accepted.length).toBe(9);
+  });
+
+  it("waits the frame gap before every data frame, not before START or INIT", async () => {
+    const times: number[] = [];
+    const fake = new FakeBootloader({ onFrame: () => times.push(Date.now()) });
+    const t0 = Date.now();
+    await dfuSend(fake.io, pkg(512 * 4), makeCtx().ctx, { ...FAST, frameGapMs: 25 });
+    // START and INIT go at once; each of the 4 data frames waits 25 ms; STOP goes at once.
+    expect((times[1] ?? 0) - t0).toBeLessThan(25);
+    for (let i = 2; i < 6; i++) {
+      expect((times[i] ?? 0) - (times[i - 1] ?? 0)).toBeGreaterThanOrEqual(24);
+    }
+    expect((times[6] ?? 0) - (times[5] ?? 0)).toBeLessThan(25);
+  });
+
+  it("keeps the gap on a resend, after the revive frame", async () => {
+    const times: { n: number; at: number }[] = [];
+    const fake = new FakeBootloader({
+      dropFrame: (n) => n === 3,
+      onFrame: (n) => times.push({ n, at: Date.now() }),
+    });
+    await dfuSend(fake.io, pkg(512 * 3), makeCtx().ctx, { ...FAST, frameGapMs: 25 });
+    // frames: 0 START, 1 INIT, 2 data0, 3 data1 (dropped), 4 revive, 5 data1 again, 6 data2, 7 STOP
+    const at = (n: number): number => times.find((x) => x.n === n)?.at ?? 0;
+    expect(at(5) - at(4)).toBeGreaterThanOrEqual(24);
+    expect(fake.accepted.length).toBe(2 + 3 + 1);
   });
 
   it("a silent bootloader at START is DFU_TIMEOUT with state interrupted", async () => {

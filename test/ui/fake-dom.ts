@@ -11,6 +11,8 @@ export class FakeElement {
   readonly listeners = new Map<string, Listener[]>();
   parent: FakeElement | null = null;
   disabled = false;
+  /** Just enough of CSSStyleDeclaration for the role tiles. */
+  readonly style = { setProperty: (): void => undefined };
   hidden = false;
   open = false;
   #text: string | null = null;
@@ -35,6 +37,9 @@ export class FakeElement {
   }
   setAttribute(name: string, value: string): void {
     this.attrs.set(name, value);
+  }
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
   }
   removeAttribute(name: string): void {
     this.attrs.delete(name);
@@ -76,6 +81,13 @@ export class FakeElement {
   all(): FakeElement[] {
     return this.children.flatMap((c) => (typeof c === "string" ? [] : [c, ...c.all()]));
   }
+  /** Only the form `[data-key="x"]`, which is all the panels use. */
+  querySelector(selector: string): FakeElement | null {
+    const key = /^\[data-key="([^"]+)"\]$/.exec(selector)?.[1];
+    return key === undefined
+      ? null
+      : (this.all().find((e) => e.attrs.get("data-key") === key) ?? null);
+  }
   querySelectorAll(): FakeElement[] {
     return [];
   }
@@ -90,6 +102,12 @@ export class FakeDocument {
   createElement(tag: string): FakeElement {
     return new FakeElement(tag.toUpperCase(), this);
   }
+  createElementNS(_ns: string, tag: string): FakeElement {
+    return new FakeElement(tag.toUpperCase(), this);
+  }
+  importNode(node: FakeElement): FakeElement {
+    return node;
+  }
   dialogs(): FakeElement[] {
     return this.body.children.filter((c): c is FakeElement => typeof c !== "string");
   }
@@ -100,6 +118,15 @@ export function installFakeDom(navigator: object): FakeDocument {
   const doc = new FakeDocument();
   vi.stubGlobal("document", doc);
   vi.stubGlobal("HTMLElement", FakeElement);
+  // svgIcon parses its markup with DOMParser; the fake has no icon children.
+  vi.stubGlobal(
+    "DOMParser",
+    class {
+      parseFromString(): { documentElement: { childNodes: never[] } } {
+        return { documentElement: { childNodes: [] } };
+      }
+    },
+  );
   vi.stubGlobal("navigator", navigator);
   return doc;
 }

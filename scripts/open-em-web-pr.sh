@@ -58,16 +58,21 @@ git switch --create "$branch"
 git add -- vendor/em-web
 git commit --quiet --message "chore(vendor): em-web from $TAG"
 
+# The checkout keeps no credentials, so the token goes to these git commands only.
+auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::add-mask::$auth"; fi
+git_auth() { git -c "http.https://github.com/.extraheader=$auth" "$@"; }
+
 lease="--force-with-lease=refs/heads/$branch:"
-if git fetch --quiet origin "refs/heads/$branch:refs/remotes/origin/$branch" 2> /dev/null; then
+if git_auth fetch --quiet origin "refs/heads/$branch:refs/remotes/origin/$branch" 2> /dev/null; then
   if [ "$(git rev-parse "origin/$branch:vendor/em-web")" = "$(git rev-parse HEAD:vendor/em-web)" ]; then
     echo "$branch already carries these files; not pushing again."
   else
-    git push "$lease$(git rev-parse "origin/$branch")" origin "HEAD:refs/heads/$branch"
+    git_auth push "$lease$(git rev-parse "origin/$branch")" origin "HEAD:refs/heads/$branch"
     echo "pushed=true" >> "$out"
   fi
 else
-  git push origin "HEAD:refs/heads/$branch"
+  git_auth push origin "HEAD:refs/heads/$branch"
   echo "pushed=true" >> "$out"
 fi
 echo "branch=$branch" >> "$out"

@@ -493,11 +493,18 @@ export async function syncRegion(
   return { written, sectors: len / SECTOR };
 }
 
-/** The refusal text for a maint image that will not write (xtask `write_disabled_error`). */
-export function writeDisabledText(wdtMs: number): string {
+/**
+ * The refusal text for a maint image that will not write (xtask `write_disabled_error`).
+ * `restart`: how to force a restart, for a board that unplugging may not restart.
+ */
+export function writeDisabledText(wdtMs: number, restart: string | null = null): string {
+  const cycle =
+    restart === null
+      ? "(unplug it and plug it back in)"
+      : `(${restart.charAt(0).toLowerCase()}${restart.slice(1)})`;
   return (
     `The maint tool refuses writes: a watchdog of ${String(wdtMs)} ms is already running and is ` +
-    "too short to cover a flash erase. Power-cycle the board (unplug it and plug it back in) so it " +
-    "starts without the watchdog; reads still work."
+    `too short to cover a flash erase. Power-cycle the board ${cycle} so it starts without the ` +
+    "watchdog; reads still work."
   );
 }

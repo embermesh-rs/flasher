@@ -47,6 +47,8 @@ export interface GetOptions extends WaitOptions {
 }
 
 const POLL_MS = 200;
+/** How long releasing a port waits on a write the device never took (see withPort). */
+const STUCK_RELEASE_MS = 2000;
 
 function err(
   code: SerialErrorCode,
@@ -276,8 +278,47 @@ function isDomError(e: unknown, name: string): boolean {
   return e instanceof Error && e.name === name;
 }
 
-/** Open a port, turning "held elsewhere" into a clear DeviceError. */
+/** How long, and how often, an open that reports "busy" is retried. */
+export interface BusyRetry {
+  /** Total time to keep retrying. 0 or absent: one attempt. */
+  ms?: number;
+  /** Pause between attempts. Default 250 ms. */
+  everyMs?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Open a port, turning "held elsewhere" into a clear DeviceError. With `retry.ms`, an open that
+ * fails with InvalidStateError or NetworkError (a stale handle of this page or the OS still
+ * letting go of the device after a re-enumeration) is tried again for that long; a stale open of
+ * this page is closed first.
+ */
 export async function openPort(
+  port: SerialPort,
+  options: SerialOptions,
+  state?: DeviceState,
+  retry: BusyRetry = {},
+): Promise<void> {
+  const until = Date.now() + (retry.ms ?? 0);
+  for (;;) {
+    try {
+      await openOnce(port, options, state);
+      return;
+    } catch (e) {
+      if (!(e instanceof DeviceError && e.code === "SERIAL_BUSY") || Date.now() >= until) throw e;
+      if (isDomError(e.cause, "InvalidStateError")) {
+        try {
+          await port.close();
+        } catch {
+          // Streams still locked or already gone; the next attempt reports what is left.
+        }
+      }
+      await sleep(retry.everyMs ?? 250, retry.signal, state);
+    }
+  }
+}
+
+async function openOnce(
   port: SerialPort,
   options: SerialOptions,
   state?: DeviceState,
@@ -375,6 +416,8 @@ export interface WithPortOptions {
   baudRate: number;
   signal?: AbortSignal;
   state?: DeviceState;
+  /** Retry an open that reports SERIAL_BUSY for this long (ms). Default: no retry. */
+  busyRetryMs?: number;
 }
 
 /**
@@ -386,10 +429,16 @@ export async function withPort<T>(
   o: WithPortOptions,
   fn: (io: PortIO) => Promise<T>,
 ): Promise<T> {
-  await openPort(port, { baudRate: o.baudRate }, o.state);
+  await openPort(port, { baudRate: o.baudRate }, o.state, {
+    ms: o.busyRetryMs ?? 0,
+    signal: o.signal,
+  });
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let writer: WritableStreamDefaultWriter<Uint8Array> | undefined;
   const link = { lost: false };
+  // Writes not yet taken by the device. One still pending at the end means the device stopped
+  // reading (fn gave up on it): then the port is released without waiting for it to drain.
+  let writing = 0;
   const onDisc = (): void => {
     link.lost = true;
   };
@@ -469,10 +518,13 @@ export async function withPort<T>(
         return res.value;
       },
       async write(data) {
+        writing++;
         try {
           await w.write(data);
         } catch (e) {
           throw err("SERIAL_LOST", "The device went away while writing.", o.state, e);
+        } finally {
+          writing--;
         }
       },
     };
@@ -481,19 +533,32 @@ export async function withPort<T>(
     result = { ok: false, error: e };
   }
 
+  const stuck = writing > 0;
+  // With a stuck write, abort() and close() may wait for data the device will never take (the
+  // abort waits for the write in flight; the OS close waits for the output to drain). Give each
+  // a short bound and move on; their late outcome is ignored.
+  const settle = async (p: Promise<unknown>): Promise<void> => {
+    if (!stuck) {
+      await p;
+      return;
+    }
+    p.catch(() => undefined);
+    await Promise.race([p, sleep(STUCK_RELEASE_MS)]);
+  };
   let closeError: unknown;
   try {
     // cancel() settles any pending read, so releaseLock() cannot be refused for a pending read.
     await reader?.cancel().catch(() => undefined);
     reader?.releaseLock();
-    await writer?.abort().catch(() => undefined);
+    // abort() discards queued data (Web Serial flushes the transmit buffer) and fails the write.
+    if (writer) await settle(writer.abort().catch(() => undefined));
     writer?.releaseLock();
   } catch (e) {
     closeError = e;
   }
   port.removeEventListener("disconnect", onDisc);
   try {
-    await port.close();
+    await settle(port.close());
   } catch (e) {
     // A vanished device cannot be closed cleanly; that is not worth reporting on top of a failure.
     if (!link.lost) closeError ??= e;

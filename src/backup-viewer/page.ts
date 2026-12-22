@@ -3,7 +3,7 @@
 // and no storage. The decrypted bytes are overwritten when you close the backup or leave.
 import { saveFile, FsaError } from "../transport/fsa";
 import { fill, h } from "../ui/dom";
-import { header } from "../ui/app";
+import { header } from "../ui/header";
 import { describeOpenError } from "./errors";
 import { normalizePassphrase } from "./passphrase";
 import { openBackupInWorker } from "./open-client";
@@ -230,7 +230,7 @@ export function mountBackupViewer(root: HTMLElement): void {
 
   fill(
     root,
-    header(null, "b", { href: "#/", text: "Back to the flasher" }),
+    header(null, "b", "backup"),
     h("main", { class: "band", id: "main" }, h("div", { class: "wrap" }, form, result)),
   );
 }

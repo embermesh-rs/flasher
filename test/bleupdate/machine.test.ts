@@ -1,0 +1,1028 @@
+// The state machine against a simulated T-Deck (src/bleupdate/sim.ts) in manual mode: the test
+// plays the device by pushing STATE and CHECK frames.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  BEGIN_TIMEOUT_MS,
+  CHECK_TIMEOUT_MS,
+  RESTART_WAIT_MS,
+  STALL_TIMEOUT_MS,
+  UpdateMachine,
+  type FileLike,
+  type Snapshot,
+} from "../../src/bleupdate/machine";
+import { F, SimDevice, simTransport, type SimInfo, type SimOptions } from "../../src/bleupdate/sim";
+import { TransportError } from "../../src/bleupdate/transport";
+import type { InspectOta } from "../../src/wasm/ota-inspect";
+
+const SHA = "a1b2c3d4".padEnd(64, "0");
+
+const inspect: InspectOta = (pkg, board, role) => ({
+  board,
+  role,
+  version: "v1.20.0.0",
+  bodyOffset: 160,
+  bodyLen: pkg.length - 160,
+  sha256: SHA,
+  unsigned: false,
+});
+
+function file(size: number): FileLike {
+  const bytes = Uint8Array.from({ length: size }, (_, i) => (i * 7 + 3) & 0xff);
+  return { size, arrayBuffer: () => Promise.resolve(bytes.buffer.slice(0)) };
+}
+
+/** Let queued microtasks (the sim's writes resolve one microtask later) run. */
+async function tick(): Promise<void> {
+  for (let i = 0; i < 400; i++) await Promise.resolve();
+}
+
+interface Rig {
+  dev: SimDevice;
+  m: UpdateMachine;
+  snaps: Snapshot[];
+}
+
+function rig(opts: SimOptions = {}, inspectFn: InspectOta = inspect): Rig {
+  const dev = new SimDevice(opts);
+  const m = new UpdateMachine({ transport: simTransport(dev), inspect: inspectFn });
+  const snaps: Snapshot[] = [];
+  m.subscribe((s) => snaps.push(s));
+  return { dev, m, snaps };
+}
+
+async function connect(r: Rig): Promise<void> {
+  await r.m.start();
+  await r.m.choose();
+  await tick();
+}
+
+/** Choose a file and answer CHECK as the T-Deck would. */
+async function checked(
+  r: Rig,
+  size = 1000,
+  check: { trust?: number; newer?: number; version?: string; reason?: number } = {},
+): Promise<void> {
+  const p = r.m.chooseFile(file(size));
+  await tick();
+  r.dev.pushCheck({ version: "v1.20.0.0", ...check });
+  await p;
+}
+
+async function begun(r: Rig, size = 1000, session = 1): Promise<void> {
+  await checked(r, size);
+  await r.m.upload();
+  await tick();
+  r.dev.push({ state: "receiving", mine: true, session, total: size });
+  await tick();
+}
+
+const withInfo = (info: Partial<SimInfo>): SimOptions => ({ info });
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("start and connect", () => {
+  it("has an unsupported state when the browser has no Web Bluetooth", async () => {
+    const m = new UpdateMachine({ transport: null, inspect });
+    await m.start();
+    expect(m.snapshot.phase).toBe("unsupported");
+  });
+
+  it("notes that Bluetooth is off, without blocking the chooser", async () => {
+    const dev = new SimDevice();
+    const m = new UpdateMachine({ transport: simTransport(dev, { on: false }), inspect });
+    await m.start();
+    expect(m.snapshot).toMatchObject({ phase: "idle", note: "bluetooth_off" });
+  });
+
+  it("stays idle, with no error, when the user closes the chooser", async () => {
+    const m = new UpdateMachine({ transport: simTransport(null), inspect });
+    await m.start();
+    await m.choose();
+    expect(m.snapshot).toMatchObject({ phase: "idle", note: null });
+  });
+
+  it("connects a healthy T-Deck: reads INFO, subscribes, then shows the facts", async () => {
+    const r = rig({ name: "T-Deck 4F2A" });
+    await connect(r);
+    expect(r.snaps.map((s) => s.phase)).toEqual(
+      expect.arrayContaining(["connecting", "pairing", "connected"]),
+    );
+    expect(r.m.snapshot).toMatchObject({ phase: "connected", deviceName: "T-Deck 4F2A" });
+    expect(r.m.snapshot.info?.board).toBe("lilygo-tdeck");
+    expect(r.dev.ops).toEqual([]); // nothing is written before the user picks a file
+  });
+
+  it("sanitises the device name", async () => {
+    const r = rig({ name: "T‮Deck\n<b>" + "x".repeat(80) });
+    await connect(r);
+    expect(r.m.snapshot.deviceName).not.toMatch(/[^\x20-\x7e]/);
+    expect(r.m.snapshot.deviceName.length).toBeLessThanOrEqual(40);
+  });
+
+  it("a device without the OTA service is 'not a T-Deck', and is disconnected", async () => {
+    const r = rig({ name: "Headphones", noService: true });
+    await connect(r);
+    expect(r.m.snapshot).toMatchObject({
+      phase: "wrong_device",
+      wrong: { kind: "no_service", detail: "Headphones" },
+    });
+  });
+
+  it("another EmberMesh board is refused and the link is closed", async () => {
+    const r = rig(withInfo({ board: "xiao-esp32s3" }));
+    await connect(r);
+    expect(r.m.snapshot).toMatchObject({
+      phase: "wrong_device",
+      wrong: { kind: "board", detail: "xiao-esp32s3" },
+    });
+    expect(r.dev.link?.closed).toBe(true);
+  });
+
+  it("another protocol version is not guessed at", async () => {
+    const r = rig();
+    const read = r.dev.link;
+    expect(read).toBeNull();
+    const dev = r.dev;
+    // A frame with proto 2.
+    dev.info = { ...dev.info };
+    const orig = dev.connect.bind(dev);
+    dev.connect = async () => {
+      const link = await orig();
+      link.readInfo = () => Promise.resolve(Uint8Array.of(2, ...new Array<number>(99).fill(0)));
+      return link;
+    };
+    await connect(r);
+    expect(r.m.snapshot).toMatchObject({
+      phase: "wrong_device",
+      wrong: { kind: "proto", detail: "2" },
+    });
+  });
+
+  it("a failed INFO read (pairing refused) goes back to idle with a pairing note", async () => {
+    const r = rig();
+    r.dev.readInfoError = new TransportError("failed", "auth");
+    await connect(r);
+    expect(r.m.snapshot).toMatchObject({ phase: "idle", note: "pair_failed" });
+  });
+
+  it("a connect failure goes back to idle with a note", async () => {
+    const r = rig();
+    r.dev.connectError = new TransportError("failed", "no");
+    await connect(r);
+    expect(r.m.snapshot).toMatchObject({ phase: "idle", note: "connect_failed" });
+  });
+});
+
+describe("refusals from INFO (the page does not decide trust, it shows why)", () => {
+  it.each([
+    ["pin_default", { flags: F.pinDefault | F.accepting, refuse: 13, flags2: 0 }],
+    ["pin_restart", { flags: F.pinRestart | F.bonded | F.accepting, refuse: 20 }],
+    ["not_trusted", { flags: F.accepting, refuse: 19, flags2: 1 }],
+    ["not_bonded", { flags: F.accepting, refuse: 15, flags2: 0 }],
+    ["locked", { flags: F.bonded | F.bleLocked, refuse: 14 }],
+    ["busy", { flags: F.bonded | F.busy, refuse: 8 }],
+  ])("%s keeps the user out of the file step", async (reason, info) => {
+    const r = rig(withInfo(info));
+    await connect(r);
+    expect(r.m.snapshot).toMatchObject({ phase: "blocked", blocked: reason });
+    // Choosing a file does nothing.
+    await r.m.chooseFile(file(1000));
+    expect(r.dev.ops).toEqual([]);
+    expect(r.m.snapshot.phase).toBe("blocked");
+  });
+
+  it("uses the flags when refuse is 0 but the flags say the PIN is the default", async () => {
+    const r = rig(withInfo({ flags: F.pinDefault | F.bonded | F.accepting, refuse: 0 }));
+    await connect(r);
+    expect(r.m.snapshot.blocked).toBe("pin_default");
+  });
+
+  it("separates 'pair again' (stored bond, not trusted) from 'not paired' by flags2", async () => {
+    const a = rig(withInfo({ flags: F.accepting, refuse: 0, flags2: 1 }));
+    await connect(a);
+    expect(a.m.snapshot.blocked).toBe("not_trusted");
+    const b = rig(withInfo({ flags: F.accepting, refuse: 0, flags2: 0 }));
+    await connect(b);
+    expect(b.m.snapshot.blocked).toBe("not_bonded");
+  });
+
+  it("Check again re-reads INFO and continues once the cause is fixed", async () => {
+    const r = rig(withInfo({ flags: F.pinDefault | F.accepting, refuse: 13, flags2: 0 }));
+    await connect(r);
+    expect(r.m.snapshot.phase).toBe("blocked");
+    r.dev.info = { ...r.dev.info, flags: F.bonded | F.accepting | F.hasKey, refuse: 0, flags2: 1 };
+    await r.m.recheck();
+    expect(r.m.snapshot).toMatchObject({ phase: "connected", blocked: null });
+  });
+});
+
+describe("choosing a file and CHECK", () => {
+  it("sends the whole header from offset 0, then CHECK with the file length", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r, 5000);
+    const ops = r.dev.ops;
+    const puts = ops.flatMap((o) => (o.op === "header_put" ? [o] : []));
+    expect(puts[0]).toMatchObject({ offset: 0 });
+    expect(puts.reduce((n, o) => n + o.data.length, 0)).toBe(160);
+    expect(ops.at(-1)).toEqual({ op: "check", fileLen: 5000 });
+    expect(r.m.snapshot.file).toMatchObject({
+      kind: "ready",
+      size: 5000,
+      downgrade: false,
+      needsConfirm: false,
+    });
+  });
+
+  it("splits the header to fit a 23-byte MTU", async () => {
+    const r = rig(withInfo({ attMtu: 23, maxChunk: 16 }));
+    await connect(r);
+    await checked(r);
+    const puts = r.dev.ops.flatMap((o) => (o.op === "header_put" ? [o] : []));
+    expect(puts.length).toBe(9);
+    expect(Math.max(...puts.map((p) => p.data.length))).toBeLessThanOrEqual(18);
+  });
+
+  it.each([
+    ["signed and newer", { trust: 0, newer: 1 }, false, false],
+    ["unsigned and newer", { trust: 2, newer: 1 }, false, true],
+    ["foreign key", { trust: 1, newer: 1 }, false, true],
+    ["signed but the same version", { trust: 0, newer: 0 }, true, true],
+    ["signed but older", { trust: 0, newer: 0xff }, true, true],
+    ["unknown version counts as not newer", { trust: 0, newer: 0x80 }, true, true],
+  ])("%s", async (_name, check, downgrade, needsConfirm) => {
+    const r = rig();
+    await connect(r);
+    await checked(r, 1000, check);
+    expect(r.m.snapshot.file).toMatchObject({ kind: "ready", downgrade, needsConfirm });
+  });
+
+  it("shows a CHECK refusal as a file error and keeps the connection", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r, 1000, { reason: 2 });
+    expect(r.m.snapshot).toMatchObject({
+      phase: "connected",
+      file: { kind: "refused", reason: "board" },
+    });
+  });
+
+  it("a CHECK that says pin_default sends the user to the PIN card", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r, 1000, { reason: 13 });
+    expect(r.m.snapshot).toMatchObject({ phase: "blocked", blocked: "pin_default" });
+  });
+
+  it("rejects a bad file locally, before writing anything", async () => {
+    const codes: [string, string][] = [
+      ["E_OTA_MAGIC", "not_ota"],
+      ["E_OTA_HASH", "damaged"],
+      ["E_OTA_LENGTH", "damaged"],
+      ["E_OTA_TOO_LARGE", "too_large"],
+      ["E_OTA_BOARD", "wrong_board"],
+      ["E_OTA_ROLE", "wrong_role"],
+      ["E_OTA_UNAVAILABLE", "unavailable"],
+      ["E_SOMETHING_NEW", "not_ota"],
+    ];
+    for (const [code, problem] of codes) {
+      const r = rig({}, () => {
+        throw Object.assign(new Error(code), { code });
+      });
+      await connect(r);
+      await r.m.chooseFile(file(1000));
+      expect(r.m.snapshot.file).toEqual({ kind: "bad", problem });
+      expect(r.dev.ops).toEqual([]);
+    }
+  });
+
+  it("rejects a file that is too short or larger than slot_max without reading it", async () => {
+    const r = rig(withInfo({ slotMax: 5000 }));
+    await connect(r);
+    await r.m.chooseFile(file(100));
+    expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "not_ota" });
+    await r.m.chooseFile(file(5001));
+    expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "too_large" });
+    expect(r.dev.ops).toEqual([]);
+  });
+
+  it("rejects a file whose header length disagrees with its size", async () => {
+    const r = rig({}, (pkg, board, role) => ({ ...inspect(pkg, board, role), bodyLen: 5 }));
+    await connect(r);
+    await r.m.chooseFile(file(1000));
+    expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "damaged" });
+  });
+
+  it("never sends two CHECKs within a second", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r, 1000);
+    await r.m.chooseFile(null);
+    const sentAt = Date.now();
+    const p = r.m.chooseFile(file(2000));
+    await tick();
+    expect(r.dev.ops.filter((o) => o.op === "check")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    await tick();
+    expect(r.dev.ops.filter((o) => o.op === "check")).toHaveLength(2);
+    expect(Date.now() - sentAt).toBeGreaterThanOrEqual(1000);
+    r.dev.pushCheck({ version: "v1.20.0.0" });
+    await p;
+    expect(r.m.snapshot.file.kind).toBe("ready");
+  });
+
+  it("a refused CHECK write re-reads INFO and shows the blocker", async () => {
+    const r = rig();
+    await connect(r);
+    r.dev.ctrlError = new TransportError("failed", "ATT 0x84");
+    r.dev.info = { ...r.dev.info, refuse: 13, flags: F.pinDefault | F.accepting, flags2: 0 };
+    await r.m.chooseFile(file(1000));
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "blocked", blocked: "pin_default" });
+  });
+
+  it("a refused CHECK write with no blocker is retried once after a second", async () => {
+    const r = rig();
+    await connect(r);
+    r.dev.ctrlError = new TransportError("failed", "ATT 0x84");
+    const p = r.m.chooseFile(file(1000));
+    await tick();
+    r.dev.ctrlError = null;
+    await vi.advanceTimersByTimeAsync(1001);
+    await tick();
+    r.dev.pushCheck({ version: "v1.20.0.0" });
+    await p;
+    expect(r.m.snapshot.file.kind).toBe("ready");
+    expect(r.dev.ops.filter((o) => o.op === "check")).toHaveLength(1);
+  });
+
+  it("a CHECK write that keeps failing ends as 'did not answer', after one retry", async () => {
+    const r = rig();
+    await connect(r);
+    r.dev.ctrlError = new TransportError("failed", "ATT 0x84");
+    const p = r.m.chooseFile(file(1000));
+    await tick();
+    await vi.advanceTimersByTimeAsync(1001);
+    await p;
+    expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "no_answer" });
+  });
+
+  it("gives up if the T-Deck never answers CHECK", async () => {
+    const r = rig();
+    await connect(r);
+    const p = r.m.chooseFile(file(1000));
+    await tick();
+    await vi.advanceTimersByTimeAsync(CHECK_TIMEOUT_MS + 1);
+    await p;
+    expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "no_answer" });
+  });
+
+  it("does nothing before a T-Deck is connected", async () => {
+    const r = rig();
+    await r.m.chooseFile(file(1000));
+    expect(r.m.snapshot.file.kind).toBe("none");
+  });
+});
+
+describe("upload: header, BEGIN, credit-paced DATA", () => {
+  it("writes the header and BEGIN, and no DATA until the T-Deck says receiving", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r, 3000);
+    r.dev.ops.length = 0;
+    await r.m.upload();
+    await tick();
+    expect(r.dev.ops.at(-1)).toEqual({ op: "begin", fileLen: 3000 });
+    expect(r.dev.ops[0]).toMatchObject({ op: "header_put", offset: 0 });
+    expect(r.dev.data).toEqual([]);
+    expect(r.m.snapshot.phase).toBe("uploading");
+    r.dev.push({ state: "checking", mine: true, session: 1, total: 3000 });
+    await tick();
+    expect(r.dev.data).toEqual([]);
+    r.dev.push({ state: "receiving", mine: true, session: 1, total: 3000 });
+    await tick();
+    expect(r.dev.data.length).toBeGreaterThan(0);
+  });
+
+  it("never has more than `window` bytes unacknowledged, and sends every byte once, in order", async () => {
+    const SIZE = 30_000;
+    const r = rig(withInfo({ window: 8192, maxChunk: 240 }));
+    await connect(r);
+    await begun(r, SIZE);
+    let acked = 0;
+    for (let guard = 0; guard < 200; guard++) {
+      const sent = r.dev.data.reduce((n, d) => n + d.length, 0);
+      expect(sent - acked).toBeLessThanOrEqual(8192);
+      if (acked >= SIZE) break;
+      // The T-Deck flashes 2 KiB out of its ring and acknowledges it.
+      acked = Math.min(sent, acked + 2048, SIZE);
+      r.dev.push({ state: "receiving", mine: true, session: 1, acked, total: SIZE });
+      await tick();
+    }
+    let at = 0;
+    for (const d of r.dev.data) {
+      expect(d.offset).toBe(at);
+      expect(d.length).toBeLessThanOrEqual(240);
+      at += d.length;
+    }
+    expect(at).toBe(SIZE);
+    expect(r.m.snapshot.progress).toMatchObject({ acked: SIZE, percent: 100 });
+  });
+
+  it("uses the per-link window: 768 bytes at MTU 23, full 16-byte chunks except the last", async () => {
+    const SIZE = 5000;
+    const r = rig(withInfo({ attMtu: 23, maxChunk: 16, window: 768 }));
+    await connect(r);
+    await begun(r, SIZE);
+    let acked = 0;
+    for (let guard = 0; guard < 2000 && acked < SIZE; guard++) {
+      const sent = r.dev.data.reduce((n, d) => n + d.length, 0);
+      expect(sent - acked).toBeLessThanOrEqual(768);
+      acked = Math.min(sent, acked + 256, SIZE);
+      r.dev.push({ state: "receiving", mine: true, session: 1, acked, total: SIZE });
+      await tick();
+    }
+    const sizes = r.dev.data.map((d) => d.length);
+    expect(sizes.slice(0, -1).every((n) => n === 16)).toBe(true);
+    expect(sizes.reduce((a, b) => a + b, 0)).toBe(SIZE);
+  });
+
+  it("re-sends the same header bytes between CHECK and BEGIN", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r, 3000);
+    const headerOf = (from: number): string =>
+      r.dev.ops
+        .slice(from)
+        .flatMap((o) => (o.op === "header_put" ? [...o.data] : []))
+        .join(",");
+    const checkAt = r.dev.ops.findIndex((o) => o.op === "check");
+    const first = headerOf(0);
+    await r.m.upload();
+    await tick();
+    expect(headerOf(checkAt + 1)).toBe(first);
+  });
+
+  it("stops at the window when the T-Deck acknowledges nothing", async () => {
+    const r = rig(withInfo({ window: 8192, maxChunk: 240 }));
+    await connect(r);
+    await begun(r, 50_000);
+    await tick();
+    const sent = r.dev.data.reduce((n, d) => n + d.length, 0);
+    expect(sent).toBeLessThanOrEqual(8192);
+    expect(sent).toBeGreaterThan(8192 - 240);
+    await tick();
+    expect(r.dev.data.reduce((n, d) => n + d.length, 0)).toBe(sent);
+  });
+
+  it("uses the T-Deck's own max_chunk", async () => {
+    const r = rig(withInfo({ attMtu: 23, maxChunk: 16 }));
+    await connect(r);
+    await begun(r, 500);
+    expect(Math.max(...r.dev.data.map((d) => d.length))).toBe(16);
+  });
+
+  it("ignores a receiving STATE left over from the previous session", async () => {
+    const r = rig();
+    r.dev.statusFrame = Uint8Array.from([
+      1, 6, 9, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0,
+    ]); // failed, mine, session 5
+    await connect(r);
+    await checked(r, 2000);
+    await r.m.upload();
+    await tick();
+    // Old news with the old session id: not our answer.
+    r.dev.push({ state: "failed", reason: 6, mine: true, session: 5, total: 2000 });
+    await tick();
+    expect(r.m.snapshot.phase).toBe("uploading");
+    r.dev.push({ state: "receiving", mine: true, session: 6, total: 2000 });
+    await tick();
+    expect(r.m.snapshot.phase).toBe("uploading");
+    expect(r.dev.data.length).toBeGreaterThan(0);
+  });
+
+  it("ignores a STATE for a different session while uploading", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 2000, 3);
+    r.dev.push({ state: "failed", reason: 6, mine: true, session: 99 });
+    await tick();
+    expect(r.m.snapshot.phase).toBe("uploading");
+  });
+
+  it("does not upload without a checked file", async () => {
+    const r = rig();
+    await connect(r);
+    await r.m.upload();
+    expect(r.dev.ops).toEqual([]);
+    expect(r.m.snapshot.phase).toBe("connected");
+  });
+
+  it("fails if the T-Deck never answers BEGIN", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    await r.m.upload();
+    await vi.advanceTimersByTimeAsync(BEGIN_TIMEOUT_MS + 1);
+    expect(r.m.snapshot).toMatchObject({
+      phase: "failed",
+      failure: { kind: "local", local: "no_answer" },
+    });
+  });
+
+  it("fails if STATE stops arriving while receiving", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r);
+    await vi.advanceTimersByTimeAsync(STALL_TIMEOUT_MS + 1);
+    expect(r.m.snapshot).toMatchObject({
+      phase: "failed",
+      failure: { kind: "local", local: "stalled" },
+    });
+  });
+
+  it("a CTRL write that fails (not a disconnect) fails the upload without claiming an install", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    r.dev.ctrlError = new TransportError("failed", "ATT 0x84");
+    await r.m.upload();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "failed",
+      failure: { kind: "local", local: "write_failed" },
+    });
+  });
+});
+
+describe("refusals at BEGIN", () => {
+  it.each([
+    ["pin_default", 13],
+    ["pin_restart", 20],
+    ["not_trusted", 19],
+    ["not_bonded", 15],
+    ["locked", 14],
+  ])("%s goes to the card that says how to fix it", async (reason, code) => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    await r.m.upload();
+    await tick();
+    r.dev.push({ state: "failed", reason: code, mine: true, refused: true });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "blocked", blocked: reason });
+    expect(r.dev.data).toEqual([]);
+  });
+
+  it("a refusal from the T-Deck is mine and refused, with the real reason", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    await r.m.upload();
+    await tick();
+    r.dev.push({ state: "idle", reason: 19, mine: true, refused: true });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "blocked", blocked: "not_trusted" });
+    expect(r.dev.data).toEqual([]);
+  });
+
+  it("busy is a failure with its own text, and no DATA is sent", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    await r.m.upload();
+    await tick();
+    r.dev.push({ state: "failed", reason: 8, mine: true, refused: true });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "failed",
+      failure: { kind: "reason", reason: "busy" },
+    });
+    expect(r.dev.data).toEqual([]);
+  });
+
+  it("a redacted refusal (reason 0) is explained by re-reading INFO", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    await r.m.upload();
+    await tick();
+    r.dev.info = { ...r.dev.info, refuse: 14, flags: F.bonded | F.bleLocked };
+    r.dev.push({ state: "failed", reason: 0, mine: false, refused: true });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "blocked", blocked: "locked" });
+  });
+
+  it("a redacted refusal with no other explanation says 'failed' and nothing more", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    await r.m.upload();
+    await tick();
+    r.dev.push({ state: "failed", reason: 0, mine: false, refused: true });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "failed",
+      failure: { kind: "reason", reason: "other" },
+    });
+  });
+
+  it("a failure reported mid-upload ends the upload and stops DATA", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 50_000);
+    const before = r.dev.data.length;
+    r.dev.push({ state: "failed", reason: 7, mine: true, session: 1, acked: 100, total: 50_000 });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "failed",
+      failure: { kind: "reason", reason: "flash" },
+    });
+    r.dev.push({ state: "receiving", mine: true, session: 1, acked: 8000, total: 50_000 });
+    await tick();
+    expect(r.dev.data.length).toBe(before);
+  });
+});
+
+describe("redacted STATE", () => {
+  it("is not shown as progress, and does not start or advance an upload", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r, 4000);
+    await r.m.upload();
+    await tick();
+    // Someone else's upload: only state and busy are real.
+    r.dev.push({ state: "receiving", busy: true });
+    await tick();
+    expect(r.m.snapshot.progress).toMatchObject({ acked: 0, percent: 0 });
+    expect(r.dev.data).toEqual([]);
+    expect(r.m.snapshot.phase).toBe("uploading");
+  });
+
+  it("while our upload runs, a redacted STATE is an unexplained loss, not 0%", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 40_000);
+    r.dev.push({ state: "receiving", mine: true, session: 1, acked: 4096, total: 40_000 });
+    await tick();
+    expect(r.m.snapshot.progress?.percent).toBe(10);
+    r.dev.push({ state: "idle", busy: false });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "failed",
+      failure: { kind: "local", local: "lost_session" },
+    });
+  });
+
+  it("is ignored when idle on the connect screen", async () => {
+    const r = rig();
+    await connect(r);
+    r.dev.push({ state: "receiving", busy: true });
+    await tick();
+    expect(r.m.snapshot.phase).toBe("connected");
+  });
+
+  it("garbage in the redacted fields (the parser zeroes them) cannot move progress", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 40_000);
+    // mine is unset but session, acked and total carry values: they must not be believed.
+    r.dev.push({ state: "receiving", mine: false, session: 1, acked: 39_000, total: 40_000 });
+    await tick();
+    expect(r.m.snapshot.progress?.acked ?? 0).toBe(0);
+  });
+});
+
+describe("await_decision", () => {
+  async function toDecision(r: Rig, left = 120): Promise<void> {
+    await begun(r, 1000);
+    r.dev.push({ state: "verifying", mine: true, session: 1, acked: 1000, total: 1000 });
+    await tick();
+    r.dev.push({
+      state: "await_decision",
+      mine: true,
+      custom: true,
+      session: 1,
+      acked: 1000,
+      total: 1000,
+      left,
+    });
+    await tick();
+  }
+
+  it("has no Cancel: canCancel is false and cancel() sends nothing", async () => {
+    const r = rig();
+    await connect(r);
+    await toDecision(r);
+    expect(r.m.snapshot).toMatchObject({
+      phase: "await_decision",
+      canCancel: false,
+      custom: true,
+      leftS: 120,
+    });
+    const writes = r.dev.ops.length;
+    await r.m.cancel();
+    await tick();
+    expect(r.dev.ops.length).toBe(writes);
+    expect(r.dev.ops.some((o) => o.op === "cancel")).toBe(false);
+    expect(r.m.snapshot.phase).toBe("await_decision");
+  });
+
+  it("does offer Cancel while receiving and verifying", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    expect(r.m.snapshot.canCancel).toBe(true);
+    r.dev.push({ state: "verifying", mine: true, session: 1, acked: 1000, total: 1000 });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "verifying", canCancel: true });
+  });
+
+  it("counts down locally and announces only at 30 s and 10 s", async () => {
+    const r = rig();
+    await connect(r);
+    await toDecision(r, 35);
+    const announced: (number | null)[] = [];
+    r.m.subscribe((s) => {
+      if (announced.at(-1) !== s.announcedLeftS) announced.push(s.announcedLeftS);
+    });
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(announced).toEqual([null, 30, 10]);
+    expect(r.m.snapshot.leftS).toBe(0);
+  });
+
+  it("re-syncs the countdown from the T-Deck", async () => {
+    const r = rig();
+    await connect(r);
+    await toDecision(r, 100);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(r.m.snapshot.leftS).toBe(97);
+    r.dev.push({ state: "await_decision", mine: true, custom: true, session: 1, left: 90 });
+    await tick();
+    expect(r.m.snapshot.leftS).toBe(90);
+  });
+
+  it("declined and timed out are shown as the T-Deck's reasons", async () => {
+    const a = rig();
+    await connect(a);
+    await toDecision(a);
+    a.dev.push({ state: "failed", reason: 11, mine: true, session: 1 });
+    await tick();
+    expect(a.m.snapshot).toMatchObject({
+      phase: "failed",
+      failure: { kind: "reason", reason: "declined" },
+    });
+    const b = rig();
+    await connect(b);
+    await toDecision(b);
+    b.dev.push({ state: "failed", reason: 10, mine: true, session: 1 });
+    await tick();
+    expect(b.m.snapshot.failure).toEqual({ kind: "reason", reason: "timeout" });
+  });
+
+  it("a page that reconnects sees its own staged image and countdown", async () => {
+    const r = rig();
+    r.dev.push({
+      state: "await_decision",
+      mine: true,
+      custom: true,
+      session: 4,
+      acked: 900,
+      total: 900,
+      left: 77,
+    });
+    await connect(r);
+    expect(r.m.snapshot).toMatchObject({
+      phase: "await_decision",
+      custom: true,
+      leftS: 77,
+      canCancel: false,
+    });
+  });
+});
+
+describe("cancel", () => {
+  it("sends CANCEL for the session and stops DATA at once", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 50_000, 7);
+    const before = r.dev.data.length;
+    await r.m.cancel();
+    await tick();
+    expect(r.dev.ops.at(-1)).toEqual({ op: "cancel", session: 7 });
+    r.dev.push({ state: "receiving", mine: true, session: 7, acked: 8000, total: 50_000 });
+    await tick();
+    expect(r.dev.data.length).toBe(before);
+    r.dev.push({ state: "failed", reason: 9, mine: true, session: 7 });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "failed",
+      failure: { kind: "reason", reason: "cancelled" },
+    });
+  });
+
+  it("is not offered before the T-Deck has named the session", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    await r.m.upload();
+    await tick();
+    expect(r.m.snapshot.canCancel).toBe(false);
+    await r.m.cancel();
+    expect(r.dev.ops.some((o) => o.op === "cancel")).toBe(false);
+  });
+
+  it("when the T-Deck refuses a CANCEL the upload carries on", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 50_000);
+    r.dev.ctrlError = new TransportError("failed", "ATT 0x84");
+    await r.m.cancel();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "uploading", cancelFailed: true, canCancel: true });
+  });
+});
+
+describe("disconnect mid-upload", () => {
+  it("says interrupted, with the percent, and offers to start again", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 40_000);
+    r.dev.push({ state: "receiving", mine: true, session: 1, acked: 16_000, total: 40_000 });
+    await tick();
+    r.dev.drop();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "interrupted",
+      interruptedAt: 40,
+      interruptedUpload: true,
+      failure: null,
+    });
+  });
+
+  it("stops sending DATA to a dead link", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 50_000);
+    r.dev.drop();
+    await tick();
+    const n = r.dev.data.length;
+    r.dev.push({ state: "receiving", mine: true, session: 1, acked: 8000, total: 50_000 });
+    await tick();
+    expect(r.dev.data.length).toBe(n);
+  });
+
+  it("Upload again reconnects and restarts from byte 0, with a fresh header and BEGIN", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 20_000);
+    r.dev.drop();
+    await tick();
+    r.dev.ops.length = 0;
+    r.dev.data.length = 0;
+    r.dev.statusFrame = Uint8Array.from([
+      1, 6, 17, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0,
+    ]); // failed link_lost, session 1
+    await r.m.reconnect();
+    await tick();
+    expect(r.dev.connects).toBe(2);
+    expect(r.dev.ops[0]).toMatchObject({ op: "header_put", offset: 0 });
+    expect(r.dev.ops.at(-1)).toEqual({ op: "begin", fileLen: 20_000 });
+    // The stale failed STATE for session 1 is not taken as the answer; session 2 is.
+    r.dev.push({ state: "failed", reason: 17, mine: true, session: 1 });
+    await tick();
+    expect(r.m.snapshot.phase).toBe("uploading");
+    r.dev.push({ state: "receiving", mine: true, session: 2, total: 20_000 });
+    await tick();
+    expect(r.dev.data[0]).toMatchObject({ offset: 0 });
+  });
+
+  it("a failed reconnect stays on the interrupted screen and says so", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 20_000);
+    r.dev.drop();
+    await tick();
+    r.dev.connectError = new TransportError("failed", "gone");
+    await r.m.reconnect();
+    expect(r.m.snapshot).toMatchObject({ phase: "interrupted", reconnectFailed: true });
+  });
+
+  it("a drop after the upload (verifying) is not 'nothing was installed'", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.dev.push({ state: "verifying", mine: true, session: 1, acked: 1000, total: 1000 });
+    await tick();
+    r.dev.drop();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "interrupted", interruptedUpload: false });
+  });
+
+  it("a drop while idle on the connect screen returns to idle with a note", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    r.dev.drop();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "idle",
+      note: "link_lost",
+      file: { kind: "none" },
+    });
+  });
+});
+
+describe("after the update", () => {
+  it("signed and newer: installed with the T-Deck's version, no confirm, restart on the T-Deck", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.dev.push({ state: "activated", mine: true, session: 1, acked: 1000, total: 1000 });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "installed", installedVersion: "v1.20.0.0" });
+  });
+
+  it("the expected restart disconnect is not an error", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.dev.push({ state: "activated", mine: true, session: 1, restarting: true });
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "restarting", canReconnect: false, failure: null });
+    r.dev.drop(); // the T-Deck reboots
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "restarting", failure: null, interruptedAt: null });
+    expect(r.m.snapshot.canReconnect).toBe(false);
+    await vi.advanceTimersByTimeAsync(RESTART_WAIT_MS + 1);
+    expect(r.m.snapshot).toMatchObject({ phase: "restarting", canReconnect: true });
+  });
+
+  it("restarting that is announced after the install arrives as a later STATE", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.dev.push({ state: "activated", mine: true, session: 1 });
+    await tick();
+    expect(r.m.snapshot.phase).toBe("installed");
+    r.dev.push({ state: "activated", mine: true, session: 1, restarting: true });
+    await tick();
+    expect(r.m.snapshot.phase).toBe("restarting");
+  });
+
+  it("a drop after install without a notice keeps 'installed' and adds the restart hint", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.dev.push({ state: "activated", mine: true, session: 1 });
+    await tick();
+    r.dev.drop();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "installed", closedAfterInstall: true });
+  });
+
+  it("Connect again after a restart finds the T-Deck idle and ready", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.dev.push({ state: "activated", mine: true, session: 1, restarting: true });
+    await tick();
+    r.dev.drop();
+    await tick();
+    r.dev.info = { ...r.dev.info, version: "v1.20.0.0" };
+    r.dev.statusFrame = Uint8Array.from([
+      1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0,
+    ]);
+    await r.m.reconnect();
+    expect(r.m.snapshot).toMatchObject({ phase: "connected", info: { version: "v1.20.0.0" } });
+  });
+
+  it("Choose a file after a failure re-reads INFO and clears the old file", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.dev.push({ state: "failed", reason: 7, mine: true, session: 1 });
+    await tick();
+    await r.m.recheck();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "connected",
+      file: { kind: "none" },
+      failure: null,
+    });
+  });
+});
+
+describe("dispose", () => {
+  it("clears timers and closes the link", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.m.dispose();
+    expect(r.dev.link?.closed).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

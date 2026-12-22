@@ -7,11 +7,18 @@ export class FakePort extends EventTarget {
   openCalls: SerialOptions[] = [];
   closeCalls = 0;
   openError: Error | null = null;
+  /** The next this-many opens fail with `busyError` (a port still held after re-enumeration). */
+  busyOpens = 0;
+  busyError: Error = new DOMException("Failed to open serial port.", "NetworkError");
   closeError: Error | null = null;
   readable: ReadableStream<Uint8Array> | null = null;
   writable: WritableStream<Uint8Array> | null = null;
   written: Uint8Array[] = [];
   serialNumber: string | undefined;
+  /** The device stops taking data: every write (and so the writer's abort) never settles. */
+  stallWrites = false;
+  /** close() never settles (the OS waits for output that cannot drain). */
+  closeHangs = false;
   #rc: ReadableStreamDefaultController<Uint8Array> | null = null;
 
   constructor(
@@ -30,6 +37,10 @@ export class FakePort extends EventTarget {
 
   open(o: SerialOptions): Promise<void> {
     this.openCalls.push(o);
+    if (this.busyOpens > 0) {
+      this.busyOpens--;
+      return Promise.reject(this.busyError);
+    }
     if (this.openError) return Promise.reject(this.openError);
     this.opened = true;
     this.readable = new ReadableStream<Uint8Array>({
@@ -39,7 +50,9 @@ export class FakePort extends EventTarget {
     });
     this.writable = new WritableStream<Uint8Array>({
       write: (chunk) => {
+        if (this.stallWrites) return new Promise<void>(() => undefined);
         this.written.push(chunk);
+        return undefined;
       },
     });
     return Promise.resolve();
@@ -48,6 +61,7 @@ export class FakePort extends EventTarget {
   close(): Promise<void> {
     this.closeCalls++;
     if (this.closeError) return Promise.reject(this.closeError);
+    if (this.closeHangs) return new Promise<void>(() => undefined);
     this.opened = false;
     this.readable = null;
     this.writable = null;

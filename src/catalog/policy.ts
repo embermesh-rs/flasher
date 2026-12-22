@@ -4,22 +4,48 @@ import type { RoleId } from "../ui/state";
 import type { ManifestFile } from "./types";
 
 /**
- * Boards em-web knows that the site never lists, whatever the manifest holds (the RAK3112 and
- * RAK4631 are dev and test boards, never released). The ABLabs LR2021
+ * Fallback only: used for an em-web that does not report `BoardInfo.status` (absent or null). A newer em-web says
+ * which boards are released, untested or unreleased, and then this list is not consulted.
+ *
+ * Boards such an em-web knows that the site never lists, whatever the manifest holds (the RAK3112
+ * and RAK4631 are dev and test boards, never released, and so is the T-Deck while its display UI
+ * is a prototype: the release workflow refuses `lilygo_tdeck_*` images). The ABLabs LR2021
  * carrier has no flash-map layout entry yet, so it stays out even though its chip has a driver.
  */
 export const HIDDEN_BOARDS: readonly string[] = [
   "rak3112",
   "rak4631",
+  "lilygo-tdeck",
   "ablabs-xiao-nrf54l15-lr2021",
+];
+
+/**
+ * Boards the site does not list whatever em-web says about them. Each needs checks the flasher does
+ * not make yet: that an app and the chip's PSRAM belong to the chosen board (em-web's `espAppBoard`,
+ * `espBoardGate` and `espPsramCheck`), and, on the Heltec V3, its CP2102 USB bridge. Offering one
+ * without them could put the wrong image on a node. Remove a board only with those in place.
+ */
+export const WITHHELD_BOARDS: readonly string[] = [
+  "heltec-v3",
+  "heltec-v4",
+  "heltec-v4r8",
+  "lilygo-tbeam-1w",
 ];
 
 /** Chips the site has a device driver for. */
 export const CHIPS_WITH_DRIVER: readonly Chip[] = ["ESP32-S3", "nRF52840", "nRF54L15"];
 
-/** Boards shown in the picker: `boards()` minus the hidden ones and the chips without a driver. */
+/**
+ * Boards shown in the picker. With `status` (em-web reports it): the released and untested boards
+ * whose chip has a driver, and nothing else. Without it (an older em-web): `boards()` minus
+ * HIDDEN_BOARDS, as before. A board in WITHHELD_BOARDS is never shown.
+ */
 export function listedBoards(all: readonly BoardInfo[]): BoardInfo[] {
-  return all.filter((b) => !HIDDEN_BOARDS.includes(b.name) && CHIPS_WITH_DRIVER.includes(b.chip));
+  return all.filter((b) => {
+    if (!CHIPS_WITH_DRIVER.includes(b.chip) || WITHHELD_BOARDS.includes(b.name)) return false;
+    if (b.status == null) return !HIDDEN_BOARDS.includes(b.name);
+    return b.status === "released" || b.status === "untested";
+  });
 }
 
 /** Roles in the order the UI shows them. */
