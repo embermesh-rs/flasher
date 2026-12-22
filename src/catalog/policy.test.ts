@@ -4,7 +4,7 @@ import { searchBoards } from "../ui/search";
 import { buildBoards, toUiBoard } from "./boards";
 import { CHECKED, RAK3112, TDECK, V3, V4, asOldEm } from "../../test/esp-boards";
 import { boardUi } from "./boards-ui";
-import { HIDDEN_BOARDS, NEEDS_ESP_CHECKS, listedBoards, needsEspChecks } from "./policy";
+import { HIDDEN_BOARDS, espUncheckable, listedBoards } from "./policy";
 
 function info(name: string, chip: Chip, status?: BoardReleaseStatus): BoardInfo {
   return {
@@ -19,8 +19,6 @@ function info(name: string, chip: Chip, status?: BoardReleaseStatus): BoardInfo 
     ...(status === undefined ? {} : { status }),
   };
 }
-const byList = (a: string, b: string): number =>
-  CHECKED.findIndex((x) => x.name === a) - CHECKED.findIndex((x) => x.name === b);
 const names = (xs: BoardInfo[]): string[] => xs.map((b) => b.name);
 
 describe("listedBoards without status (an older em-web)", () => {
@@ -79,33 +77,40 @@ describe("UI status", () => {
 
 describe("boards that need the ESP32-S3 checks", () => {
   it("are listed with the checks, each with its status, and never without", () => {
-    expect(names(listedBoards(CHECKED, true))).toEqual([...NEEDS_ESP_CHECKS].sort(byList));
+    expect(names(listedBoards(CHECKED, true))).toEqual(names(CHECKED));
     for (const b of buildBoards(CHECKED, true)) {
       expect(b.status, b.id).toBe(b.id === "lilygo-tbeam-1w" ? "ok" : "untested");
     }
     expect(listedBoards(CHECKED, false)).toEqual([]);
     expect(listedBoards(CHECKED)).toEqual([]);
   });
-  it("are known by name when em-web reports nothing about them", () => {
+  it("are every new ESP32-S3 board, and without an app marker it is never listed", () => {
     for (const status of ["released", "untested", undefined] as const) {
-      const all = NEEDS_ESP_CHECKS.map((n) => info(n, "ESP32-S3", status));
-      expect(listedBoards(all), String(status)).toEqual([]);
-      expect(buildBoards(all)).toEqual([]);
+      const b = info("some-new-board", "ESP32-S3", status);
+      const marked: BoardInfo = { ...b, appMarker: "embermesh-x-" };
+      expect(names(listedBoards([marked], true)), String(status)).toEqual([b.name]);
+      expect(listedBoards([marked], false), String(status)).toEqual([]);
+      for (const more of [{}, { appMarker: null }, { embeddedPsram: 0 }, { usb: "uart-bridge" }]) {
+        const bare = Object.assign({ ...b }, more);
+        expect(listedBoards([bare], true), JSON.stringify(more)).toEqual([]);
+        expect(listedBoards([bare], false), JSON.stringify(more)).toEqual([]);
+      }
     }
+    expect(espUncheckable(info("heltec-t1", "nRF52840"), false)).toBe(false);
   });
-  it("are any ESP32-S3 board with a marker, a known PSRAM (0 too) or a UART bridge", () => {
-    const b = info("some-new-board", "ESP32-S3", "untested");
-    expect(needsEspChecks(b)).toBe(false);
-    expect(needsEspChecks({ ...b, appMarker: null, embeddedPsram: null })).toBe(false);
-    for (const more of [
-      { appMarker: "embermesh-x-" },
-      { embeddedPsram: 0 },
-      { usb: "uart-bridge" },
-    ] as const) {
-      expect(listedBoards([{ ...b, ...more }]), JSON.stringify(more)).toEqual([]);
-      expect(listedBoards([{ ...b, ...more }], true)).toHaveLength(1);
+  it("are the boards from before the checks only when em-web reports something to check", () => {
+    for (const n of ["xiao-esp32s3", "rak3112", "lilygo-tdeck"]) {
+      const b = info(n, "ESP32-S3", "untested");
+      expect(listedBoards([b]), n).toHaveLength(1);
+      for (const more of [
+        { appMarker: "embermesh-x-" },
+        { embeddedPsram: 0 },
+        { usb: "uart-bridge" },
+      ] as const) {
+        expect(listedBoards([{ ...b, ...more }]), n).toEqual([]);
+        expect(listedBoards([{ ...b, ...more }], true), n).toHaveLength(1);
+      }
     }
-    expect(needsEspChecks(info("heltec-t1", "nRF52840"))).toBe(false);
   });
   it("the boards offered before stay listed with an em-web without the new fields", () => {
     expect(names(listedBoards([asOldEm(TDECK), asOldEm(RAK3112)]))).toEqual([

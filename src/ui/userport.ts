@@ -110,6 +110,7 @@ const CONFIRM_LABEL: Record<string, string> = {
   ERASE: "Erase node",
   RECOVER: "Erase and recover",
   CLONE: "Clone identity",
+  UNKNOWN: "Continue anyway",
 };
 
 /** A UserPort that can also be told how many things the next run may ask to be chosen. */

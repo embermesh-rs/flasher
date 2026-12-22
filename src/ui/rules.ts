@@ -179,7 +179,7 @@ export function canStart(board: UiBoard, s: UiState): boolean {
       return any && saved && typedMatches(s.confirm, confirmCode(board.deviceId));
     }
     case "bootloader": {
-      // The update can stop part way (at the double-press, or after the wipe), so the backup is
+      // The update can stop part way (before the drive is back, or after the wipe), so the backup is
       // always saved as a file; finishing may use a backup file opened on the Restore tab instead.
       const finishing = board.otafixFinish === true;
       const fileOpened = finishing && s.bk?.parsed !== undefined && s.bk.bytes !== undefined;

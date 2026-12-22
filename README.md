@@ -28,15 +28,10 @@ from the same site, which caches the GitHub releases of the firmware repository.
 | RAK3401 + RAK13302 1 W | nRF52840 | Web Serial, plus the bootloader drive       |
 | Seeed XIAO nRF54L15    | nRF54L15 | WebUSB, to the board's on-board debug probe |
 
-The page is also ready for the Seeed T1000-E, the Seeed SenseCAP Solar Node P1, the Heltec Mesh Node
-T114, the Seeed Wio Tracker L1 (not the L1 1W) and the RAK WisMesh Tag (all nRF52840). They appear
-once an EmberMesh release that knows them is out and the page's em-web comes from it. The release also
-says which other boards are listed and which are marked untested.
-
-The same goes for the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the LilyGo T-Beam 1W, the B&Q Station G2 and
-the LilyGo T-Beam Supreme (SX1262), all ESP32-S3: they appear once the page's em-web has the board
-checks they need. The T-Beam 1W is released (tested as a companion only); the others are marked
-untested (`src/catalog/policy.ts`, [docs/security.md](docs/security.md)).
+The table shows some of the boards, not all of them. The boards, their names, USB ids and button
+steps come from the EmberMesh release, through the em-web build in `vendor/em-web/`. A new board needs
+no change to the page: it appears once the em-web of a release that knows it is vendored (see
+[docs/maintaining.md](docs/maintaining.md)). The release also says which boards are marked untested.
 
 The AB Labs LR2021 carrier is not listed. Which roles
 you can install (companion, repeater, room server, sensor, KISS modem, observer) depends on what the

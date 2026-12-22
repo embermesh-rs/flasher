@@ -20,8 +20,14 @@ import {
   type NrfDriver,
 } from "./common";
 import { opsDeps } from "./deps";
-import { checkEspLabel } from "./esp-board";
-import { prepareEspImage, prepareNrf54Image, prepareNrfImage, putBackAfter } from "./flash";
+import { checkEspLabel, requireEspBoard } from "./esp-board";
+import {
+  prepareEspImage,
+  prepareNrf54Image,
+  prepareNrfImage,
+  putBackAfter,
+  refuseUnverified,
+} from "./flash";
 import type { Session } from "./types";
 import type { RestoreRequest } from "./types";
 
@@ -102,6 +108,13 @@ async function nrfApp(
   if (saved === undefined) {
     throw new OpError("E_BAD_BACKUP", "This backup has no app.bin, so its app cannot be put back.");
   }
+  // With an unknown Board-ID, only this node's own saved app may go on, not another node's.
+  if (id.unknownBootloader !== undefined && !sameDevice(parsed.meta.device, deviceIdOf(d, id))) {
+    throw new OpError(
+      "E_BOOTLOADER",
+      "The page does not know this bootloader's Board-ID, so the app from another node's backup cannot be installed. Nothing in the data was changed. Install an EmberMesh release first, then restore with Data only.",
+    );
+  }
   const pkg = await d.packageApp(saved);
   return { kind: "nrf-dfu", bin: pkg.bin, dat: pkg.dat, label: "app" };
 }
@@ -117,6 +130,11 @@ export async function restore(
     "Restore a backup",
     `This writes a backup to the ${d.board.name} you connected.`,
     ctx,
+    (driver, identity) => {
+      requireEspBoard(driver, identity);
+      // A local app file is refused before anything is asked.
+      if (typeof r.app !== "string") refuseUnverified(identity, r.app);
+    },
   );
   const nrf54 = isNrf54(d);
   // The nRF54L15 has one flat image like the ESP (full.bin = app and data), but no partition table.

@@ -1,13 +1,15 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { loadEm } from "../../test/load-em";
 import { boards as emBoards, espChecks } from "../wasm/em";
-import { buildBoards as build, internalRegions, withRelease } from "./boards";
-import { BOARD_UI } from "./boards-ui";
+import { buildBoards as build, internalRegions, toUiBoard, withRelease } from "./boards";
+import { nrfBoardHints } from "../drivers/nrf52/hints";
+import { boardData } from "./board-data";
+import { BOARD_UI, boardUi } from "./boards-ui";
 import {
   CHIPS_WITH_DRIVER,
   HIDDEN_BOARDS,
-  NEEDS_ESP_CHECKS,
   listedBoards as listed,
+  espUncheckable,
   rolesFor,
 } from "./policy";
 import type { BoardInfo } from "../wasm/types";
@@ -15,43 +17,27 @@ import type { ManifestFile } from "./types";
 
 beforeAll(loadEm);
 
-// The boards the vendored em-web of v1.19.0.1-rc.6 has and lists, and the ones the release after it
-// adds. The tests hold for either: the em-web bump changes only vendor/em-web.
-const LISTED = [
-  "heltec-t1",
-  "heltec-t096",
-  "lilygo-techo",
-  "lilygo-tdeck",
-  "rak3112",
-  "rak3401-1w",
-  "rak4631",
-  "xiao-esp32s3",
-  "xiao-nrf52840",
-  "xiao-nrf54l15",
-];
-/** Listed only by an em-web that has the ESP32-S3 board checks. */
-const CHECKED = [
-  "heltec-v3",
-  "heltec-v4",
-  "heltec-v4r8",
-  "lilygo-tbeam-1w",
-  "station-g2",
-  "lilygo-tbeam-supreme",
-];
-const NEXT = [
-  "seeed-t1000e",
-  "seeed-sensecap-solar",
-  "heltec-t114",
-  "seeed-wio-tracker-l1",
-  "rak-wismesh-tag",
-];
-
-const listedBoards = (all: readonly BoardInfo[]) => listed(all, espChecks !== null);
 const buildBoards = (all: readonly BoardInfo[]) => build(all, espChecks !== null);
-const has = (name: string): boolean => emBoards().some((b) => b.name === name);
-const isNext = (): boolean => has("seeed-t1000e");
+/** One of em-web's boards as the page shows it, whatever its status. */
+function shown(name: string) {
+  const b = emBoards().find((x) => x.name === name);
+  return b === undefined ? null : toUiBoard(b);
+}
+const names = (xs: readonly { name: string }[]): string[] => xs.map((b) => b.name);
+
+// An em-web that knows more boards, or changed a board's status or texts, must pass unchanged. No
+// em-web may drop these, though: they have been released for long.
+const LONG_STANDING = ["heltec-t1", "lilygo-techo", "rak3401-1w", "xiao-esp32s3", "xiao-nrf52840"];
+
+/** The rule: released or untested, a chip with a driver, and an ESP32-S3 that can be checked. */
+function shouldList(b: BoardInfo): boolean {
+  const released = b.status === "released" || b.status === "untested";
+  return released && !espUncheckable(b, espChecks !== null) && CHIPS_WITH_DRIVER.includes(b.chip);
+}
+/** An em-web without pages knows boards the site has no data for: those stay out. */
+const hasData = (b: BoardInfo): boolean => boardData(b.name).kind === "page" || b.name in BOARD_UI;
 const expectedListed = (): string[] =>
-  [...LISTED, ...(isNext() ? NEXT : []), ...(espChecks === null ? [] : CHECKED.filter(has))].sort();
+  names(emBoards().filter((b) => shouldList(b) && hasData(b))).sort();
 
 function entry(board: string, kind: string, role: string | null, path?: string): ManifestFile {
   return {
@@ -64,71 +50,74 @@ function entry(board: string, kind: string, role: string | null, path?: string):
   };
 }
 
-describe("boards-ui parity with em-web", () => {
-  it("has display data for every board em-web has", () => {
-    for (const b of emBoards()) {
-      expect(Object.keys(BOARD_UI), b.name).toContain(b.name);
+describe("em-web's boards", () => {
+  it("each have a well-formed page, or none of them has one", () => {
+    const kinds = new Set(emBoards().map((b) => boardData(b.name).kind));
+    expect(kinds.size).toBe(1);
+    expect(kinds).not.toContain("malformed");
+  });
+  it("are listed with a title, a maker, ports and hints", () => {
+    for (const b of buildBoards(emBoards())) {
+      const ui = boardUi(b.id);
+      expect(b.name, b.id).not.toBe("");
+      expect(b.maker, b.id).not.toBe("");
+      expect(ui?.chip, b.id).toBe(b.chip);
+      // nRF54L15 boards use WebUSB; their probe filter lives in the driver.
+      if (b.chip !== "nRF54L15") {
+        expect(ui?.usb.app.length, b.id).toBeGreaterThan(0);
+        expect(ui?.usb.bootloader.length, b.id).toBeGreaterThan(0);
+      }
+      if (b.chip === "nRF52840") {
+        expect(ui?.usb.maint.length, b.id).toBeGreaterThan(0);
+        const h = nrfBoardHints(b.id);
+        expect(h.reset ?? h.enter, b.id).toBeTruthy();
+        expect(h.reset ?? h.restart, b.id).toBeTruthy();
+      }
     }
   });
-  it("has display data for no board outside the known ones", () => {
-    const known = [...LISTED, ...NEXT, ...CHECKED, "ablabs-xiao-nrf54l15-lr2021"];
-    expect(Object.keys(BOARD_UI).sort()).toEqual(known.sort());
-  });
-  it("gets all of the next release's boards from em-web, or none", () => {
-    expect([0, NEXT.length]).toContain(NEXT.filter(has).length);
-  });
-  it("gets the boards that need the checks together with the checks, and lists them then", () => {
-    expect(NEEDS_ESP_CHECKS).toEqual(CHECKED);
-    if (espChecks !== null) expect(CHECKED.filter(has)).toEqual(CHECKED);
-    const names = listed(emBoards(), false).map((b) => b.name);
-    for (const n of CHECKED) expect(names).not.toContain(n);
-    const ui = buildBoards(emBoards());
-    for (const n of CHECKED) {
-      const b = ui.find((x) => x.id === n);
-      expect(b !== undefined, n).toBe(espChecks !== null);
-      if (b !== undefined) expect(b.status, n).toBe(n === "lilygo-tbeam-1w" ? "ok" : "untested");
-    }
-  });
-  it("agrees with em-web on each board's chip", () => {
-    for (const b of emBoards()) {
-      expect(BOARD_UI[b.name]?.chip, b.name).toBe(b.chip);
-    }
-  });
-  it("has serial filters for every listed board that talks over Web Serial", () => {
-    // nRF54L15 boards use WebUSB; their probe filter lives in the driver.
-    for (const b of listedBoards(emBoards()).filter((x) => x.chip !== "nRF54L15")) {
-      expect(BOARD_UI[b.name]?.usb.app.length, b.name).toBeGreaterThan(0);
-      expect(BOARD_UI[b.name]?.usb.bootloader.length, b.name).toBeGreaterThan(0);
+  it("that are a new ESP32-S3 are listed only with the checks and an app marker", () => {
+    const before = ["xiao-esp32s3", "rak3112", "lilygo-tdeck"];
+    const need = emBoards().filter((b) => b.chip === "ESP32-S3" && !before.includes(b.name));
+    const without = names(listed(emBoards(), false));
+    const ids = buildBoards(emBoards()).map((b) => b.id);
+    for (const b of need) {
+      expect(without).not.toContain(b.name);
+      if (b.appMarker == null || espChecks === null) expect(ids).not.toContain(b.name);
     }
   });
 });
 
 describe("policy", () => {
-  it("lists the untested boards from em-web's status, hides the unreleased ABLabs carrier", () => {
-    const boards = emBoards();
-    const names = listedBoards(boards).map((b) => b.name);
-    expect(names).not.toContain("ablabs-xiao-nrf54l15-lr2021");
-    expect(names.sort()).toEqual(expectedListed());
-    const status = (n: string) => boards.find((b) => b.name === n)?.status;
-    expect(status("rak3112")).toBe("untested");
-    expect(status("rak4631")).toBe(isNext() ? "released" : "untested");
-    if (isNext()) {
-      expect(status("seeed-t1000e")).toBe("released");
-      for (const n of NEXT.slice(1)) expect(status(n), n).toBe("untested");
+  it("lists the released and untested boards, each once, with em-web's status", () => {
+    const ui = buildBoards(emBoards());
+    const ids = ui.map((b) => b.id);
+    expect(ids.slice().sort()).toEqual(expectedListed());
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const n of LONG_STANDING) expect(names(emBoards())).toContain(n);
+    for (const b of emBoards()) {
+      const status = ui.find((x) => x.id === b.name)?.status;
+      if (b.status === "unreleased") expect(status, b.name).toBeUndefined();
+      else if (status !== undefined) {
+        expect(status, b.name).toBe(b.status === "untested" ? "untested" : "ok");
+      }
     }
-    expect(status("lilygo-tdeck")).toBe("untested");
-    expect(status("ablabs-xiao-nrf54l15-lr2021")).toBe("unreleased");
-    // The fallback for an em-web without a status field.
+    expect(CHIPS_WITH_DRIVER).toContain("nRF54L15");
+  });
+  it("hides the ABLabs carrier while em-web calls it unreleased", () => {
+    const b = emBoards().find((x) => x.name === "ablabs-xiao-nrf54l15-lr2021");
+    if (b?.status !== "unreleased") return;
+    expect(buildBoards(emBoards()).map((x) => x.id)).not.toContain(b.name);
+  });
+  it("keeps the fallback for an em-web without a status field", () => {
     expect(HIDDEN_BOARDS).toEqual([
       "rak3112",
       "rak4631",
       "lilygo-tdeck",
       "ablabs-xiao-nrf54l15-lr2021",
     ]);
-    expect(CHIPS_WITH_DRIVER).toContain("nRF54L15");
   });
   it("offers the nRF54L15 the usual tabs plus Recover, and its flash map from em-web", () => {
-    const ui = buildBoards(emBoards()).find((b) => b.id === "xiao-nrf54l15");
+    const ui = shown("xiao-nrf54l15");
     const info = emBoards().find((b) => b.name === "xiao-nrf54l15");
     expect(ui?.tabs).toEqual(["install", "backup", "restore", "erase", "recover"]);
     expect(ui?.via).toBe("WebUSB to the on-board debug probe");
@@ -179,14 +168,14 @@ describe("boards", () => {
   });
   it("puts the data windows where em-web says", () => {
     const info = emBoards().find((b) => b.name === "xiao-nrf52840");
-    const ui = buildBoards(emBoards()).find((b) => b.id === "xiao-nrf52840");
+    const ui = shown("xiao-nrf52840");
     const bonds = ui?.regions.find((r) => r.id === "bonds");
     expect(bonds?.start).toBe(info?.data[0]?.addr);
     expect(ui?.regions.find((r) => r.id === "boot")).toBeDefined();
     expect(ui?.ext).toHaveLength(1);
   });
   it("applies a release: roles, default role and image names from the manifest", () => {
-    const base = buildBoards(emBoards()).find((b) => b.id === "xiao-esp32s3");
+    const base = shown("xiao-esp32s3");
     if (!base) throw new Error("missing board");
     const b = withRelease(base, [
       entry("xiao-esp32s3", "esp-ota", "repeater", "a.ota"),

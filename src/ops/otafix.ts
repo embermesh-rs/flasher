@@ -27,8 +27,19 @@
 import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { VerifiedImage } from "../catalog/manifest";
 import type { OtafixBootloader } from "../catalog/types";
-import { bluetoothDfuText, doublePressText, lowerFirst as lower } from "../drivers/nrf52/hints";
-import { DeviceError, type DeviceDriver, type InstallImage, type RunCtx } from "../drivers/types";
+import {
+  bluetoothDfuText,
+  doublePressText,
+  lowerFirst as lower,
+  nrfBoardHints,
+} from "../drivers/nrf52/hints";
+import {
+  DeviceError,
+  type DeviceDriver,
+  type Identity,
+  type InstallImage,
+  type RunCtx,
+} from "../drivers/types";
 import type { BackupFileName } from "../wasm/types";
 import {
   DATA_ORDER,
@@ -43,7 +54,7 @@ import {
   takeBackup,
   type NrfDriver,
 } from "./common";
-import { nrfZip, prepareNrfImage } from "./flash";
+import { nrfZip, prepareNrfImage, refuseUnverified } from "./flash";
 import { otafixNotApplied, otafixVerdict } from "./otafix-rules";
 import { openBackup } from "./restore";
 import { journalRead, sha256Hex, type JournalEntry } from "./session";
@@ -152,10 +163,16 @@ function paused(d: NrfDriver, saved: boolean): OpError {
   );
 }
 
+/** Whether the board has a reset button to double-press; without one its hints say what to do. */
+function hasReset(d: NrfDriver): boolean {
+  return nrfBoardHints(d.board.name).reset !== null;
+}
+
 /**
  * Get the bootloader port back. It may come by itself (a tool that resets into UF2 mode); if not,
- * the board waits in OTAFIX's Bluetooth DFU mode and the user double-presses reset, as often as it
- * takes. Closing the instruction, or declining another try, stops the run with E_OTAFIX_PAUSED.
+ * the board waits in OTAFIX's Bluetooth DFU mode and the user double-presses reset (or
+ * does what the board has instead), as often as it takes. Closing the instruction, or declining
+ * another try, stops the run with E_OTAFIX_PAUSED.
  */
 async function bringBackUsb(
   d: NrfDriver,
@@ -165,12 +182,13 @@ async function bringBackUsb(
 ): Promise<void> {
   if (await d.waitBootloader(ctx, { pick: false })) return;
   const name = d.board.name;
+  const reset = hasReset(d);
   for (;;) {
     try {
       await ctx.ui.instruct({
-        title: "Double-press reset",
+        title: reset ? "Double-press reset" : "Open the bootloader drive",
         body: `${what} To continue, ${lower(doublePressText(name))}. The board's USB drive will appear.\n\n${bluetoothDfuText(name)}`,
-        action: "I pressed it twice",
+        action: reset ? "I pressed it twice" : "Continue",
       });
     } catch {
       checkAbort(ctx);
@@ -180,12 +198,12 @@ async function bringBackUsb(
     checkAbort(ctx);
     const back = await d.waitBootloader(ctx, {
       pick: true,
-      purpose: `Choose the ${name}'s bootloader port in the list, then press Connect. If it is not listed, close this list and try the double-press again.`,
+      purpose: `Choose the ${name}'s bootloader port in the list, then press Connect. If it is not listed, close this list and try ${reset ? "the double-press " : ""}again.`,
     });
     if (back) return;
     const again = await ctx.ui.confirm({
       title: "Didn't work? Try again",
-      body: `The ${name}'s USB drive did not appear. The two presses must come within half a second of each other: quick, but each one a full press. Try again, or stop here and finish later.\n\n${bluetoothDfuText(name)}`,
+      body: `The ${name}'s USB drive did not appear. ${reset ? "The two presses must come within half a second of each other: quick, but each one a full press." : "It can take several tries."} Try again, or stop here and finish later.\n\n${bluetoothDfuText(name)}`,
       action: "Try again",
     });
     checkAbort(ctx);
@@ -264,14 +282,19 @@ function checkRequest(r: OtafixRequestNrf, fileGiven: boolean): void {
       "Putting the data back needs an app to install; with no app the node is left wiped.",
     );
   }
-  // The run can stop part way (at the double-press, or after the wipe with the tab then closed):
+  // The run can stop part way (before its drive is back, or after the wipe with the tab then closed):
   // the saved file is the way back, whatever is chosen after the wipe.
   if (r.save === undefined && !fileGiven) {
     throw new OpError(
       "E_BAD_REQUEST",
-      "A bootloader update can stop part way (at the double-press, or after the wipe), so the backup must be saved as a file first. Choose to save the backup.",
+      "A bootloader update can stop part way (before the drive is back, or after the wipe), so the backup must be saved as a file first. Choose to save the backup.",
     );
   }
+}
+
+/** With an unknown Board-ID a local app file is refused before anything is asked. */
+function refuseLocalApp(id: Identity, r: OtafixRequestNrf): void {
+  if (r.install !== null) refuseUnverified(id, r.install);
 }
 
 async function askPlainSave(r: OtafixRequestNrf, ctx: RunCtx): Promise<void> {
@@ -300,8 +323,11 @@ export async function otafixUpdate(
   const id = await begin(
     d,
     "Update the bootloader",
-    `This replaces the bootloader of the ${d.board.name} with ${pinned.name} ${pinned.version} and wipes the node. A full backup is taken first. Partway through you will be asked to double-press its reset button.`,
+    `This replaces the bootloader of the ${d.board.name} with ${pinned.name} ${pinned.version} and wipes the node. A full backup is taken first. Partway through you will be asked to ${hasReset(d) ? "double-press its reset button" : "open its bootloader drive by hand"}.`,
     ctx,
+    (_d, identity) => {
+      refuseLocalApp(identity, r);
+    },
   );
   // 1. The checks, from INFO_UF2.TXT as identify read it.
   const info = d.bootInfoText;
@@ -341,7 +367,7 @@ export async function otafixUpdate(
     await d.install(updater, ctx);
 
     // 5. OTAFIX starts in Bluetooth DFU mode with the app gone: the user brings USB back.
-    run.step("double-press reset", true);
+    run.step(hasReset(d) ? "double-press reset" : "open the bootloader drive", true);
     await bringBackUsb(d, "The new bootloader is installed.", saved, ctx);
 
     // 6. The new bootloader's drive.
@@ -403,6 +429,9 @@ export async function otafixFinish(
     "Finish the bootloader update",
     `The ${d.board.name} already has ${pinned.name} ${pinned.version}; this finishes the update. It wipes the node${r.after === "restore" ? ", writes your identity and contacts back" : ""} and ${r.install === null ? "leaves the wipe tool in place of an app" : "installs the app"}. A full backup is taken first.`,
     ctx,
+    (_d, identity) => {
+      refuseLocalApp(identity, r);
+    },
   );
   const info = d.bootInfoText;
   if (info === null) throw new OpError("E_BOOTLOADER", "The bootloader drive was not read.");

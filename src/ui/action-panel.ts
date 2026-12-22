@@ -1155,7 +1155,7 @@ export function renderActionPanel(
             "Also download the backup as a file",
             finishing
               ? "Required, unless you opened this node's backup file on the Restore tab: it is the way back if the run stops part way."
-              : "Required: the update can stop part way (at the double-press, or after the wipe), and the file is the way back. Saved encrypted with your passphrase, and its SHA-256 shown when done.",
+              : "Required: the update can stop part way (before the drive is back, or after the wipe), and the file is the way back. Saved encrypted with your passphrase, and its SHA-256 shown when done.",
             (c) => {
               deps.update({ blSave: c });
             },

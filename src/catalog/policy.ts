@@ -1,6 +1,7 @@
 // Which boards and roles the site lists (FLASHER-DESIGN.md, "Board catalog").
 import type { BoardInfo, Chip } from "../wasm/types";
 import type { RoleId } from "../ui/state";
+import { boardData } from "./board-data";
 import type { ManifestFile } from "./types";
 
 /**
@@ -20,29 +21,23 @@ export const HIDDEN_BOARDS: readonly string[] = [
 ];
 
 /**
- * ESP32-S3 boards that need em-web's three board checks (`espAppBoard`, `espBoardGate`,
- * `espPsramCheck`): a wrong image can drive a radio's pins or its power amplifier wrongly. Named
- * here as well as recognised by what em-web says of them (`needsEspChecks`), so an em-web that
- * knows a board but reports nothing about it never gets it listed.
+ * ESP32-S3 boards the site offered before em-web had its three board checks (`espAppBoard`,
+ * `espBoardGate`, `espPsramCheck`). Never add a board here: every other one needs the checks and an
+ * app marker, as a wrong image can drive a radio's pins or its power amplifier wrongly.
  */
-export const NEEDS_ESP_CHECKS: readonly string[] = [
-  "heltec-v3",
-  "heltec-v4",
-  "heltec-v4r8",
-  "lilygo-tbeam-1w",
-  "station-g2",
-  "lilygo-tbeam-supreme",
-];
+const ESP_BEFORE_CHECKS: readonly string[] = ["xiao-esp32s3", "rak3112", "lilygo-tdeck"];
 
-/** Whether this board may be offered, and connected to, only with em-web's board checks. */
-export function needsEspChecks(b: BoardInfo): boolean {
-  return (
-    b.chip === "ESP32-S3" &&
-    (NEEDS_ESP_CHECKS.includes(b.name) ||
-      b.appMarker != null ||
-      b.embeddedPsram != null ||
-      b.usb === "uart-bridge")
-  );
+/**
+ * Whether the site cannot check that a device is this board, so neither lists it nor connects to
+ * it. `espChecks`: em-web has the checks. Without a marker the checks cannot tell a board's images
+ * from another's. The boards from before the checks need them only when em-web reports something
+ * to check.
+ */
+export function espUncheckable(b: BoardInfo, espChecks: boolean): boolean {
+  if (b.chip !== "ESP32-S3") return false;
+  if (!ESP_BEFORE_CHECKS.includes(b.name)) return !espChecks || b.appMarker == null;
+  const checkable = b.appMarker != null || b.embeddedPsram != null || b.usb === "uart-bridge";
+  return checkable && !espChecks;
 }
 
 /** Chips the site has a device driver for. */
@@ -51,12 +46,12 @@ export const CHIPS_WITH_DRIVER: readonly Chip[] = ["ESP32-S3", "nRF52840", "nRF5
 /**
  * Boards shown in the picker. With `status` (em-web reports it): the released and untested boards
  * whose chip has a driver, and nothing else. Without it (an older em-web): `boards()` minus
- * HIDDEN_BOARDS, as before. A board that needs the ESP32-S3 checks is shown only when em-web has
- * them (`espChecks`).
+ * HIDDEN_BOARDS, as before. An ESP32-S3 board that cannot be checked (`espUncheckable`) is never
+ * shown.
  */
 export function listedBoards(all: readonly BoardInfo[], espChecks = false): BoardInfo[] {
   return all.filter((b) => {
-    if (!CHIPS_WITH_DRIVER.includes(b.chip) || (needsEspChecks(b) && !espChecks)) return false;
+    if (!CHIPS_WITH_DRIVER.includes(b.chip) || espUncheckable(b, espChecks)) return false;
     if (b.status == null) return !HIDDEN_BOARDS.includes(b.name);
     return b.status === "released" || b.status === "untested";
   });
@@ -117,8 +112,11 @@ export function rolesFor(
 
 /**
  * Boards whose OTAFIX update has passed on the bench (updater, double-press back to USB, wipe,
- * data restore, app install). Only these are offered the update. All four: 2026-12-07. Add a board
- * only after the same bench run passes on it.
+ * data restore, app install). Only these are offered the update. All four: 2026-12-07.
+ *
+ * FROZEN FALLBACK, only for an em-web without `page` in `boards()`. Never add a board here: a board
+ * that passes the same bench run gets `otafixTested` in embermesh em-web/src/board_page.rs. Delete
+ * the list once the vendored em-web has pages.
  */
 export const OTAFIX_BENCH_TESTED: readonly string[] = [
   "heltec-t1",
@@ -131,7 +129,10 @@ let otafixAll = false;
 
 /** Whether the site offers the OTAFIX update for this board. */
 export function otafixEnabled(board: string): boolean {
-  return otafixAll || OTAFIX_BENCH_TESTED.includes(board);
+  if (otafixAll) return true;
+  const data = boardData(board);
+  if (data.kind === "none") return OTAFIX_BENCH_TESTED.includes(board);
+  return data.kind === "page" && data.page.otafixTested;
 }
 
 /** Tests only: offer OTAFIX for every board (true) or only the bench-tested ones (false). */

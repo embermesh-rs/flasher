@@ -26,7 +26,9 @@ every file of the release with its size and SHA-256.
    it uses the app inside.
 5. **nRF52840 packages.** The DFU package must be an EmberMesh one for the right device type and
    SoftDevice, and a bootloader package must carry the unlock revision. A bootloader update and the
-   wipe tool only ever come from a signed release, never from a local file.
+   wipe tool only ever come from a signed release, never from a local file. If the page does not know
+   the bootloader's Board-ID, the first confirmation of an action needs the typed word `UNKNOWN`, and
+   an app comes only from a signed release or from the node's own backup.
 
 The checks run in your browser, every time. Nothing from a release is written to a node before they
 pass. The site's own server is not a trust anchor: `/firmware/*` is a same-origin caching proxy of the

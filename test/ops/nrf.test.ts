@@ -1,8 +1,10 @@
 // Every nRF52840 operation through the real Nrf52 driver and the real em-web, on the simulated
 // board (test/drivers/nrf52/fake-nrf.ts) with the tool images of test/ops/nrf-rig.ts.
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { setBoardData } from "../../src/catalog/board-data";
 import { localImage } from "../../src/catalog/manifest";
 import { WIPE_EXT_TEXT } from "../../src/drivers/nrf52/driver";
+import { bluetoothDfuText, doublePressText, lowerFirst } from "../../src/drivers/nrf52/hints";
 import { DeviceError } from "../../src/drivers/types";
 import { OpError } from "../../src/ops/common";
 import { erase } from "../../src/ops/erase";
@@ -16,9 +18,11 @@ import {
 } from "../../src/ops/otafix";
 import { restore } from "../../src/ops/restore";
 import { journalRead, type JournalEntry } from "../../src/ops/session";
+import { loadBoardData } from "../../src/wasm/em";
 import * as em from "../../vendor/em-web/em_web.js";
+import { NRF_PAGE } from "../board-pages";
 import { currentUf2 } from "../drivers/nrf52/fake-nrf";
-import { NrfRig, PIN, STOCK_ID, startsWith } from "./nrf-rig";
+import { NrfRig, PIN, RAK, STOCK_ID, startsWith } from "./nrf-rig";
 import { PASS, journal, useOps } from "./setup";
 
 vi.mock("../../src/config/keys", async () => (await import("./keys-mock")).mock);
@@ -601,10 +605,10 @@ describe("nRF52 OTAFIX update: the board comes back only after a double-press", 
     expect(r.taps).toHaveLength(1);
     const body = r.taps[0]?.body ?? "";
     expect(body).toContain("The new bootloader is installed.");
-    expect(body).toContain("double-press the reset button on the WisBlock base board quickly");
+    expect(body).toContain(`To continue, ${lowerFirst(doublePressText(RAK))}.`);
     expect(body).toContain("two presses within half a second");
     expect(body).toContain("The board's USB drive will appear.");
-    expect(body).toContain("3401_DFU");
+    expect(body).toContain(bluetoothDfuText(RAK));
     expect(r.dfuNames()).toEqual(["maint", "updater", "maint", "wipe", "maint", "release-app"]);
     expect(r.fb.now).toBe("app");
     expect(journal()).toBeNull();
@@ -649,7 +653,7 @@ describe("nRF52 OTAFIX update: the board comes back only after a double-press", 
     r.closeTap = true;
     const e = await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
     expect(e.code).toBe("E_OTAFIX_PAUSED");
-    expect(e.message).toContain("3401_DFU");
+    expect(e.message).toContain(bluetoothDfuText(RAK));
     expect(e.message).toContain("in the file you saved");
     expect(r.wipes).toBe(0);
     expect(r.regions()).toEqual(before);
@@ -875,7 +879,7 @@ describe("nRF52 OTAFIX update: the board comes back only after a double-press", 
     const last = t.logs.at(-1);
     expect(last?.level).toBe("warn");
     expect(last?.text).toContain("Bluetooth update mode");
-    expect(last?.text).toContain("3401_DFU");
+    expect(last?.text).toContain(bluetoothDfuText(RAK));
     expect(last?.text).toContain("not broken");
   });
 
@@ -900,6 +904,30 @@ describe("nRF52 OTAFIX update: the board comes back only after a double-press", 
     }
     expect(otafixResumable(at("wipe", "flash"), "rak3401-1w")).toBe(false);
     expect(otafixResumable(at("wipe", "otafix", "heltec-t1"), "rak3401-1w")).toBe(false);
+  });
+});
+
+describe("nRF52 OTAFIX update of a board without a reset button", () => {
+  afterEach(loadBoardData);
+
+  it("never asks for a press of reset: it uses the board's own way in", async () => {
+    const r = await rig();
+    // The simulated RAK3401, as a board whose page has no reset button.
+    setBoardData([{ ...r.fb.board, page: NRF_PAGE }]);
+    r.missedTaps = 1;
+    r.decline = ["Didn't work"];
+    const e = await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+    expect(e.code).toBe("E_OTAFIX_PAUSED");
+    expect(r.taps.map((t) => t.title)).toEqual(["Open the bootloader drive"]);
+    expect(r.taps[0]?.body).toContain("To continue, hold the Zed's button for 7 seconds");
+    expect(r.bodies[0]).toContain("asked to open its bootloader drive by hand");
+    expect(r.bodies.at(-1)).toContain("It can take several tries. Try again,");
+    expect(journalRead()?.step).toBe("open the bootloader drive");
+    expect(otafixResumable(journalRead(), r.fb.board.name)).toBe(true);
+    const shown = [...r.bodies, ...r.taps.map((t) => t.body), e.message];
+    for (const t of [...shown, ...r.fb.picks.map((p) => p.purpose)]) {
+      expect(t).not.toMatch(/double-press|two presses|press (the |its )?reset/i);
+    }
   });
 });
 

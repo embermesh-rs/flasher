@@ -9,6 +9,8 @@
 // UF2/serial/double-reset request; DFU_DBL_RESET_DELAY 500 ms) and README.md ("Device does not
 // appear as a USB drive or serial port"; the "BLE advertising names" table).
 
+import { boardData } from "../../catalog/board-data";
+import type { BootloaderHints } from "../../wasm/types";
 import { boardLabel } from "../util";
 
 export interface NrfBoardHints {
@@ -30,9 +32,16 @@ export interface NrfBoardHints {
   drive: string | null;
   /** The drive name of the board's stock (vendor) bootloader when it differs from `drive`. */
   stockDrive?: string;
+  /** Extra sentences for when the page does not know the drive's Board-ID. */
+  unknownIdNote?: string;
 }
 
-const HINTS: Readonly<Record<string, NrfBoardHints>> = {
+/**
+ * FROZEN FALLBACK, only for an em-web without `page` in `boards()`. Never add a board here: a new
+ * board comes from em-web (embermesh em-web/src/board_page.rs). Delete the table once the vendored
+ * em-web has pages.
+ */
+export const HINTS: Readonly<Record<string, NrfBoardHints>> = {
   // Drive names are each bootloader's board.h UF2_VOLUME_LABEL.
   // README table: Heltec T1 `T1_DFU`. Its reset is a double-click of the power button
   // (embermesh docs/flashing.md, "Double-tap"; this repo docs/using.md).
@@ -112,8 +121,24 @@ const HINTS: Readonly<Record<string, NrfBoardHints>> = {
 
 const GENERIC: NrfBoardHints = { reset: "its reset button", bleName: null, drive: null };
 
-/** The board's hints; a generic text for a board not in the table. */
+function pageHints(h: BootloaderHints): NrfBoardHints {
+  return {
+    reset: h.reset,
+    // They stand in for a reset button, so they mean nothing on a board that has one.
+    ...(h.reset !== null || h.enter === null ? {} : { enter: h.enter }),
+    ...(h.reset !== null || h.restart === null ? {} : { restart: h.restart }),
+    bleName: h.bleName,
+    drive: h.drive,
+    ...(h.stockDrive === null ? {} : { stockDrive: h.stockDrive }),
+    ...(h.unknownIdNote === null ? {} : { unknownIdNote: h.unknownIdNote }),
+  };
+}
+
+/** The board's hints; a generic text for a board without any. */
 export function nrfBoardHints(board: string): NrfBoardHints {
+  const data = boardData(board);
+  if (data.kind === "malformed") return GENERIC;
+  if (data.kind === "page") return data.page.hints === null ? GENERIC : pageHints(data.page.hints);
   return Object.hasOwn(HINTS, board) ? (HINTS[board] ?? GENERIC) : GENERIC;
 }
 
@@ -137,7 +162,7 @@ export function drivePromptText(board: string): { title: string; body: string } 
   const none = nrfBoardHints(board).reset === null;
   return {
     title: none ? "Open the bootloader drive" : "Double-press reset to open the bootloader drive",
-    body: `${none ? "Restarting this firmware" : "This firmware's reset"} only opens a serial updater, without the drive the flasher reads. ${doublePressText(board)} now; ${driveText(board)} will appear. Then continue.`,
+    body: `${none ? "Restarting this firmware" : "This firmware's reset"} only opens a serial updater, without the drive the flasher reads. ${doublePressText(board)}${none ? "" : " now"}; ${driveText(board)} will appear. Then continue.`,
   };
 }
 

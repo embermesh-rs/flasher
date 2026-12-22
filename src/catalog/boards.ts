@@ -1,9 +1,11 @@
 // The board catalog: layouts from em-web `boards()`, display data from boards-ui, filtered by
-// policy. Pure over its inputs so tests can feed it; `catalogBoards()` reads the loaded wasm.
+// policy. `catalogBoards()` reads the loaded wasm; tests can feed `buildBoards` (and board-data.ts).
 import { boards as emBoards, espChecks } from "../wasm/em";
 import type { BoardInfo } from "../wasm/types";
 import type { RegionId, TabId, UiBoard, UiRegion } from "../ui/state";
 import { formatSize } from "../ui/format";
+import { isCp2102 } from "../transport/usb-ids";
+import { boardData } from "./board-data";
 import { boardUi } from "./boards-ui";
 import { installImages, listedBoards, otafixFor, ROLE_ORDER } from "./policy";
 import type { ManifestFile } from "./types";
@@ -51,7 +53,11 @@ function flashLabel(b: BoardInfo): string {
 }
 
 function viaLabel(b: BoardInfo): string {
-  if (b.usb === "uart-bridge") return "Web Serial, CP2102 USB to UART bridge (10C4:EA60)";
+  if (b.usb === "uart-bridge") {
+    return isCp2102(b)
+      ? "Web Serial, CP2102 USB to UART bridge (10C4:EA60)"
+      : "Web Serial, USB to UART bridge";
+  }
   return b.chip === "ESP32-S3"
     ? "Web Serial, USB-Serial-JTAG (303A:1001)"
     : b.chip === "nRF52840"
@@ -99,13 +105,17 @@ export function toUiBoard(b: BoardInfo): UiBoard | null {
 
 /**
  * The listed boards from a `boards()` result; `checks`: em-web has the ESP32-S3 board checks. A
- * board without display data is an error.
+ * board the site has no display data for (em-web has no page for it, or a malformed one) is left
+ * out: the others still work.
  */
 export function buildBoards(all: readonly BoardInfo[], checks = false): UiBoard[] {
-  return listedBoards(all, checks).map((b) => {
+  return listedBoards(all, checks).flatMap((b) => {
     const ui = toUiBoard(b);
-    if (ui === null) throw new Error(`board ${b.name} has no display data in boards-ui`);
-    return ui;
+    if (ui !== null) return [ui];
+    const data = boardData(b.name);
+    const why = data.kind === "malformed" ? data.why : "no page";
+    console.warn(`Board ${b.name} is not listed (em-web: ${why}).`);
+    return [];
   });
 }
 

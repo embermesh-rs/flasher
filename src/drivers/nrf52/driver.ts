@@ -696,12 +696,20 @@ export class Nrf52 implements DeviceDriver {
   /** The bootloader filters without the ids that only mean the serial-only mode. */
   #drivePortFilters(): SerialPortFilter[] {
     const serialOnly = this.#usb.serialOnly;
-    return this.#usb.bootloader.filter(
+    const drive = this.#usb.bootloader.filter(
       (f) =>
         !serialOnly.some(
           (x) => x.usbVendorId === f.usbVendorId && x.usbProductId === f.usbProductId,
         ),
     );
+    // An empty filter list matches every port.
+    if (drive.length === 0) {
+      throw this.#err(
+        "NO_USB_ID",
+        `No USB id is known for the ${this.board.name}'s bootloader drive.`,
+      );
+    }
+    return drive;
   }
 
   /**
@@ -1388,6 +1396,7 @@ export class Nrf52 implements DeviceDriver {
         firmware,
         facts,
         source: `web flasher; bootloader=${info.version}; board-id=${info.boardId}; model=${info.model}`,
+        ...(known === "unknown" ? { unknownBootloader: info.boardId } : {}),
       };
       return this.#identityNow();
     } catch (e) {

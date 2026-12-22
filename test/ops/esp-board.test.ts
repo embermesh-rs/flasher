@@ -2,6 +2,7 @@
 // (so also with a vendored em-web that lacks them) and, where em-web has them, with the real ones.
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { localImage } from "../../src/catalog/manifest";
+import { boardLabel } from "../../src/drivers/util";
 import { backup } from "../../src/ops/backup";
 import { opsDeps, setOpsDeps, type OpsEm } from "../../src/ops/deps";
 import { erase } from "../../src/ops/erase";
@@ -151,9 +152,7 @@ describe.each(["stand-in", "em-web"] as const)("board gate, %s checks", (which) 
           );
           await expect(run, b.name).rejects.toMatchObject({
             code: "E_ESP_OTHER_BOARD",
-            message: containing(
-              made === SUPREME ? "T-Beam Supreme" : made === V4 ? "LoRa 32 V4 instead" : "V4-R8",
-            ),
+            message: containing(`Choose the ${boardLabel(made.name)} instead`),
           });
         }
         expect(d.wrote()).toBe(false);
@@ -455,10 +454,12 @@ describe.each(["stand-in", "em-web"] as const)("board gate, %s checks", (which) 
         () => erase(d, { files: ["bond.bin"] }, s, makeCtx().ctx),
       ];
       for (const run of runs) {
-        await expect(run()).rejects.toMatchObject({
-          code: "E_ESP_OTHER_TABLE",
-          message: matching(/V3 or .*Supreme/),
-        });
+        for (const b of [V3, SUPREME]) {
+          await expect(run(), b.name).rejects.toMatchObject({
+            code: "E_ESP_OTHER_TABLE",
+            message: containing(boardLabel(b.name)),
+          });
+        }
       }
       expect(d.wrote()).toBe(false);
     });
@@ -466,7 +467,7 @@ describe.each(["stand-in", "em-web"] as const)("board gate, %s checks", (which) 
       const d = asXiao(appFor(projectOf(V3)));
       await expect(backup(d, plain, newSession(), makeCtx().ctx)).rejects.toMatchObject({
         code: "E_ESP_OTHER_BOARD",
-        message: containing("LoRa 32 V3"),
+        message: containing(boardLabel(V3.name)),
       });
     });
   });
@@ -783,7 +784,6 @@ describe("the stand-in checks", () => {
         usbIds: b.usbIds,
         embeddedPsram: b.embeddedPsram,
         appMarker: b.appMarker,
-        status: b.status,
       });
       const table = tableFor(b.flashSize);
       expect(em.espTableKind(b.name, table).kind).toBe("ours");

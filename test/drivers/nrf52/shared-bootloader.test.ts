@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { sharedBootloaderWarning } from "../../../src/drivers/nrf52/shared-bootloader";
+import {
+  sharedBootloaderWarning,
+  unknownBootloaderText,
+} from "../../../src/drivers/nrf52/shared-bootloader";
 import type { BootInfo } from "../../../src/wasm/types";
 
 function info(model: string, boardId: string): BootInfo {
@@ -55,6 +58,31 @@ describe("sharedBootloaderWarning", () => {
     const boards = ["xiao-nrf52840", "seeed-sensecap-solar", "rak4631", "rak-wismesh-tag"];
     for (const board of [...boards, "seeed-wio-tracker-l1"]) {
       expect(sharedBootloaderWarning(board, RAK_STOCK) ?? "").not.toContain("--serial");
+    }
+  });
+});
+
+describe("the unknown Board-ID text", () => {
+  it("quotes the id and names the board", () => {
+    const t = unknownBootloaderText("heltec-t114", "<b>x</b>");
+    expect(t).toContain('Board-ID ("<b>x</b>")');
+    expect(t).toContain("a board of this model: Heltec Mesh Node T114.");
+    expect(t).not.toContain("Elecrow");
+  });
+
+  it("says once how to leave the bootloader after a cancel", () => {
+    const button = unknownBootloaderText("heltec-t1", "x");
+    expect(button).toContain(
+      "Otherwise cancel: nothing has been written. The board then stays in its bootloader; to start its app again, press the T1's power button once.",
+    );
+    const none = unknownBootloaderText("seeed-t1000e", "x");
+    expect(none).toContain(
+      "to start its app again, force a restart, as it has no reset button: unplug the cable, press and hold the T1000-E's button, then connect the cable again",
+    );
+    for (const t of [button, none]) {
+      expect(t.match(/bootloader;/g)).toHaveLength(1);
+      expect(t.match(/written/g)).toHaveLength(1);
+      expect(t).not.toContain("..");
     }
   });
 });

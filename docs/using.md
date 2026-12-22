@@ -84,22 +84,25 @@ from each other. The
 
 ### nRF52840 (XIAO nRF52840, Heltec T1 and T096, LilyGo T-Echo, RAK3401)
 
-The Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1 and RAK WisMesh Tag work the
-same way. They appear in the list once an EmberMesh release that knows them is out.
+The Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1, RAK WisMesh Tag and Elecrow
+ThinkNode M3 work the same way. They appear in the list once an EmberMesh release that knows them is
+out. So does any newer board: the page itself shows each board's name, drive and button steps, so a
+board that is missing in this table is still covered.
 
-| Board                  | Bootloader drive          | Bluetooth update name |
-| ---------------------- | ------------------------- | --------------------- |
-| XIAO nRF52840          | `XIAO-BOOT`               | `XIAO_DFU`            |
-| Heltec T1              | `HeltecT1`                | `T1_DFU`              |
-| Heltec T096            | `HeltecT096`              | `T096_DFU`            |
-| LilyGo T-Echo          | `TECHOBOOT`               | `LGTE_DFU`            |
-| RAK3401                | `RAK3401` or `RAK4631`    | `3401_DFU`            |
-| RAK4631                | `RAK4631`                 | `4631_DFU`            |
-| Seeed T1000-E          | `T1000-E`                 | `T1KE_DFU`            |
-| SenseCAP Solar Node P1 | `SENSECAP` or `XIAO-BOOT` | `SCAP_DFU`            |
-| Heltec T114            | `HT-n5262`                | `T114_DFU`            |
-| Wio Tracker L1         | `TRACKER L1`              | `WTL1_DFU`            |
-| RAK WisMesh Tag        | `RAK4631`                 | `RTAG_DFU`            |
+| Board                  | Bootloader drive               | Bluetooth update name |
+| ---------------------- | ------------------------------ | --------------------- |
+| XIAO nRF52840          | `XIAO-BOOT`                    | `XIAO_DFU`            |
+| Heltec T1              | `HeltecT1`                     | `T1_DFU`              |
+| Heltec T096            | `HeltecT096`                   | `T096_DFU`            |
+| LilyGo T-Echo          | `TECHOBOOT`                    | `LGTE_DFU`            |
+| RAK3401                | `RAK3401` or `RAK4631`         | `3401_DFU`            |
+| RAK4631                | `RAK4631`                      | `4631_DFU`            |
+| Seeed T1000-E          | `T1000-E`                      | `T1KE_DFU`            |
+| SenseCAP Solar Node P1 | `SENSECAP` or `XIAO-BOOT`      | `SCAP_DFU`            |
+| Heltec T114            | `HT-n5262`                     | `T114_DFU`            |
+| Wio Tracker L1         | `TRACKER L1`                   | `WTL1_DFU`            |
+| RAK WisMesh Tag        | `RAK4631`                      | `RTAG_DFU`            |
+| Elecrow ThinkNode M3   | `ThinkNodeM3` or `ELECROWBOOT` | `TNM3_DFU`            |
 
 Some boards share a bootloader, so the drive cannot say which one is attached: a XIAO and a Solar
 Node, a RAK4631 and a factory WisMesh Tag, and a Wio Tracker L1 and the unsupported L1 1W. The first
@@ -112,6 +115,33 @@ button, then quickly connect the charging cable twice. The green LED stays solid
 drive appears after 10 to 15 seconds. It can take several tries. To force a restart (a unit stuck in
 its bootloader): unplug the cable, press and hold the button, then connect the cable again. It has a
 battery, so unplugging alone may not restart it.
+
+**Elecrow ThinkNode M3.** Nobody has tested EmberMesh on this board's hardware yet. It has one
+button and no reset button that we know of. The page gets it into its bootloader over USB, from
+EmberMesh. The other way in is the button: press and hold it for about 20 seconds, until the drive
+appears. To force a restart, press and hold it for about 10 seconds. It has a battery, so unplugging
+alone may not restart it. These times are Elecrow's instructions for the stock firmware, and we have
+not tested them. The Board-ID of Elecrow's stock bootloader is not known, so with that bootloader the
+page asks you to type `UNKNOWN` (see below). Please send us the drive's `INFO_UF2.TXT` with your
+report.
+
+Coming from Meshtastic on a ThinkNode M3, run the wipe image once first. Otherwise EmberMesh cannot
+open its storage, and the node gets a new identity at every start. **Back up first: the wipe erases the
+node's identity, contacts and Bluetooth bonds**, and also its channels and settings. The **Bootloader**
+tab offers the file to copy to the drive, if the release has one (see [The wipe .uf2](#the-wipe-uf2)).
+
+**A Board-ID the page does not know.** This applies to every nRF52840 board. The page reads the
+bootloader's Board-ID from the drive. If it names another board, the page refuses. If the page does
+not know it at all, it cannot confirm which board is attached. The first confirmation of an action
+then says so and asks you to type `UNKNOWN`. Firmware for the wrong board can damage it or leave it
+not starting, so go on only if you are sure which board you have. Until the Board-ID is known, you
+can only install images from a release, not a file of your own.
+
+If you cancel there, nothing has been written, but the board stays in its bootloader. The message says
+how to start its app again: press reset once, or, on a board without a reset button, force a restart.
+
+With an unknown Board-ID, a restore also refuses to install the app saved in another node's backup.
+Install a release first, then restore with **Data only**.
 
 These boards have a bootloader that shows a USB drive. **Connect** asks for one thing: the node's
 port (the App port below). It reads only which USB device that is (EmberMesh app, maint tool, other
@@ -134,8 +164,9 @@ If two nodes of the same kind are plugged in, the page may ask you which one to 
 it cannot tell which was checked. Unplug the other one and run it again.
 
 If the node runs other firmware, its port is not listed. Double-tap its reset button (on the Heltec
-T1, double-click the power button; on the T1000-E, use the button sequence above) so the bootloader drive appears, then choose the bootloader port.
-The same applies if no bootloader port shows up after the restart.
+T1, double-click the power button; on the T1000-E or ThinkNode M3, use the button as described above) so
+the bootloader drive appears, then choose the bootloader port. The same applies if no bootloader port
+shows up after the restart.
 
 On some boards the page cannot tell the bootloader port from the app port. It then asks "Is the board
 in its bootloader?". Answer yes only if the bootloader drive is showing.
@@ -309,8 +340,8 @@ On an nRF52840, restore writes the data (external flash, bonds, then `/lfs`) and
 back. With **Everything** that is the app saved in the backup, sent through the bootloader (DFU).
 With **Data only** it is the one already running, or, if the node has none, the one in the backup.
 If the node does not start, double-tap its reset button so the bootloader drive appears, then
-connect and restore. A T1000-E has no reset button: use its
-[button sequence](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401) instead.
+connect and restore. A T1000-E has no reset button, and we know of none on a ThinkNode M3: use the
+board's [button](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401) instead.
 
 ### Restore onto another node (clone an identity)
 
@@ -401,11 +432,13 @@ Steps the page runs:
    few seconds for that.
 5. Asks you to **double-press reset**: two presses within half a second (on the Heltec T1,
    double-click the power button). The T1000-E has no reset button: press and hold its button, then
-   quickly connect the charging cable twice, until the green LED stays solid. Until you do, the node shows nothing on USB. This is expected:
-   the update erased the app, and with no app OTAFIX waits in Bluetooth update mode. It advertises
-   under its Bluetooth update name (the table under [nRF52840](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401)). The double-press brings the UF2
-   drive and the bootloader port back. If the drive does not appear, the page offers the port
-   chooser and then **Try again**.
+   quickly connect the charging cable twice, until the green LED stays solid. On a ThinkNode M3, press
+   and hold its button for about 20 seconds (not tested). Until you do, the node shows nothing on USB.
+   This is expected: the update erased the app, and with no app OTAFIX waits in Bluetooth update mode.
+   It advertises under its Bluetooth update name (the table under
+   [nRF52840](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401)). The double-press
+   brings the UF2 drive and the bootloader port back. If the drive does not appear, the page offers the
+   port chooser and then **Try again**.
 6. Asks you to choose the bootloader drive again. It must report the new version.
 7. Checks it is still the same board, sends the wipe tool and checks every data area is blank. The
    wipe tool restarts the node into its UF2 drive by itself; if it does not come back, the page asks
@@ -421,7 +454,7 @@ from step 2 stays in the tab.
 
 To finish:
 
-1. Double-press reset so the UF2 drive appears (on a T1000-E, the button sequence of step 5).
+1. Double-press reset so the UF2 drive appears (on a T1000-E or ThinkNode M3, the button of step 5).
 2. Choose **Connect**. With the bootloader port, the device panel says the board is in its
    bootloader; it reads the drive only when an action starts.
 3. It now offers **Finish bootloader update**. It checks the drive
@@ -435,8 +468,8 @@ then connect and start it. If the node had already been wiped when the page clos
 **Restore** with the backup file you saved.
 
 A node with OTAFIX and no working app (for example after an install that was cut short) also waits in
-Bluetooth update mode. You can update it over Bluetooth with a DFU app, or double-press reset (on a T1000-E, the button
-sequence of step 5) to bring its USB drive back.
+Bluetooth update mode. You can update it over Bluetooth with a DFU app, or double-press reset (on a
+T1000-E or ThinkNode M3, the button of step 5) to bring its USB drive back.
 
 Your choices:
 
@@ -449,8 +482,8 @@ Your choices:
   bootloader: the drive shows and it runs nothing until you install firmware. Use it to hand a board
   on or to start clean with another firmware. The wipe tool stays in place of the app, so the node
   keeps coming back to its UF2 drive rather than Bluetooth update mode. If it ever shows nothing on
-  USB, the page says so: double-press reset (T1000-E: the button sequence of step 5) to bring the
-  drive back.
+  USB, the page says so: double-press reset (T1000-E and ThinkNode M3: the button of step 5) to bring
+  the drive back.
 
 ### The wipe .uf2
 
@@ -493,7 +526,8 @@ What to do:
    its USB port; the action's first dialog shows the rest).
 2. If it did not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840:
    double-tap reset; on a T1000-E, which has no reset button, hold its button and connect the cable
-   twice, or, while EmberMesh still runs, let the page restart it or type `start dfu`).
+   twice; on a ThinkNode M3, hold its button for about 20 seconds; or, while EmberMesh still runs on
+   either, let the page restart it or type `start dfu`).
 3. Use **Recover** (ESP32-S3) or **Restore** (nRF52840) with your backup file, or **Install** to put
    firmware back.
 
@@ -515,7 +549,8 @@ it when you ask for help.
 
 **No port is listed.** The node may run firmware that does not show up here, or the cable has no
 data lines. On an ESP32-S3, hold BOOT while you plug it in (a Heltec V3 may need the CP210x driver).
-On an nRF52840, double-tap reset so the bootloader drive appears (T1000-E: see the next entry).
+On an nRF52840, double-tap reset so the bootloader drive appears (T1000-E and ThinkNode M3: see
+**Double-tap reset** below).
 
 **"This node runs an EmberMesh image made for ..." / "This is not a ...".** The board you picked is not
 the one attached, or the wrong image was put on it. See
@@ -523,13 +558,19 @@ the one attached, or the wrong image was put on it. See
 
 **Double-tap reset.** Press the reset button twice quickly, within half a second. The Heltec T1 uses
 a double-click of the power button. The T1000-E has no reset button: press and hold its button,
-then quickly connect the charging cable twice. The bootloader drive appears. This is how you reach a board that
-runs other firmware or does not start.
+then quickly connect the charging cable twice. On a ThinkNode M3, which has no reset button that we
+know of, press and hold its button for about 20 seconds. The bootloader drive appears. This is how you
+reach a board that runs other firmware or does not start.
 
 **An nRF52840 with OTAFIX shows nothing on USB.** With no working app, OTAFIX waits in Bluetooth
 update mode and advertises as `<BOARD>_DFU` (for example `T1_DFU`). That is safe. Double-tap reset to
-bring its drive back (on a T1000-E, the button sequence above), or update it over Bluetooth with a DFU
-app.
+bring its drive back (on a T1000-E or ThinkNode M3, use the button, as above), or update it over
+Bluetooth with a DFU app.
+
+**The page asks you to type `UNKNOWN`.** It does not know the bootloader's Board-ID, so it cannot
+confirm which board is attached. See **A Board-ID the page does not know** under
+[nRF52840](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401). This is expected on a
+ThinkNode M3 with Elecrow's stock bootloader.
 
 **"Could not open the serial port" / port busy.** Another tab or program holds the port. Close serial
 monitors, other tabs of this site, other flasher pages and any tool such as `cargo xtask` or

@@ -1,7 +1,8 @@
-// What em-web does not know about a board: its name, maker and USB identity.
-// Keyed by the em board name; a test requires an entry for every board `boards()` returns. Entries may be ahead of the vendored em-web.
-import { boardUsb, type BoardUsb } from "../transport/usb-ids";
+// What the site shows about a board: its name, maker and USB identity. From em-web's board pages
+// (board-data.ts); the table below stands in for an em-web that has none.
+import { BOARD_USB, boardUsb, type BoardUsb } from "../transport/usb-ids";
 import type { Chip } from "../wasm/types";
+import { boardData } from "./board-data";
 
 export interface BoardUi {
   name: string;
@@ -28,9 +29,14 @@ const PA_ANTENNA =
 const NO_USB: BoardUsb = { app: [], bootloader: [], serialOnly: [], maint: [] };
 
 function usb(key: string): BoardUsb {
-  return boardUsb(key) ?? NO_USB;
+  return BOARD_USB[key] ?? NO_USB;
 }
 
+/**
+ * FROZEN FALLBACK, only for an em-web without `page` in `boards()`. Never add a board here: a new
+ * board comes from em-web (embermesh em-web/src/board_page.rs). Delete the table once the vendored
+ * em-web has pages.
+ */
 export const BOARD_UI: Readonly<Record<string, BoardUi>> = {
   "xiao-nrf52840": {
     name: "Seeed XIAO nRF52840",
@@ -223,7 +229,24 @@ export const BOARD_UI: Readonly<Record<string, BoardUi>> = {
   },
 };
 
-/** Display data of a board, or null for a name this table does not know. */
+/** Display data of a board, or null when there is none (or em-web's is malformed). */
 export function boardUi(name: string): BoardUi | null {
+  const data = boardData(name);
+  if (data.kind === "malformed") return null;
+  if (data.kind === "page") {
+    const { chip, page } = data;
+    return {
+      name: page.title,
+      maker: page.maker,
+      chip,
+      chipLabel: chip,
+      usb: boardUsb(name) ?? NO_USB,
+      ...(page.aliases === "" ? {} : { aliases: page.aliases }),
+      ...(page.check === null ? {} : { check: page.check }),
+      ...(page.antenna === null ? {} : { antenna: page.antenna }),
+      ...(page.connect === null ? {} : { connect: page.connect }),
+      ...(page.downloadMode === null ? {} : { downloadMode: page.downloadMode }),
+    };
+  }
   return Object.hasOwn(BOARD_UI, name) ? (BOARD_UI[name] ?? null) : null;
 }

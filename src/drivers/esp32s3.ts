@@ -18,7 +18,7 @@
 //
 // Payload bytes are never logged; only names, addresses and lengths.
 import { boardUi } from "../catalog/boards-ui";
-import { needsEspChecks } from "../catalog/policy";
+import { espUncheckable } from "../catalog/policy";
 import type {
   BackupFile,
   BackupFileName,
@@ -29,7 +29,7 @@ import type {
   TableKind,
 } from "../wasm/types";
 import { PortBroker, sleep, waitGone } from "../transport/serial";
-import { USB_IDS } from "../transport/usb-ids";
+import { USB_IDS, isCp2102 } from "../transport/usb-ids";
 import {
   APP_DESC_LEN,
   APP_DESC_OFFSET,
@@ -367,8 +367,11 @@ export class Esp32s3 implements DeviceDriver {
       });
     }
     // Many devices have this bridge, and a remembered port does not say which one it is: ask.
+    const listed = isCp2102(this.board)
+      ? `"CP2102 USB to UART Bridge" (the ${name})`
+      : `the USB to UART bridge of the ${name}`;
     const port = await ctx.ui.pickPort({
-      purpose: `Choose "CP2102 USB to UART Bridge" (the ${name}) in the browser's list, then press Connect. Unplug other devices with that name first: the browser cannot tell them apart.`,
+      purpose: `Choose ${listed} in the browser's list, then press Connect. Unplug other devices with that name first: the browser cannot tell them apart.`,
       filters: this.#filters,
     });
     this.#checkAbort(ctx);
@@ -378,7 +381,7 @@ export class Esp32s3 implements DeviceDriver {
   async #connect(ctx: RunCtx): Promise<EspSession> {
     if (this.#session) return this.#session;
     this.#checkAbort(ctx);
-    if (needsEspChecks(this.board) && this.#em.espChecks === null) {
+    if (espUncheckable(this.board, this.#em.espChecks !== null)) {
       throw this.#err(
         "ESP_BOARD_UNCHECKED",
         `This version of the site cannot check that a device is a ${boardLabel(this.board.name)}, so it does not connect to one.`,
