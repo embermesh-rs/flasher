@@ -24,7 +24,8 @@ Read [Before you start](#before-you-start) once. Then go to the section for what
    spaces and punctuation do not matter, and Enter chooses the first hit. **Used last** shows the
    boards you chose recently in this browser. **Hide untested boards** leaves out the
    [untested](#untested-boards) ones.
-2. Read **Before you connect**, which lists what to check on that board, then choose **Connect**. The
+2. If the page shows **Before you connect**, read it: it lists what to check on that board. Then
+   choose **Connect**. The
    page reads the node and shows what it found: the node's ID, what firmware it runs, the flash size.
    Nothing is written yet, and the node keeps running its app. (An nRF52840 shows only what its USB
    port says; the action's first dialog shows the rest.) If the node is not in the browser's list,
@@ -273,9 +274,9 @@ finds them all, and **Hide untested boards** leaves them out of the list.
 have bugs.** on the Install tab. Until you do, **Install** does nothing: choosing it moves you to the
 box and says "Tick the box above to install". The page remembers the tick for that board, in this
 browser only. It then says "You acknowledged this for <board> on this browser", with a **Clear**
-button that forgets it. Nothing else is held back: **Back up** and **Restore** never ask, and
-updating a node that already runs EmberMesh on that board needs no tick either. You can still back
-up and restore the node as usual.
+button that forgets it. Every install of a release on an untested board needs the tick, also an
+update of a node that already runs EmberMesh. Nothing else is held back: **Back up** and **Restore**
+never ask.
 
 **Tell us how it went.** We are looking for testers. After an install on an untested board the page
 asks you to report how it went, and a failed install offers **Report this failure**. Both open the

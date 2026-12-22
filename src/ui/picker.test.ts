@@ -118,6 +118,35 @@ describe("board list", () => {
     expect(picked).toEqual(["deck"]);
   });
 
+  it("treats punctuation alone as no search", () => {
+    recents.add("echo");
+    mount();
+    type(" - + ");
+    expect(rows()).toHaveLength(4);
+    expect(root.all().filter((e) => e.attrs.get("class") === "board top")).toEqual([]);
+    expect(find("recent").hidden).toBe(false);
+    enter();
+    expect(picked).toEqual([]);
+  });
+
+  it("marks and names the board Enter picks when it is not the first listed", () => {
+    const list_ = createBoardList(
+      [
+        { ...board("alias", "Acme", "Acme One"), aliases: "zed9" },
+        board("named", "Beta", "Beta Zed9"),
+      ],
+      recents,
+      (b) => picked.push(b.id),
+    );
+    root = list_.element as unknown as FakeElement;
+    type("zed9");
+    expect(rows()).toEqual(["alias", "named"]);
+    expect(row("named").attrs.get("class")).toBe("board top");
+    expect(find("enter-hint").textContent).toBe("Enter picks Beta Zed9.");
+    enter();
+    expect(picked).toEqual(["named"]);
+  });
+
   it("picks a board by its row", () => {
     row("echo").click();
     expect(picked).toEqual(["echo"]);

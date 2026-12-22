@@ -77,6 +77,9 @@ export class FakeElement {
   click(): void {
     if (!this.disabled) this.dispatch("click");
   }
+  scrollIntoView(): void {
+    // Nothing scrolls here.
+  }
   focus(): void {
     this.doc.activeElement = this;
   }

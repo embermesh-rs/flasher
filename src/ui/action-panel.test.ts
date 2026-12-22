@@ -49,6 +49,7 @@ function render(
     hasBackup: () => hasBackup,
     demo: false,
     releaseTag: () => null,
+    releaseLoading: () => false,
     untestedAcked: () => false,
     setUntestedAck: () => undefined,
     downloadVerified: () => Promise.resolve(),

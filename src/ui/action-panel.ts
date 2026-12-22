@@ -55,6 +55,8 @@ export interface ActionDeps {
   readonly demo: boolean;
   /** Tag of the release whose manifest verified, or null while none is loaded. */
   releaseTag(): string | null;
+  /** The release list or a manifest is still being fetched. */
+  releaseLoading(): boolean;
   /**
    * Fetch a file of the loaded release by its manifest path, check its size and SHA-256, and save
    * it to the user's computer. Rejects when the file does not verify; nothing is saved then.
@@ -129,7 +131,12 @@ function roleChoice(
   );
 }
 
-function verifyBox(file: string, tag: string | null, extra?: string): HTMLElement {
+function verifyBox(
+  file: string,
+  tag: string | null,
+  loading: boolean,
+  extra?: string,
+): HTMLElement {
   const row = (...c: Child[]): HTMLElement =>
     h("div", {}, h("span", { class: "k", "aria-hidden": "true" }, "✓"), h("span", {}, ...c));
   if (tag === null) {
@@ -139,7 +146,9 @@ function verifyBox(file: string, tag: string | null, extra?: string): HTMLElemen
       h(
         "div",
         { class: "warn" },
-        "No release manifest has been verified yet, so no file can be installed.",
+        loading
+          ? "The release is still being checked, so no file can be installed yet."
+          : "No release manifest has been verified yet, so no file can be installed.",
       ),
     );
   }
@@ -356,6 +365,9 @@ function wipeDownload(
     { type: "button", class: "btn small", "data-key": "wipe-uf2" },
     `Download ${name}`,
   );
+  // The board this file is for: a late answer must not show on another one.
+  const boardId = deps.getState().boardId;
+  const stillHere = (): boolean => deps.getState().boardId === boardId;
   const status = h("p", { class: "hint", role: "status" }, note ?? "");
   button.addEventListener("click", () => {
     button.disabled = true;
@@ -364,13 +376,13 @@ function wipeDownload(
       .downloadVerified(path, name)
       .then(() => {
         status.textContent = "";
-        if (note !== null) deps.update({ wipeNote: null });
+        if (note !== null && stillHere()) deps.update({ wipeNote: null });
       })
       .catch((e: unknown) => {
         // Kept in the state, so a re-render does not lose it.
         const text = `Not saved: ${describeError(e).text}`;
         status.textContent = text;
-        deps.update({ wipeNote: text });
+        if (stillHere()) deps.update({ wipeNote: text });
       })
       .finally(() => {
         button.disabled = false;
@@ -407,7 +419,10 @@ export function wipeUf2Field(
 }
 
 /** Why the loaded release (or the lack of one) has nothing to install on a board. */
-export function noFirmwareText(tag: string | null): string {
+export function noFirmwareText(tag: string | null, loading: boolean): string {
+  if (loading) {
+    return "The release is still loading, so there is nothing to install yet. Back up, restore and erase work in the meantime.";
+  }
   return tag === null
     ? "No release is loaded, so there is nothing to install. If the release list could not be loaded, use Retry above. Back up, restore and erase still work."
     : "No firmware for this board in this release. Choose another release above, or try again later.";
@@ -555,7 +570,8 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
     const ackOff = ackShown && ackBlocks(board, st.src, deps.untestedAcked(board.id));
     if (ackOff) go.setAttribute("aria-disabled", "true");
     else go.removeAttribute("aria-disabled");
-    // A disabled button says why: the passphrase rule and message, or that no node is connected.
+    // A disabled button says why: the passphrase rule and message, why there is nothing to install
+    // or to choose yet, or the missing tick.
     const why = [
       go.disabled && pwUsed && !passphraseDone(st) ? "pw-rule pw-msg" : "",
       go.disabled && whyId !== null ? whyId : "",
@@ -635,19 +651,25 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
       h(
         "p",
         { class: "lead" },
-        `Put an EmberMesh release on this node. ${
-          board.chip === "ESP32-S3"
-            ? "The app goes into slot ota_0 and the boot slot is reset."
-            : nrf52
-              ? "Sent to the bootloader over serial DFU, like a phone BLE update."
-              : "Written over SWD with read-back verify."
-        }`,
+        s.src === "local" && !deps.demo
+          ? "Put a firmware file from your computer on this node."
+          : `Put an EmberMesh release on this node. ${
+              board.chip === "ESP32-S3"
+                ? "The app goes into slot ota_0 and the boot slot is reset."
+                : nrf52
+                  ? "Sent to the bootloader over serial DFU, like a phone BLE update."
+                  : "Written over SWD with read-back verify."
+            }`,
       ),
       hint === null ? null : h("p", { class: "plain-note", "data-key": "update-hint" }, hint),
       s.src === "local" && !deps.demo
         ? localFileBox(s, deps)
         : board.roles.length === 0
-          ? h("div", { class: "warn", id: "install-why" }, noFirmwareText(deps.releaseTag()))
+          ? h(
+              "div",
+              { class: "warn", id: "install-why" },
+              noFirmwareText(deps.releaseTag(), deps.releaseLoading()),
+            )
           : h(
               "div",
               { class: "field" },
@@ -741,6 +763,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
           verifyBox(
             file,
             deps.releaseTag(),
+            deps.releaseLoading(),
             esp
               ? `The OTA package's signed header is checked for board ${board.id}, role ${role}`
               : undefined,
@@ -1163,7 +1186,9 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
           "dd",
           {},
           pin === null
-            ? "No OTAFIX package for this board in this release"
+            ? deps.releaseLoading()
+              ? "The release is still loading"
+              : "No OTAFIX package for this board in this release"
             : `${pinText}, Board-ID ${pin.boardId}, SoftDevice ${pin.softdevice}${selected?.chosen ? `, ${selected.chosen.pin.band} MHz` : ""}`,
         ),
       ),
@@ -1396,6 +1421,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
         verifyBox(
           image ?? (g === null ? "no OTAFIX package in this release" : "the package of your band"),
           tag,
+          deps.releaseLoading(),
           `Board-ID ${pin.boardId} in the manifest must match this bootloader`,
         ),
         h(

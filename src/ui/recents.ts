@@ -35,8 +35,11 @@ function parse(raw: string): string[] {
  */
 export function createRecents(storage?: StorageLike | null): Recents {
   let memory: string[] = [];
+  // The last write failed: storage still holds the older list, so this page's list wins.
+  let unsaved = false;
   const backing = (): StorageLike | null => (storage === undefined ? browserStorage() : storage);
   const get = (): string[] => {
+    if (unsaved) return [...memory];
     try {
       const raw = backing()?.getItem(KEY);
       if (raw !== null && raw !== undefined) return parse(raw);
@@ -51,8 +54,10 @@ export function createRecents(storage?: StorageLike | null): Recents {
       memory = [boardId, ...get().filter((id) => id !== boardId)].slice(0, RECENT_MAX);
       try {
         backing()?.setItem(KEY, JSON.stringify(memory));
+        unsaved = false;
       } catch {
         // Kept in memory only.
+        unsaved = true;
       }
     },
   };

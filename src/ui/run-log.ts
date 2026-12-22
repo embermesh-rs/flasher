@@ -24,6 +24,8 @@ export interface RunPanel extends RunView {
   onStop(handler: () => void): void;
   /** Show a message under the progress bar (or clear it with null). `begin` clears it. */
   setNote(content: Node | null): void;
+  /** Hide the panel and drop the run it shows. */
+  clear(): void;
 }
 
 const BADGE: Record<RunStatus, { cls: string; text: string }> = {
@@ -107,6 +109,15 @@ export function createRunPanel(): RunPanel {
     },
     setNote(content) {
       fill(note, ...(content === null ? [] : [content]));
+    },
+    clear() {
+      element.hidden = true;
+      log.textContent = "";
+      live.textContent = "";
+      note.replaceChildren();
+      fill(steps);
+      items = [];
+      open = null;
     },
     begin(t, labels) {
       element.hidden = false;

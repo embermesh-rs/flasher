@@ -91,9 +91,18 @@ export function snapshotFocus(root: ParentNode = document): () => void {
   };
 }
 
+/** How each host's folded sections were last seen, also while a tab does not show one. */
+const folds = new WeakMap<ParentNode, Map<string, boolean>>();
+
+/** Let the folded sections of `host` start afresh. */
+export function forgetFolds(host: ParentNode): void {
+  folds.delete(host);
+}
+
 /**
- * A folded section. It stays as the person left it when `host` is rebuilt: the old one is looked
- * up by `key` before it is replaced. `open` forces it open.
+ * A folded section. It stays as the person left it when `host` is rebuilt, also after a rebuild
+ * without it: the ones in `host` are noted by `key` before they are replaced. `open` is how it
+ * starts when the person has not seen it yet.
  */
 export function fold(
   host: ParentNode,
@@ -102,13 +111,18 @@ export function fold(
   open: boolean,
   ...children: Child[]
 ): HTMLDetailsElement {
-  const before = host.querySelector<HTMLDetailsElement>(`[data-key="${key}"]`);
+  const seen = folds.get(host) ?? new Map<string, boolean>();
+  folds.set(host, seen);
+  for (const old of host.querySelectorAll<HTMLDetailsElement>("[data-fold]")) {
+    const oldKey = old.dataset["fold"];
+    if (oldKey !== undefined) seen.set(oldKey, old.open);
+  }
   const details = h(
     "details",
-    { class: "fold", "data-key": key },
+    { class: "fold", "data-key": key, "data-fold": key },
     h("summary", { "data-key": `${key}-summary` }, title),
     ...children,
   );
-  details.open = open || before?.open === true;
+  details.open = seen.get(key) ?? open;
   return details;
 }
