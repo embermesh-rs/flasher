@@ -259,6 +259,16 @@ describe("opening through the worker client", () => {
 });
 
 describe("opening a backup", () => {
+  it("takes the last delivery state in the file, even when the clock went back", () => {
+    const line = (o: object): string => JSON.stringify(o) + "\n";
+    const jsonl = new TextEncoder().encode(
+      line({ type: "message", uid: "7", time: 90, conv: "dm:00", text: "x", delivery: "queued" }) +
+        line({ type: "delivery", uid: "7", time: 100, delivery: "sent" }) +
+        line({ type: "delivery", uid: "7", time: 90, delivery: "delivered" }),
+    );
+    expect(messagesCsv(jsonl)).toContain(",x,delivered,");
+  });
+
   it("decrypts with a sloppily typed passphrase and builds the downloads", () => {
     const file = ageEncrypt(sampleJsonl(true), PASS);
     const s = openBackup(file, "  Abandon ability able about above absent absorb ABSTRACT ");

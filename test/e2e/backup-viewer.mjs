@@ -22,7 +22,8 @@ async function page(width = 1280, init = stubSerial(), theme = "light") {
   p.on("pageerror", (e) => p.errors.push(String(e)));
   p.on("console", (m) => m.type() === "error" && p.errors.push(m.text()));
   p.on("request", (r) => {
-    if (!r.url().startsWith(BASE) && !/^(blob|data):/.test(r.url())) p.outside.push(r.url());
+    const u = new URL(r.url());
+    if (u.origin !== new URL(BASE).origin && !/^(blob|data):$/.test(u.protocol)) p.outside.push(r.url());
     if (r.method() !== "GET") p.outside.push(`${r.method()} ${r.url()}`);
   });
   await p.addInitScript(init);
@@ -118,6 +119,27 @@ await check("a wrong passphrase and a damaged file say so and show nothing", asy
     );
     assert((await p.locator("#bv-result-h").count()) === 0, "no result");
   }
+});
+
+await check("only the submitted pair opens, and leaving the page clears it", async () => {
+  const p = await page();
+  await p.goto(`${BASE}/#/backup`);
+  const go = p.locator("form.card button[type=submit]");
+  // A slow key derivation: edit the passphrase while the backup opens.
+  await open(p, ageEncrypt(sampleJsonl(), PASS, 14));
+  await p.locator("#bv-pass").fill("something-else");
+  if ((await p.locator("#bv-result-h").count()) === 0) assert(await go.isDisabled(), "one at a time");
+  await p.locator("#bv-result-h").waitFor();
+  // What the browser does before it keeps the page for Back.
+  await p.evaluate(() => dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+  assert((await p.locator("#bv-result-h").count()) === 0, "result cleared");
+  // Left while opening: the late reply is dropped.
+  await open(p, ageEncrypt(sampleJsonl(), PASS, 14));
+  await p.evaluate(() => dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+  await p.waitForTimeout(3000);
+  assert((await p.locator("#bv-result-h").count()) === 0, "late reply dropped");
+  await open(p, ageEncrypt(sampleJsonl(), PASS));
+  await p.locator("#bv-result-h").waitFor();
 });
 
 await browser.close();

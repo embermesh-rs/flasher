@@ -213,25 +213,19 @@ export function channelsCsv(jsonl: Uint8Array, secrets: boolean): string {
 }
 
 /**
- * Messages in file order. A `delivery` line is a later state of a message: the newest one for
- * each uid replaces the state written on the message line. `conv_name` is the contact or channel
+ * Messages in file order. A `delivery` line is a later state of a message: the last one for
+ * each uid replaces the state written on the message line. The T-Deck writes them in the order they
+ * happened; their times can go back when its clock is set. `conv_name` is the contact or channel
  * name for the conversation, when the backup has it.
  */
 export function messagesCsv(jsonl: Uint8Array): string {
   const contacts = new Map<string, string>();
   const channels = new Map<number, string>();
-  const latest = new Map<string, { time: number; delivery: string }>();
+  const latest = new Map<string, string>();
   eachLine(jsonl, (type, o) => {
     if (type === "contact") contacts.set(str(o, "public_key").slice(0, 12), str(o, "name"));
     else if (type === "channel") channels.set(num(o, "idx"), str(o, "name"));
-    else if (type === "delivery") {
-      const uid = str(o, "uid");
-      const time = num(o, "time");
-      const prev = latest.get(uid);
-      if (prev === undefined || time >= prev.time) {
-        latest.set(uid, { time, delivery: str(o, "delivery") });
-      }
-    }
+    else if (type === "delivery") latest.set(str(o, "uid"), str(o, "delivery"));
   });
   const convName = (conv: string): string => {
     if (conv.startsWith("dm:")) return contacts.get(conv.slice(3)) ?? "";
@@ -254,7 +248,7 @@ export function messagesCsv(jsonl: Uint8Array): string {
       str(o, "direction"),
       str(o, "sender"),
       str(o, "text"),
-      latest.get(uid)?.delivery ?? str(o, "delivery"),
+      latest.get(uid) ?? str(o, "delivery"),
       typeof route === "number" || typeof route === "string" ? route : "",
       typeof snr === "number" ? snr : "",
       o["flood"] === true,

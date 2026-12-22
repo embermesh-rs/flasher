@@ -15,13 +15,13 @@ export const MAX_BACKUP_BYTES = 128 * 1024 * 1024;
 
 export function mountBackupViewer(root: HTMLElement): void {
   let session: BackupSession | null = null;
+  // The open under way, if any. Its reply counts only while this still holds it.
+  let pending: symbol | null = null;
 
   const closeSession = (): void => {
     session?.close();
     session = null;
   };
-  // Leaving the page (or reloading) clears the plaintext too.
-  addEventListener("pagehide", closeSession);
 
   const fileInput = h("input", {
     id: "bv-file",
@@ -48,11 +48,21 @@ export function mountBackupViewer(root: HTMLElement): void {
 
   const refresh = (): void => {
     const ready = (fileInput.files?.length ?? 0) > 0 && normalizePassphrase(passInput.value) !== "";
-    if (ready) openBtn.removeAttribute("disabled");
+    if (ready && pending === null) openBtn.removeAttribute("disabled");
     else openBtn.setAttribute("disabled", "");
   };
   fileInput.addEventListener("change", refresh);
   passInput.addEventListener("input", refresh);
+  // Leaving the page (or reloading) clears the plaintext too, and what is on screen: the browser
+  // may show this same page again on Back.
+  addEventListener("pagehide", () => {
+    pending = null;
+    closeSession();
+    fill(result);
+    status.textContent = "";
+    passInput.value = "";
+    refresh();
+  });
 
   const showResult = (s: BackupSession): void => {
     const sum = s.summary;
@@ -199,7 +209,8 @@ export function mountBackupViewer(root: HTMLElement): void {
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     const f = fileInput.files?.[0];
-    if (f === undefined) return;
+    if (f === undefined || pending !== null) return;
+    const passphrase = passInput.value;
     closeSession();
     fill(result);
     message.textContent = "";
@@ -207,23 +218,33 @@ export function mountBackupViewer(root: HTMLElement): void {
       message.textContent = "This file is too large to be a backup.";
       return;
     }
-    openBtn.setAttribute("disabled", "");
+    const attempt = Symbol("open");
+    pending = attempt;
+    refresh();
     status.textContent = "Opening the backup. A long passphrase check can take a few seconds.";
     void (async () => {
       try {
         const bytes = new Uint8Array(await f.arrayBuffer());
         // The key derivation runs in a worker, so the status line stays live meanwhile.
-        const s = await openBackupInWorker(bytes, passInput.value);
+        const s = await openBackupInWorker(bytes, passphrase);
+        if (pending !== attempt) {
+          s.close();
+          return;
+        }
         // The passphrase is no longer needed.
         passInput.value = "";
         session = s;
         status.textContent = "";
         showResult(s);
       } catch (e) {
+        if (pending !== attempt) return;
         status.textContent = "";
         message.textContent = describeOpenError(e);
       } finally {
-        refresh();
+        if (pending === attempt) {
+          pending = null;
+          refresh();
+        }
       }
     })();
   });
