@@ -18,6 +18,7 @@ npx vite --port 5174 --strictPort &           # dev server, only for harness/dia
 
 export NODE_PATH=/path/to/node_modules
 node test/e2e/checks.mjs                # goal checks; PASS/FAIL lines, exit 1 on failure
+node test/e2e/backup-viewer.mjs         # the T-Deck backup page
 node test/e2e/axe.mjs                   # axe-core over the main screens
 node test/e2e/screenshots.mjs [filter]  # SHOT_DIR=... (default: the session scratchpad ux/)
 ```

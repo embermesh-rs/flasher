@@ -40,6 +40,7 @@ export const {
   unpackArchive,
   envelopeHeader,
   envelopeParse,
+  decryptBackup,
   MaintReceiver,
 } = api;
 
