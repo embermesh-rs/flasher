@@ -11,7 +11,7 @@ import { recover } from "../../src/ops/recover";
 import { restore } from "../../src/ops/restore";
 import { makeBackup, newSession, type MemorySession } from "../../src/ops/session";
 import type { BackupFileName, BoardInfo } from "../../src/wasm/types";
-import { tableEntry } from "../drivers/esp-fixtures";
+import { otaEntry, tableEntry } from "../drivers/esp-fixtures";
 import {
   ESP_BOARDS,
   G2,
@@ -292,6 +292,129 @@ describe.each(["stand-in", "em-web"] as const)("board gate, %s checks", (which) 
         }
       },
     );
+
+    describe("with Start fresh", () => {
+      const BOND = V3.flashSize - 0x64000;
+      const LFS = V3.flashSize - 0x60000;
+      /** Sectors of bond.bin and lfs.bin, which are erased in this order. */
+      const SECTORS = 4 + 0x60;
+      const withData = (name: string): FakeEsp => {
+        const d = starts[name]?.();
+        if (d === undefined) throw new Error("no start");
+        for (let i = BOND; i < V3.flashSize; i++) d.flash[i] = (i >>> 12) % 251;
+        return d;
+      };
+      type Req = Parameters<typeof flash>[1];
+      const requests: Record<string, () => Promise<Req>> = {
+        release: async () => ({ image: await release(V3), role: null, keepData: false }),
+        "local file": () =>
+          Promise.resolve({
+            image: localImage("x.bin", merged(V3, appFor(projectOf(V3))), true),
+            role: null,
+            keepData: false,
+          }),
+      };
+      /** An install that stops after `writes` writes or, past them all, `erased` data sectors. */
+      const stopped = async (
+        d: FakeEsp,
+        req: Req,
+        s: MemorySession,
+        writes: number,
+        erased = 0,
+      ) => {
+        const eraseData = d.eraseData.bind(d);
+        if (writes < 3) d.stopAfter = writes;
+        else {
+          d.eraseData = () => {
+            d.flash.fill(0xff, BOND, BOND + erased * 0x1000);
+            return Promise.reject(new Error("cable pulled"));
+          };
+        }
+        await expect(flash(d, req, s, makeCtx().ctx)).rejects.toMatchObject(
+          writes < 3 ? { code: "SERIAL_LOST" } : { message: containing("cable pulled") },
+        );
+        d.eraseData = eraseData;
+        d.calls = [];
+      };
+      const refused = async (d: FakeEsp, req: Req, s: MemorySession, why: string) => {
+        const t = makeCtx();
+        await expect(flash(d, req, s, t.ctx)).rejects.toMatchObject({
+          code: "E_NO_BACKUP",
+          message: containing(why),
+        });
+        expect(d.wrote()).toBe(false);
+        expect(t.ui.asked).toEqual([]);
+      };
+      const cases = ["EmberMesh", "foreign"].flatMap((name) =>
+        Object.keys(requests).map((kind) => [name, kind] as const),
+      );
+      const requestOf = (kind: string): Promise<Req> => {
+        const make = requests[kind];
+        if (make === undefined) throw new Error("no request");
+        return make();
+      };
+
+      it.each(cases)("runs again on a %s node with the first backup (%s)", async (name, kind) => {
+        const req = await requestOf(kind);
+        // After the app, otadata, the table, some of bond, some of lfs, and everything erased.
+        for (const [writes, erased] of [
+          [1, 0],
+          [2, 0],
+          [3, 0],
+          [3, 2],
+          [3, 14],
+          [3, SECTORS],
+        ] as const) {
+          const d = withData(name);
+          const s = sessionOf(d);
+          await stopped(d, req, s, writes, erased);
+          await flash(d, req, s, makeCtx().ctx);
+          expect(d.calls.at(-1), `${String(writes)} ${String(erased)}`).toBe("reset");
+          expect(d.flash.subarray(BOND).every((x) => x === 0xff)).toBe(true);
+          expect((await d.identify()).espNode?.layout).toBe("ours");
+        }
+      });
+
+      it.each(cases)("is refused on a %s node that ran in between (%s)", async (name, kind) => {
+        const req = await requestOf(kind);
+        const d = withData(name);
+        const s = sessionOf(d);
+        await stopped(d, req, s, 3, SECTORS);
+        // One byte of a new identity, in the last sector.
+        d.flash[LFS + 0x5f123] = 0x42;
+        await refused(d, req, s, "stored data");
+      });
+
+      it.each(cases)("is refused on a %s node with one sector changed (%s)", async (name, kind) => {
+        const req = await requestOf(kind);
+        for (const [at, why] of [
+          [BOND + 0x3fff, "Bluetooth pairings"],
+          [LFS + 0x7000, "stored data"],
+        ] as const) {
+          const d = withData(name);
+          const s = sessionOf(d);
+          await stopped(d, req, s, 3);
+          d.flash[at] = (d.flash[at] ?? 0) ^ 1;
+          await refused(d, req, s, why);
+        }
+      });
+
+      it("is refused when the new table is not this board's", async () => {
+        const d = withData("EmberMesh");
+        const s = sessionOf(d);
+        d.flash.set(FOREIGN_TABLE, 0x8000);
+        await refused(d, await requestOf("release"), s, "partition table");
+      });
+
+      it("is refused with another table when the node does not name its board", async () => {
+        const d = withData("foreign");
+        const s = sessionOf(d);
+        d.flash.set(tableFor(V3.flashSize), 0x8000);
+        d.flash.set(appFor(null), 0x10000);
+        await refused(d, await requestOf("release"), s, "partition table");
+      });
+    });
+
     it("a node with the table and an unmarked app is sent to Recover, not to another board", async () => {
       const e: unknown = await backup(
         node(G2, appImage(0x31)),
@@ -456,6 +579,21 @@ describe.each(["stand-in", "em-web"] as const)("board gate, %s checks", (which) 
         ),
       ).rejects.toMatchObject({ code: "E_ESP_OTHER_BOARD" });
       expect(d.wrote()).toBe(false);
+    });
+  });
+
+  it("a backup whose table lacks the slot that starts is refused for any app of another board", async () => {
+    const full = new Uint8Array(V3.flashSize).fill(0xff);
+    full.set(tableEntry(1, 0, 0xd000, 0x2000, "otadata"), 0x8000);
+    full.set(tableEntry(0, 0x10, 0x10000, 0x100000, "ota_0"), 0x8020);
+    full.set(tableEntry(0, 0x12, 0x110000, 0x100000, "ota_2"), 0x8040);
+    full.set(otaEntry(2), 0xd000);
+    full.set(appFor(projectOf(V3)), 0x10000);
+    const d = new FakeEsp(full, V3);
+    await checkEspLabel(d, full, "backup");
+    full.set(appFor(projectOf(SUPREME)), 0x110000);
+    await expect(checkEspLabel(d, full, "backup")).rejects.toMatchObject({
+      code: "E_ESP_OTHER_BOARD",
     });
   });
 

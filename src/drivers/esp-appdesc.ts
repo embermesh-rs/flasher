@@ -6,8 +6,8 @@
 //   type 1 subtype 0x00 is otadata.
 // - otadata: two 4 KiB sectors, each starting with esp_ota_select_entry_t { ota_seq u32,
 //   seq_label[20], ota_state u32, crc u32 }, crc = esp_rom_crc32_le(UINT32_MAX, &ota_seq, 4).
-//   The bootloader boots ota_((max valid seq - 1) % ota_count); with no valid entry, factory if
-//   there is one, else ota_0. States 3 (INVALID) and 4 (ABORTED) are skipped.
+//   The bootloader boots ota_((max valid seq - 1) % ota_count), by subtype: in a table with gaps
+//   that slot may not exist. With no valid entry, factory if there is one, else ota_0. States 3 (INVALID) and 4 (ABORTED) are skipped.
 // - App image: 24-byte header (magic 0xE9), first segment header (8 bytes), and the segment's
 //   data starts with esp_app_desc_t at image offset 0x20: magic 0xABCD5432, secure_version,
 //   reserv1[2], version[32] (+0x10), project_name[32] (+0x30), time[16] (+0x50), date[16] (+0x60).
@@ -90,21 +90,24 @@ export function otadataPartition(parts: readonly Partition[]): Partition | null 
   return parts.find((p) => p.type === 1 && p.subtype === 0) ?? null;
 }
 
-/** The app partition the bootloader starts, given the two otadata entries (null: none read). */
+/**
+ * The app partition the bootloader starts, given the two otadata entries (null: none read). Null
+ * when the table has no app, or not the slot the bootloader picks (a table with gaps): it then
+ * tries the other slots, so which app runs is not known.
+ */
 export function bootPartition(
   parts: readonly Partition[],
   entries: readonly Uint8Array[] | null,
 ): Partition | null {
-  const ota = parts
-    .filter((p) => p.type === 0 && p.subtype >= 0x10 && p.subtype < 0x20)
-    .sort((a, b) => a.subtype - b.subtype);
+  const ota = parts.filter((p) => p.type === 0 && p.subtype >= 0x10 && p.subtype < 0x20);
+  const slot = (n: number): Partition | null => ota.find((p) => p.subtype === 0x10 + n) ?? null;
   const factory = parts.find((p) => p.type === 0 && p.subtype === 0) ?? null;
   const seqs = (entries ?? []).map(otaSeq).filter((s): s is number => s !== null);
   if (seqs.length > 0 && ota.length > 0) {
     // Unsigned, as the bootloader counts: a sequence number of 0 wraps.
-    return ota[((Math.max(...seqs) - 1) >>> 0) % ota.length] ?? null;
+    return slot(((Math.max(...seqs) - 1) >>> 0) % ota.length);
   }
-  return factory ?? ota[0] ?? null;
+  return factory ?? slot(0);
 }
 
 export interface AppDesc {

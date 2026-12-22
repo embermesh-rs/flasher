@@ -20,6 +20,7 @@ import type { SessionBackup } from "./types";
 
 const TABLE_ADDR = 0x8000;
 const TABLE_LEN = 0x1000;
+const SECTOR = 0x1000;
 
 function names(boards: readonly string[]): string {
   return boards.map(boardLabel).join(" or ");
@@ -117,15 +118,36 @@ export function requireEspBackup(id: Identity, b: SessionBackup | null): void {
 }
 
 /**
- * The session backup an install relies on must be of the node as it is now, as `cargo xtask`
+ * Whether the backup still has all that is in a data window: every 4 KiB sector on the node is the
+ * backup's, or erased (nothing there to lose, as a stopped "Start fresh" leaves it).
+ */
+function savedOrErased(have: Uint8Array, saved: Uint8Array): boolean {
+  if (have.length !== saved.length) return false;
+  for (let at = 0; at < have.length; at += SECTOR) {
+    const now = have.subarray(at, at + SECTOR);
+    if (!bytesEqual(now, saved.subarray(at, at + SECTOR)) && !now.every((x) => x === 0xff)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The session backup an install relies on must hold what is on the node now, as `cargo xtask`
  * demands (check_current in xtask/src/backup/esp32s3/mod.rs): the same partition table and, with
- * `data`, the same bond store and /lfs. A node that ran since the backup may have written its data.
+ * `data`, the bond store and /lfs (savedOrErased). A node that ran since the backup may have
+ * written its data.
+ *
+ * An install of ours that stopped is not such a change, so it can be run again with the same
+ * backup: this board's own table is taken in place of the backup's when the data passes, unless
+ * `strictTable` (the node does not say which board it is).
  */
 export async function requireCurrentEspBackup(
   d: DeviceDriver,
   id: Identity,
   b: SessionBackup,
   data: boolean,
+  strictTable: boolean,
   ctx: RunCtx,
 ): Promise<void> {
   const old = (what: string): OpError =>
@@ -135,17 +157,19 @@ export async function requireCurrentEspBackup(
     );
   const now = id.espTable;
   const then = tableOf(b);
-  if (now === undefined || then === undefined || !bytesEqual(now, then)) {
+  const sameTable = now !== undefined && then !== undefined && bytesEqual(now, then);
+  // "embermesh": the node's table is this board's own.
+  if (!sameTable && (strictTable || then === undefined || id.firmware !== "embermesh")) {
     throw old("its partition table is another one now");
   }
-  if (!data) return;
+  if (!data && sameTable) return;
   const names: BackupFileName[] = ["bond.bin", "lfs.bin"];
   const got = await d.read(names, ctx);
   try {
     for (const name of names) {
       const have = got.get(name);
       const saved = b.files.get(name);
-      if (have === undefined || saved === undefined || !bytesEqual(have, saved)) {
+      if (have === undefined || saved === undefined || !savedOrErased(have, saved)) {
         throw old(
           `its ${name === "bond.bin" ? "Bluetooth pairings" : "stored data"} changed since. That is normal when the node ran in between (it starts again when you disconnect it), because it saves data while it runs`,
         );
@@ -226,6 +250,14 @@ export async function checkEspLabel(
   const { part, head } = await appOf(full);
   const app = em.espChecks.espAppBoard(head);
   refuseOtherBoard(d, app, layoutOf, of);
+  if (part === null) {
+    // Which app starts is not known (a table with gaps): none may be marked for another board.
+    for (const p of parsePartitions(full.subarray(TABLE_ADDR, TABLE_ADDR + TABLE_LEN))) {
+      if (p.type !== 0) continue;
+      const any = em.espChecks.espAppBoard(full.subarray(p.offset, p.offset + APP_HEAD_LEN));
+      refuseOtherBoard(d, any, [], of);
+    }
+  }
   if (layout === "none" || app.kind !== "unmarked" || d.board.appMarker == null) return;
   const slot = part === null ? head : full.subarray(part.offset, part.offset + part.size);
   if (namedTdeck(d, slot)) return;
