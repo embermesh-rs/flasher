@@ -27,6 +27,7 @@ export const KNOWN_KINDS = new Set([
   "wipe-dfu",
   "wipe-uf2",
   "otafix-dfu",
+  "gdfu-dfu",
   "em-web",
 ]);
 

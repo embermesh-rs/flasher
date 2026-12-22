@@ -1,7 +1,10 @@
 // The OTAFIX update rules (em-web's otafixCheck/otafixAfterCheck through ops/otafix-rules) and
 // the manifest's otafix entries.
 import { describe, expect, it, vi } from "vitest";
-import { otafixAccepts, otafixFor } from "../../src/catalog/policy";
+import { gdfuFor, gdfuTested, otafixAccepts, otafixFor } from "../../src/catalog/policy";
+import { setBoardData } from "../../src/catalog/board-data";
+import { readGdfuChecks } from "../../src/wasm/gdfu-checks";
+import { NRF_BOARD, NRF_PAGE } from "../board-pages";
 import type { ManifestFile, OtafixBootloader } from "../../src/catalog/types";
 import { validateManifest } from "../../src/catalog/manifest";
 import { otafixNotApplied, otafixVerdict, pinnedJson } from "../../src/ops/otafix-rules";
@@ -123,5 +126,63 @@ describe("manifest otafix-dfu entries", () => {
     expect(() =>
       validateManifest({ ...base, files: [file({ ...PIN, replacesBoardIds: [1] })] }, "v1.0.0"),
     ).toThrow("replacesBoardIds");
+  });
+});
+
+describe("manifest gdfu-dfu entries", () => {
+  const entry = (patch: Partial<OtafixBootloader>): unknown => ({
+    path: "tools/x_915_update-gdfu.zip",
+    size: 1,
+    sha256: "0".repeat(64),
+    kind: "gdfu-dfu",
+    board: RAK,
+    role: null,
+    bootloader: { ...PIN, name: "GDFU", band: "915", ...patch },
+  });
+  const listed = (patch: Partial<OtafixBootloader>): ReturnType<typeof gdfuFor> =>
+    gdfuFor(
+      validateManifest(
+        {
+          format: 1,
+          tag: "v1.0.0",
+          version: "1.0.0",
+          prerelease: false,
+          commit: "c".repeat(40),
+          created: "2026-12-07T10:00:00Z",
+          otaKey: cfg.ota,
+          files: [entry(patch)],
+        },
+        "v1.0.0",
+      ).files,
+      RAK,
+    );
+
+  it("offers a GDFU build under its band, never as OTAFIX", () => {
+    expect(listed({})["915"]?.bootloader?.band).toBe("915");
+    const file = listed({})["915"];
+    expect(file && otafixFor([file], RAK)).toBeNull();
+  });
+
+  it("never offers a missing or unknown band, or another name", () => {
+    expect(listed({ band: undefined })).toEqual({});
+    expect(listed({ band: "920" })).toEqual({});
+    expect(listed({ name: "OTAFIX" })).toEqual({});
+  });
+});
+
+describe("em-web's GDFU exports and pages", () => {
+  it("needs both functions, and refuses an answer it does not know", () => {
+    expect(readGdfuChecks({})).toBeNull();
+    expect(readGdfuChecks({ gdfuCheck: () => null })).toBeNull();
+    const rules = readGdfuChecks({ gdfuCheck: () => ({}), gdfuAfterCheck: () => undefined });
+    expect(() => rules?.gdfuCheck(RAK, "", "{}", false)).toThrow("does not know");
+  });
+
+  it("takes a page without gdfuTested as not tested", () => {
+    setBoardData([NRF_BOARD]);
+    expect(gdfuTested(NRF_BOARD.name)).toBe(false);
+    setBoardData([{ ...NRF_BOARD, page: { ...NRF_PAGE, gdfuTested: true } }]);
+    expect(gdfuTested(NRF_BOARD.name)).toBe(true);
+    setBoardData([]);
   });
 });

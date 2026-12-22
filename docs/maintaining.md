@@ -132,6 +132,22 @@ Wait for the proxy's list cache (5 minutes), and ask users to reload. A page tha
 signing key, remove it from `MANIFEST_PUBKEYS_HEX` and deploy: no manifest signed only by that key
 verifies any more.
 
+### GDFU bootloader
+
+A release lists GDFU updaters as manifest kind `gdfu-dfu`, one per board, bootloader Board-ID and
+radio band. Each has the same `dfu` and `bootloader` objects as `otafix-dfu`, with
+`bootloader.name` set to `GDFU` and `bootloader.band` set to `433`, `868` or `915`. The page never
+offers an entry with another name or band. The kind differs from `otafix-dfu` so that an older
+flasher ignores these files. They ship in the tools bundle like the OTAFIX updaters.
+
+The GDFU choice needs an em-web that exports `gdfuCheck` and `gdfuAfterCheck`. With an older one the
+page hides it and OTAFIX works as before. Going back from GDFU to OTAFIX also needs that em-web,
+since older rules refuse a `gdfu-` version.
+
+`gdfuTested` in `em-web/src/board_page.rs` says that the GDFU install passed on the bench on that
+board. Until then the page shows "Not tested on this board" and asks the user to accept that a failed
+install needs an SWD probe. A missing value means not tested. It is separate from `otafixTested`.
+
 ### Update em-web
 
 `vendor/em-web/` is the wasm the site runs. Replace it from a signed release, and commit the result so

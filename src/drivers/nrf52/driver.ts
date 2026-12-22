@@ -60,7 +60,8 @@ import { queryAppVersion, type AppQueryOptions } from "./app-query";
 import { DFU_BAUD, dfuDurationMs, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
 import { NRF52840_UNLOCK_REV, makeInitPacket, parseInitPacket, readDfuZip } from "./dfupkg";
 import {
-  bluetoothDfuText,
+  bootKindOfVersion,
+  noAppText,
   doublePressText,
   drivePromptText,
   driveText,
@@ -295,7 +296,7 @@ export class Nrf52 implements DeviceDriver {
     return this.#bootInfo;
   }
 
-  /** INFO_UF2.TXT as text, as read at identify (for em-web's OTAFIX checks). */
+  /** INFO_UF2.TXT as text, as read at identify (for em-web's bootloader checks). */
   get bootInfoText(): string | null {
     return this.#bootInfoText;
   }
@@ -588,7 +589,7 @@ export class Nrf52 implements DeviceDriver {
     const port =
       granted ??
       (await ctx.ui.pickPort({
-        purpose: `${choose ? "More than one node is attached: choose the one you want to work on. " : ""}Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
+        purpose: `${choose ? "More than one node is attached: choose the one you want to work on. " : ""}Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${this.#waitText()}`,
         filters,
       }));
     this.#checkAbort(ctx);
@@ -812,7 +813,7 @@ export class Nrf52 implements DeviceDriver {
     }
     await ctx.ui.instruct({
       title: "Put the board in its bootloader",
-      body: `${doublePressText(this.board.name)} so its bootloader drive appears, then continue.\n\nIf it shows nothing on USB: ${bluetoothDfuText(this.board.name)}`,
+      body: `${doublePressText(this.board.name)} so its bootloader drive appears, then continue.\n\nIf it shows nothing on USB: ${this.#waitText()}`,
       action: "Continue",
     });
     this.#checkAbort(ctx);
@@ -821,6 +822,12 @@ export class Nrf52 implements DeviceDriver {
       ctx,
       `Choose the ${boardLabel(this.board.name)}'s bootloader port in the list, then press Connect.`,
     );
+  }
+
+  /** Why the node may show nothing on USB, for the bootloader last read (if any). */
+  #waitText(): string {
+    const v = this.bootInfo?.version;
+    return noAppText(this.board.name, v === undefined ? undefined : bootKindOfVersion(v));
   }
 
   async #toBootloader(ctx: RunCtx): Promise<SerialPort> {
@@ -839,7 +846,7 @@ export class Nrf52 implements DeviceDriver {
 
   async #dfu(pkg: DfuPackage, label: DfuLabel, ctx: RunCtx): Promise<void> {
     const port = await this.#toBootloader(ctx);
-    if ((label === "wipe" || label === "otafix") && !this.#bootTrusted) {
+    if ((label === "wipe" || label === "bootloader") && !this.#bootTrusted) {
       // Between maint (which proved the device) and this write the port was chosen by hand: it
       // may be another board's, and these two cannot be taken back.
       throw this.#err(
@@ -874,7 +881,7 @@ export class Nrf52 implements DeviceDriver {
             {
               bin: send.bin,
               dat: send.dat,
-              kind: label === "otafix" ? "bootloader" : "application",
+              kind: label === "bootloader" ? "bootloader" : "application",
             },
             ctx,
             this.#dfuTiming,
@@ -891,7 +898,7 @@ export class Nrf52 implements DeviceDriver {
           this.#appAreaChanged = true;
           this.#bootPort = null;
           // Part of the image may be on the board now.
-          if (label !== "otafix") this.#appEnd = Math.max(this.#appEnd, send.bin.length);
+          if (label !== "bootloader") this.#appEnd = Math.max(this.#appEnd, send.bin.length);
         }
         throw this.#restate(e, "DFU_FAILED", `Sending ${label}`);
       }
@@ -899,7 +906,7 @@ export class Nrf52 implements DeviceDriver {
       padded?.bin.fill(0);
     }
     if (label === "app") this.#appEnd = dataEnd(pkg.bin);
-    else if (label !== "otafix") this.#appEnd = Math.max(this.#appEnd, pkg.bin.length);
+    else if (label !== "bootloader") this.#appEnd = Math.max(this.#appEnd, pkg.bin.length);
     this.#broken = false;
     this.#appAreaChanged = true;
     this.#bootPort = null;
@@ -920,9 +927,9 @@ export class Nrf52 implements DeviceDriver {
         this.#wiping = this.board.ext !== null;
         this.#forgetDriveBond();
         break;
-      case "otafix":
+      case "bootloader":
         // The board resets and the MBR copies the new bootloader into place: leave it alone for
-        // that. OTAFIX then starts in Bluetooth DFU mode (the app was erased), so the port comes
+        // that. It then waits for an update on its own link (OTAFIX: Bluetooth, GDFU: LoRa), so the port comes
         // back only once the user double-presses reset (waitBootloader). The drive must be read
         // again.
         this.#atBootloader(null);
@@ -1421,7 +1428,7 @@ export class Nrf52 implements DeviceDriver {
       const port =
         granted ??
         (await ctx.ui.pickPort({
-          purpose: `Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
+          purpose: `Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. ${this.#otherFirmwareText()}\n\n${this.#waitText()}`,
           filters: [...this.#usb.app, ...this.#usb.maint, ...this.#usb.bootloader],
         }));
       this.#checkAbort(ctx);
@@ -1694,7 +1701,7 @@ export class Nrf52 implements DeviceDriver {
     if (img.kind !== "nrf-dfu") {
       throw this.#err("BAD_IMAGE", `An nRF52840 cannot install a ${img.kind} image.`);
     }
-    if (img.label === "otafix") {
+    if (img.label === "bootloader") {
       // The bootloader takes a bootloader image only with the unlock revision; check it here too.
       let rev: number;
       try {

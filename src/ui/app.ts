@@ -7,15 +7,15 @@ import { parseBackup } from "../backup/archive";
 import { hasMagic } from "../backup/envelope";
 import { catalogBoards, withRelease } from "../catalog/boards";
 import { loadRelease, type Release } from "../catalog/manifest";
-import { otafixEnabled, otafixFor } from "../catalog/policy";
 import { loadReleaseTags, shippedPolicy } from "../catalog/releases";
 import { createDriver } from "../drivers";
 import type { DeviceDriver, Identity } from "../drivers/types";
 import { isNrf } from "../ops/common";
 import { opsDeps } from "../ops/deps";
 import { espBackupReason } from "../drivers/esp-board";
-import { otafixFinishOffered, otafixFinishOnDrive, otafixResumable } from "../ops/otafix";
-import { otafixVerdict } from "../ops/otafix-rules";
+import { otafixResumable } from "../ops/otafix";
+import { offerBootloader } from "./boot-offer";
+import { bootKindOfVersion } from "../drivers/nrf52/hints";
 import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
@@ -29,7 +29,7 @@ import { downloadBytes } from "./download";
 import { formatSize } from "./format";
 import { header } from "./header";
 import { createPicker } from "./picker";
-import { lightingFor } from "./rules";
+import { bootAsksAfterRun, lightingFor } from "./rules";
 import { createRunPanel, makeRunCtx, type RunView } from "./run-log";
 import { initialState, TAB_NAMES, type TabId, type UiBoard, type UiState } from "./state";
 import {
@@ -359,65 +359,28 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       nodeVersion: conn.stale ? null : (conn.identity.version ?? null),
       mustBackUp: conn.stale ? null : espBackupReason(conn.identity),
     };
-    // nRF52: the bootloader as INFO_UF2.TXT showed it, against the release's OTAFIX pin.
-    const info = isNrf(conn.driver) ? conn.driver.bootInfo : null;
-    const infoText = isNrf(conn.driver) ? conn.driver.bootInfoText : null;
-    if (info !== null && infoText !== null) {
-      out.bootloader = info.version;
-      // A board may have one package per bootloader Board-ID: take the one for this drive.
-      const j = journalRead();
-      const devId = isNrf(conn.driver) ? conn.driver.deviceId : null;
-      // A stopped run can be finished even where the site offers no new update.
-      const offersUpdate = otafixEnabled(base.id);
-      const stopped = otafixResumable(j, base.id, devId);
-      const entry = release
-        ? otafixFor(release.manifest.files, base.id, info.boardId, stopped)
-        : null;
-      const pin = entry?.bootloader ?? null;
-      if (entry !== null && pin !== null) {
-        // em-web decides (otafixCheck): E_OTAFIX_NOT_NEWER means it is already there.
-        const v = otafixVerdict(base.id, infoText, pin);
-        const current = !v.ok && v.current;
-        // The new bootloader is in, but the update stopped before the app went back on.
-        const fw = conn.identity.firmware;
-        const finish = otafixFinishOnDrive(j, base.id, fw, current, offersUpdate, devId);
-        if (offersUpdate || finish) {
-          out.otafixImage = entry.path;
-          out.otafixPin = pin;
-          out.otafix = current ? "current" : "stock";
-          out.otafixBlock = v.ok || current ? null : v.why;
-          out.otafixFinish = finish;
-        }
-      } else if (withRel.otafixPin) {
-        out.otafix = "na";
-        out.otafixBlock = `This release has no OTAFIX package for a bootloader with Board-ID ${info.boardId}.`;
-      }
-    } else if (
-      isNrf(conn.driver) &&
-      otafixFinishOffered(
+    if (isNrf(conn.driver)) {
+      const info = conn.driver.bootInfo;
+      const text = conn.driver.bootInfoText;
+      offerBootloader(
+        out,
+        release?.manifest.files ?? null,
+        {
+          firmware: conn.identity.firmware,
+          drive: info !== null && text !== null ? { info, text } : null,
+          deviceId: conn.driver.deviceId,
+        },
         journalRead(),
-        base.id,
-        conn.identity.firmware,
-        false,
-        conn.driver.deviceId,
-      )
-    ) {
-      // Connect read no drive: the board is in its bootloader and a stopped OTAFIX run is
-      // journalled for it. Finish is offered; its own identify checks the drive (the pinned
-      // bootloader, no app, the same device) and refuses otherwise.
-      const entry = release ? otafixFor(release.manifest.files, base.id, undefined, true) : null;
-      if (entry?.bootloader !== undefined) {
-        out.bootloader = "Checked when an action starts";
-        out.otafixImage = entry.path;
-        out.otafixPin = entry.bootloader;
-        out.otafix = "current";
-        out.otafixBlock = null;
-        out.otafixFinish = true;
-      }
+      );
     }
     return out;
   };
   const isConnected = (): boolean => (demo ? state.boardId !== null : conn !== null);
+
+  /** The bootloader choices are made again for a new node or release. */
+  function resetBootAsks(): void {
+    Object.assign(state, { bootChoice: null, blBand: null, blAck: false, blReinstall: false });
+  }
 
   async function selectRelease(tag: string): Promise<void> {
     const seq = ++loadSeq;
@@ -435,6 +398,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     }
     state.role = null;
     state.blFw = null;
+    resetBootAsks();
     renderAll();
   }
 
@@ -506,7 +470,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       const facts: Fact[] = [
         { label: board.idKind, value: board.deviceId, mono: true },
         { label: "Running", value: board.firmware },
-        board.otafix === "stock"
+        board.otafix === "stock" && bootKindOfVersion(board.bootloader) !== "gdfu"
           ? { label: "Bootloader", value: board.bootloader, badge: "Update suggested" }
           : { label: "Bootloader", value: board.bootloader },
         { label: "Flash", value: board.flash },
@@ -600,6 +564,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     connecting = true;
     connectError = null;
     connectNote = null;
+    resetBootAsks();
     ui.setSteps(base.chip === "nRF52840" ? CONNECT_STEPS : null);
     renderDevice();
     let driver: DeviceDriver | null = null;
@@ -993,6 +958,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       abort = null;
       state.running = false;
       state.rpass = "";
+      Object.assign(state, bootAsksAfterRun(state));
       picker.setDisabled(false);
       rel.setBusy(false);
       renderAll();

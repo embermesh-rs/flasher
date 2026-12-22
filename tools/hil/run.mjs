@@ -521,7 +521,7 @@ try {
       const pinned = updaterImg.entry.bootloader;
       log(`bootloader object: ${JSON.stringify(pinned)}`);
       for (const [img, label] of [
-        [updaterImg, "otafix"],
+        [updaterImg, "bootloader"],
         [wipeImg, "wipe"],
         ...(releaseImage ? [[releaseImage, "app"]] : []),
       ]) {
@@ -531,7 +531,7 @@ try {
           `nrfZip ${label}: ${img.entry.path} ok, bin ${z.bin.length} bytes, deviceType 0x${init.deviceType.toString(16)} deviceRev ${init.deviceRev} sdReq [${init.sdReq.map((x) => `0x${x.toString(16)}`).join(",")}]`,
         );
         if (label === "app" && z.bin.length > board.app.len) throw new Error("app does not fit the app area");
-        const kind = label === "otafix" ? "bootloader" : "application";
+        const kind = label === "bootloader" ? "bootloader" : "application";
         const sp = startPayload(kind, z.bin.length);
         log(`  START (${kind}): ${Buffer.from(sp).toString("hex")} erase wait ${eraseWaitMs(z.bin.length).toFixed(0)} ms`);
         z.bin.fill(0);
@@ -553,6 +553,8 @@ try {
           after: a.after,
           install: a["no-app"] ? null : releaseImage,
           wipe: wipeImg,
+          // The op itself is the person's choice of OTAFIX.
+          replaceGdfu: true,
           ...(a.out
             ? {
                 passphrase: passphrase(),

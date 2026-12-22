@@ -73,6 +73,8 @@ export interface BoardPage {
   hints: BootloaderHints | null;
   /** The OTAFIX update passed on the bench on this board. */
   otafixTested: boolean;
+  /** The GDFU install passed on the bench. Absent in an older em-web: not tested. */
+  gdfuTested?: boolean;
 }
 export interface BoardInfo {
   name: string;
@@ -245,6 +247,26 @@ export declare function otafixCheck(
 ): OtafixPlan;
 /** INFO_UF2.TXT after the update must show the pinned version and Board-ID: E_OTAFIX_NOT_APPLIED. */
 export declare function otafixAfterCheck(infoText: string, pinnedJson: string): void;
+
+// GDFU bootloader update rules (em-web). The pin is an OtafixPinned whose name is "GDFU".
+export interface GdfuPlan {
+  from: string;
+  to: string;
+  appBase: number;
+  /** The installed bootloader is not GDFU. */
+  switching: boolean;
+  /** The installed version is the pinned one. */
+  reinstall: boolean;
+}
+/**
+ * Optional exports: an older em-web has none, so they are not declared as functions here;
+ * src/wasm/gdfu-checks.ts looks for them.
+ */
+export interface GdfuChecks {
+  /** Throws E_GDFU_*, E_BOOT_INFO or E_LAYOUT. */
+  gdfuCheck(board: string, infoText: string, pinnedJson: string, reinstall: boolean): GdfuPlan;
+  gdfuAfterCheck(infoText: string, pinnedJson: string): void;
+}
 
 // maint codec (em-maint); the host retry policy is in TS
 export type MaintCmd = 1 | 2 | 3 | 4 | 5;

@@ -142,3 +142,20 @@ describe("journalNotice", () => {
     expect(n.body).toMatch(/nothing on it was changed/);
   });
 });
+
+describe("journal notice for a GDFU run", () => {
+  it("says LoRa for a stopped GDFU update, and to reinstall when the updater was not sent", () => {
+    const stopped = journalNotice({ op: "otafix", board: "heltec-t1", step: "wipe", boot: "gdfu" });
+    expect(stopped.body).toContain("over the LoRa radio");
+    expect(stopped.body).not.toContain("Bluetooth");
+    const unsent = journalNotice({
+      op: "otafix",
+      board: "heltec-t1",
+      step: "updater",
+      boot: "gdfu",
+      unsent: true,
+    });
+    expect(unsent.body).toContain("Reinstall to change the radio band");
+    expect(unsent.body).not.toContain("Finish bootloader update");
+  });
+});

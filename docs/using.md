@@ -411,13 +411,26 @@ For an nRF52840 that will not start, use **Restore** from the bootloader instead
 
 ## Update the bootloader (nRF52840)
 
-The **Bootloader** tab replaces the board's bootloader with OTAFIX. With it, a failed Bluetooth
-update falls back to the bootloader and does not leave the node unreachable. The tab shows the
-**Installed** and **Pinned** bootloader. If the node already runs the pinned version or newer, the
-page says there is nothing to do. If the release has no OTAFIX package for your bootloader, the tab
-says so.
+The **Bootloader** tab replaces the board's bootloader. There are two:
 
-**This wipes the node.** OTAFIX needs a full erase after the bootloader goes in. Bonds, `/lfs` and
+- **OTAFIX**: updates over Bluetooth from a phone nearby. A failed Bluetooth update falls back to
+  the bootloader and does not leave the node unreachable.
+- **GDFU**: updates over the LoRa radio through a GDFU sender. It has **no Bluetooth updates**, so
+  it is for repeaters and not for companions.
+
+**GDFU does not check who made an image.** Anyone in radio range with a GDFU sender can install
+firmware while the node waits in GDFU. That firmware could read the node's identity key. Choose GDFU
+only if you accept that. Finish an update soon, so the node does not stay waiting.
+
+You see the choice when the release has GDFU packages for your board, or when the drive reports GDFU.
+Connect does not read the drive, so at first OTAFIX is selected even on a GDFU node. The run then
+reads the drive. If the node runs GDFU and you did not choose OTAFIX yourself, it stops before
+anything is written and asks you to choose. Replacing GDFU with OTAFIX stops LoRa radio updates.
+Replacing OTAFIX or the stock bootloader with GDFU stops Bluetooth updates. The tab shows the **Installed** and **Pinned** bootloader. If the node
+already runs the pinned version or newer, the page says there is nothing to do. If the release has
+no package for your bootloader, the tab says so. See [GDFU](#gdfu) for what is different about it.
+
+**This wipes the node.** The new bootloader needs a full erase after the bootloader goes in. Bonds, `/lfs` and
 external flash are cleared. The page takes a backup first and will not start without one.
 
 **Keep the node on USB power until it finishes. Never unplug it.** If power is lost while the
@@ -446,11 +459,35 @@ Steps the page runs:
 8. Writes your identity and contacts back, if you chose that.
 9. Installs the app, or, with **No firmware**, sends the wipe tool again.
 
+### GDFU
+
+The steps are the ones above, with these differences:
+
+- **Radio band.** Pick 433, 868 or 915 MHz. Nothing is selected for you. The band must match the
+  board's radio hardware, the GDFU sender, and what is legal where you are. The bootloader drive
+  does not show the band, so the page cannot check it afterwards.
+- **Not tested on this board.** If you see this, tick the box. A failed bootloader install needs an
+  SWD probe to recover.
+- **No app.** A GDFU node with no working app waits for an update over the LoRa radio, not over
+  Bluetooth. It shows no drive or port on USB until you double-press reset. It is not broken. While
+  it waits, anyone in radio range with a sender can install firmware on it, so finish the update soon.
+- **Same version.** To change only the band, pick the new band and tick **Reinstall to change the
+  radio band**. A node with a newer GDFU is left alone.
+- **SoftDevice.** The drive must show the right SoftDevice line. If it has none, the page refuses.
+
+To go back to OTAFIX, choose **OTAFIX** on the same tab. It wipes the node like any bootloader
+update. This works only on boards where the page offers OTAFIX.
+
+A stopped run is finished with the bootloader it was installing. You cannot choose the other one
+until it is finished. One case cannot be finished: a reinstall that stopped while the updater was
+being sent. Run **Reinstall to change the radio band** again.
+
 ### Stopping at the double-press, and finishing later
 
-You can stop at step 5: close the instruction, or answer **Stop** to **Try again**. The node is safe.
-It waits in Bluetooth update mode with the new bootloader, and its data is still there. The backup
-from step 2 stays in the tab.
+You can stop at step 5: close the instruction, or answer **Stop** to **Try again**. The node is not
+broken. It waits for an update (OTAFIX: Bluetooth, GDFU: LoRa radio) with the new bootloader, and its
+data is still there. The backup from step 2 stays in the tab. With GDFU, finish soon: until you do,
+anyone in radio range with a sender can install firmware that could read the node's identity key.
 
 To finish:
 
@@ -467,8 +504,9 @@ did not finish and offers **Finish bootloader update**. It opens the Bootloader 
 then connect and start it. If the node had already been wiped when the page closed, finish, then use
 **Restore** with the backup file you saved.
 
-A node with OTAFIX and no working app (for example after an install that was cut short) also waits in
-Bluetooth update mode. You can update it over Bluetooth with a DFU app, or double-press reset (on a
+A GDFU node with no working app waits for a radio update in the same way. Finish its update or
+install firmware soon. A node with OTAFIX and no working app (for example after an install that was
+cut short) waits in Bluetooth update mode. You can update it over Bluetooth with a DFU app, or double-press reset (on a
 T1000-E or ThinkNode M3, the button of step 5) to bring its USB drive back.
 
 Your choices:
@@ -566,6 +604,10 @@ reach a board that runs other firmware or does not start.
 update mode and advertises as `<BOARD>_DFU` (for example `T1_DFU`). That is safe. Double-tap reset to
 bring its drive back (on a T1000-E or ThinkNode M3, use the button, as above), or update it over
 Bluetooth with a DFU app.
+
+**An nRF52840 with GDFU shows nothing on USB.** With no working app, GDFU waits for an update over
+the LoRa radio. It is not broken. Double-press reset to bring its drive back, and install firmware
+soon: GDFU does not check who made an image.
 
 **The page asks you to type `UNKNOWN`.** It does not know the bootloader's Board-ID, so it cannot
 confirm which board is attached. See **A Board-ID the page does not know** under

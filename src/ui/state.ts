@@ -1,5 +1,5 @@
 // UI state and the shapes the panels share.
-import type { OtafixBootloader } from "../catalog/types";
+import type { BootKind, GdfuBand, GdfuBootloader, OtafixBootloader } from "../catalog/types";
 import type { NodeVersion } from "../drivers/types";
 import type { Chip } from "../wasm/types";
 
@@ -19,6 +19,32 @@ export interface UiRegion {
   start: number;
   end: number;
   kind: RegionKind;
+}
+
+/** What the node's bootloader allows for one GDFU package (em-web's gdfuCheck). */
+export type GdfuOffer =
+  | { state: "ok" }
+  /** The installed version: only "Reinstall to change the radio band" applies. */
+  | { state: "same" }
+  | { state: "newer"; why: string }
+  | { state: "refused"; why: string };
+
+export interface UiGdfuPackage {
+  path: string;
+  pin: GdfuBootloader;
+  /** Absent until the drive has been read. */
+  offer?: GdfuOffer;
+}
+
+/** The GDFU choice of the Bootloader tab: the release's packages for this board, by band. */
+export interface UiGdfu {
+  packages: Partial<Record<GdfuBand, UiGdfuPackage>>;
+  /** The GDFU install passed on the bench on this board. */
+  tested: boolean;
+  /** The drive reports a GDFU bootloader. */
+  installed: boolean;
+  /** A GDFU update stopped after the new bootloader went on. */
+  finish: boolean;
 }
 
 /** What the panels need to know about a board. Layout and names are the catalog's; the device facts are not known until a driver connects. */
@@ -56,6 +82,12 @@ export interface UiBoard {
    * app area is blank): the Bootloader tab offers "Finish bootloader update".
    */
   otafixFinish?: boolean;
+  /** The drive reports a GDFU bootloader (set once an identify has read it). */
+  runsGdfu?: boolean;
+  /** GDFU, when the release and em-web offer it for this board; absent or null otherwise. */
+  gdfu?: UiGdfu | null;
+  /** The bootloader a stopped run was installing: it is finished before another is chosen. */
+  lockedBoot?: BootKind;
   /** Manifest path of the board's wipe .uf2 (a plain download), if the release has one. */
   wipeUf2?: string | null;
   /** The firmware version the connected node reported at Connect (null: not reported). */
@@ -130,6 +162,14 @@ export interface UiState {
   blFw: RoleId | "none" | null;
   blAfter: "restore" | "fresh";
   blSave: boolean;
+  /** Which bootloader is chosen; null: the default for the node (ui/rules.ts bootChoice). */
+  bootChoice: BootKind | null;
+  /** GDFU's radio band. Never preselected. */
+  blBand: GdfuBand | null;
+  /** "A failed bootloader install needs an SWD probe", ticked for an untested board. */
+  blAck: boolean;
+  /** "Reinstall to change the radio band". */
+  blReinstall: boolean;
   lastBk: SavedBackup | null;
   running: boolean;
   /** Install from the signed release, or from a file of the user's own (unverified). */
@@ -168,6 +208,10 @@ export function initialState(boardId: string | null): UiState {
     blFw: null,
     blAfter: "restore",
     blSave: true,
+    bootChoice: null,
+    blBand: null,
+    blAck: false,
+    blReinstall: false,
     lastBk: null,
     running: false,
     src: "release",

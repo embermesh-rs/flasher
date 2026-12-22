@@ -5,7 +5,7 @@
 // regions and drops to the bootloader. The drive's CURRENT.UF2 covers [app base, 0xED000) like
 // the Adafruit bootloader's, so the bond store is in it.
 import type { VerifiedImage } from "../../src/catalog/manifest";
-import type { OtafixBootloader } from "../../src/catalog/types";
+import type { GdfuBootloader, OtafixBootloader } from "../../src/catalog/types";
 import { Nrf52, type Nrf52Options } from "../../src/drivers/nrf52/driver";
 import type { RunCtx } from "../../src/drivers/types";
 import { backup } from "../../src/ops/backup";
@@ -22,8 +22,14 @@ const RAK_BOOT = { bootVid: 0x239a, bootPid: 0x00b3 };
 /** Where the Adafruit bootloader's CURRENT.UF2 ends (its user flash end). */
 const DRIVE_END = 0xed000;
 
-export function infoText(version: string, boardId = "RAK4631-R", model = "RAK4631"): string {
-  return `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: ${model}\nBoard-ID: ${boardId}\n`;
+export function infoText(
+  version: string,
+  boardId = "RAK4631-R",
+  model = "RAK4631",
+  softdevice?: string,
+): string {
+  const sd = softdevice === undefined ? "" : `SoftDevice: ${softdevice}\n`;
+  return `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: ${model}\nBoard-ID: ${boardId}\n${sd}`;
 }
 export const STOCK = "0.6.1";
 /** The Board-ID the stock RAK bootloader reports (OTAFIX reports PIN.boardId). */
@@ -37,6 +43,14 @@ export const PIN: OtafixBootloader = {
   upstreamUrl: "https://example.invalid/update-rak4631_bootloader.uf2",
   upstreamSha256: "a".repeat(64),
 };
+
+export const GDFU_PIN: GdfuBootloader = {
+  ...PIN,
+  name: "GDFU",
+  version: "gdfu-2026.12.3-em1",
+  band: "915",
+};
+export const SD = "S140 version 6.1.1";
 
 function pattern(n: number, seed: number): Uint8Array {
   return Uint8Array.from({ length: n }, (_, i) => (i * seed + 11) & 0xff);
@@ -81,6 +95,8 @@ export interface RigOptions {
   bootBoardId?: string;
   /** INFO_UF2.TXT Model (default: the RAK4631's). */
   model?: string;
+  /** The updater is GDFU's, and the drive prints a `SoftDevice:` line. */
+  gdfu?: boolean;
 }
 
 export class NrfRig {
@@ -100,6 +116,7 @@ export class NrfRig {
   /** The Board-ID the updated bootloader reports. */
   updaterBoardId = PIN.boardId;
   readonly #model: string;
+  readonly gdfu: boolean;
   /** The wipe tool erases the data (false: a broken wipe that leaves it). */
   wipeErases = true;
   /** CURRENT.UF2 covers the bond store (false: only the app area, like a short drive). */
@@ -132,15 +149,17 @@ export class NrfRig {
     if (b === undefined) throw new Error("no board");
     this.fb = new FakeBoard(b, { ...RAK_BOOT, ...o.board });
     this.#model = o.model ?? "RAK4631";
-    this.fb.infoText = infoText(o.bootVersion ?? STOCK, o.bootBoardId ?? STOCK_ID, this.#model);
-    this.updaterWrites = PIN.version;
+    this.gdfu = o.gdfu === true;
+    const sd = this.gdfu ? SD : undefined;
+    this.fb.infoText = infoText(o.bootVersion ?? STOCK, o.bootBoardId ?? STOCK_ID, this.#model, sd);
+    this.updaterWrites = this.gdfu ? GDFU_PIN.version : PIN.version;
     const fb = this.fb;
     const become = fb.become.bind(fb);
     fb.become = (p) => {
       if (p === "app" && startsWith(fb.appArea, this.updaterBin)) {
         this.updates++;
         if (this.updaterWrites !== null) {
-          fb.infoText = infoText(this.updaterWrites, this.updaterBoardId, this.#model);
+          fb.infoText = infoText(this.updaterWrites, this.updaterBoardId, this.#model, sd);
         }
         // The bootloader self-update leaves the app area erased.
         fb.appArea.fill(0xff);
@@ -211,7 +230,7 @@ export class NrfRig {
     };
   }
 
-  /** Sign the release images (maint, companion app, wipe, OTAFIX updater) for this board. */
+  /** Sign the release images (maint, companion app, wipe, updater) for this board. */
   async sign(pin: Partial<OtafixBootloader> = {}): Promise<Images> {
     const board = this.fb.board.name;
     const [maint, app, wipe, updater] = await verified([
@@ -240,12 +259,12 @@ export class NrfRig {
         extra: { dfu: { sdReq: [0xb6] } },
       },
       {
-        path: `tools/${board}_update-otafix.zip`,
+        path: `tools/${board}_update-${this.gdfu ? "gdfu" : "otafix"}.zip`,
         bytes: dfuZip(this.updaterBin, [0xb6], "bootloader"),
-        kind: "otafix-dfu",
+        kind: this.gdfu ? "gdfu-dfu" : "otafix-dfu",
         board,
         role: null,
-        extra: { dfu: { sdReq: [0xb6] }, bootloader: { ...PIN, ...pin } },
+        extra: { dfu: { sdReq: [0xb6] }, bootloader: { ...(this.gdfu ? GDFU_PIN : PIN), ...pin } },
       },
     ]);
     if (!maint || !app || !wipe || !updater) throw new Error("images missing");

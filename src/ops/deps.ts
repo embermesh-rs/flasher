@@ -8,6 +8,7 @@ import type {
   BoardInfo,
   EspChecks,
   EspReleaseLayout,
+  GdfuChecks,
   OtafixPlan,
   OtaInfo,
   TableKind,
@@ -26,6 +27,8 @@ export interface OpsEm extends ArchiveCodec {
   checkForeign(board: string, image: Uint8Array, espTable?: Uint8Array): Verdict;
   otafixCheck(board: string, infoText: string, pinnedJson: string): OtafixPlan;
   otafixAfterCheck(infoText: string, pinnedJson: string): void;
+  /** The GDFU rules; null with an em-web that does not have them. */
+  gdfu: GdfuChecks | null;
 }
 
 export interface OpsDeps {

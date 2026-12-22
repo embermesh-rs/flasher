@@ -2,8 +2,8 @@
 // the driver, session and run context, and tests pass in fakes.
 import type { Release } from "../catalog/manifest";
 import { localImage } from "../catalog/manifest";
-import { installImages, otafixFor } from "../catalog/policy";
-import type { ManifestFile } from "../catalog/types";
+import { gdfuCandidates, installImages, otafixFor } from "../catalog/policy";
+import type { GdfuBand, ManifestFile } from "../catalog/types";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import { OpError, isNrf } from "../ops/common";
 import { backup } from "../ops/backup";
@@ -27,7 +27,7 @@ import type {
 } from "../ops/types";
 import type { BackupFileName } from "../wasm/types";
 import { formatSize } from "./format";
-import { skipBackupChosen } from "./rules";
+import { bootChoice, skipBackupChosen } from "./rules";
 import type { SavedBackup, TabId, UiBoard, UiState } from "./state";
 import { TAB_NAMES } from "./state";
 
@@ -268,7 +268,7 @@ async function run(tab: TabId, i: ActionInput, ops: Ops): Promise<ActionResult> 
     case "bootloader": {
       const saved: { name?: string; size?: number } = {};
       const req = await otafixRequest(i, saved);
-      if (board.otafixFinish === true) {
+      if (finishingBoot(board, s)) {
         // A backup file opened on the Restore tab is where the data comes back from.
         const bytes = s.bk?.bytes;
         const fin: OtafixFinishRequestNrf =
@@ -292,20 +292,59 @@ async function run(tab: TabId, i: ActionInput, ops: Ops): Promise<ActionResult> 
   }
 }
 
-/** The Bootloader tab: the board's OTAFIX updater, wipe tool and chosen app, all fetched and checked. */
+function finishingBoot(board: UiBoard, s: UiState): boolean {
+  return bootChoice(board, s) === "gdfu"
+    ? board.gdfu?.finish === true
+    : board.otafixFinish === true;
+}
+
+/**
+ * The GDFU packages to run with: the chosen band's, or any band's to finish a run. One per
+ * Board-ID: the operation takes the one for the drive it reads.
+ */
+function gdfuUpdaters(i: ActionInput, release: Release): [ManifestFile, ...ManifestFile[]] {
+  const { state: s, board } = i;
+  const g = board.gdfu;
+  let band: GdfuBand | undefined;
+  if (g?.finish !== true) {
+    if (s.blBand === null) throw new OpError("E_BAD_REQUEST", "Choose a radio band first.");
+    if (g?.tested !== true && !s.blAck) {
+      throw new OpError(
+        "E_NOT_ACKNOWLEDGED",
+        "GDFU is not tested on this board: tick the box about the SWD probe first.",
+      );
+    }
+    band = s.blBand;
+  }
+  const [first, ...rest] = gdfuCandidates(release.manifest.files, board.id, band);
+  if (first === undefined) {
+    throw new OpError(
+      "E_BAD_IMAGE",
+      `Release ${release.tag} has no GDFU package for ${board.name}${band === undefined ? "" : ` on ${band} MHz`}.`,
+    );
+  }
+  return [first, ...rest];
+}
+
+/** The Bootloader tab: the board's OTAFIX or GDFU updater, wipe tool and chosen app, all fetched and checked. */
 async function otafixRequest(
   i: ActionInput,
   saved: { name?: string; size?: number },
 ): Promise<OtafixRequestNrf> {
   const { state: s, board, ctx } = i;
   if (board.chip !== "nRF52840") {
-    throw new OpError("E_UNSUPPORTED", "The OTAFIX bootloader is for nRF52840 boards only.");
+    throw new OpError("E_UNSUPPORTED", "Bootloader updates are for nRF52840 boards only.");
   }
   const release = requireRelease(i.release);
   const files = release.manifest.files;
   // One package per bootloader Board-ID: take the one for the drive identify read.
   const driveId = isNrf(i.driver) ? i.driver.bootInfo?.boardId : undefined;
-  const updater = otafixFor(files, board.id, driveId, board.otafixFinish === true);
+  const boot = bootChoice(board, s);
+  const name = boot === "gdfu" ? "GDFU" : "OTAFIX";
+  let updater: ManifestFile | null;
+  let others: ManifestFile[] = [];
+  if (boot === "gdfu") [updater, ...others] = gdfuUpdaters(i, release);
+  else updater = otafixFor(files, board.id, driveId, board.otafixFinish === true);
   if (updater === null) {
     throw new OpError(
       "E_BAD_IMAGE",
@@ -330,14 +369,21 @@ async function otafixRequest(
   }
   ctx.log(
     "info",
-    `Fetching the OTAFIX updater, wipe tool and app from ${release.tag} and checking them ...`,
+    `Fetching the ${name} updater, wipe tool and app from ${release.tag} and checking them ...`,
   );
+  const fetched = await release.fetchVerified(updater, ctx.signal);
+  const otherUpdaters = [];
+  for (const f of others) otherUpdaters.push(await release.fetchVerified(f, ctx.signal));
   const req: OtafixRequestNrf = {
-    updater: await release.fetchVerified(updater, ctx.signal),
+    updater: fetched,
     wipe: await release.fetchVerified(wipe, ctx.signal),
     install: appEntry === null ? null : await release.fetchVerified(appEntry, ctx.signal),
     after: role === null ? "fresh" : s.blAfter,
   };
+  if (otherUpdaters.length > 0) req.otherUpdaters = otherUpdaters;
+  if (boot === "gdfu" && s.blReinstall) req.reinstall = true;
+  // Only a choice the person made counts, never the preselection.
+  if (boot === "otafix" && s.bootChoice === "otafix") req.replaceGdfu = true;
   if (s.blSave) {
     req.passphrase = s.enc ? s.pw1 : null;
     req.save = async (name, bytes) => {

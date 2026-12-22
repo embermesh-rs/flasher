@@ -61,6 +61,7 @@ const KNOWN_KINDS: readonly string[] = [
   "wipe-dfu",
   "wipe-uf2",
   "otafix-dfu",
+  "gdfu-dfu",
   "em-web",
 ];
 
@@ -230,6 +231,8 @@ function entry(raw: unknown, index: number): ManifestFile {
       upstreamUrl: str(bl, "upstreamUrl"),
       upstreamSha256: str(bl, "upstreamSha256"),
     };
+    const band = bl["band"];
+    if (typeof band === "string") out.bootloader.band = band;
     const rep = bl["replacesBoardIds"];
     if (rep !== undefined) {
       if (!Array.isArray(rep) || !rep.every((x) => typeof x === "string")) {

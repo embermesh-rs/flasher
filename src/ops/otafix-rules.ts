@@ -19,7 +19,7 @@ export function pinnedJson(p: OtafixBootloader): string {
   return JSON.stringify(out);
 }
 
-function sentence(text: string): string {
+export function sentence(text: string): string {
   const t = text.trim();
   const s = t.charAt(0).toUpperCase() + t.slice(1);
   return /[.!?]$/.test(s) ? s : `${s}.`;

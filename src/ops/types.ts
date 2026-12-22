@@ -50,6 +50,15 @@ export type OtafixRequest = {
   updater: ImageSource;
   after: "restore" | "fresh";
   install: ImageSource | null;
+  /** GDFU only: install the version already there again, to change the radio band. */
+  reinstall?: boolean;
+  /**
+   * The packages for the board's other Board-IDs (XIAO and XIAO Sense). The run takes the one
+   * that fits the drive identify reads.
+   */
+  otherUpdaters?: ImageSource[];
+  /** OTAFIX only: the person chose OTAFIX, so it may replace an installed GDFU. */
+  replaceGdfu?: boolean;
 };
 
 export type FlashOp = (d: DeviceDriver, r: FlashRequest, s: Session, ctx: RunCtx) => Promise<void>;

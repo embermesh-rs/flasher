@@ -2,7 +2,7 @@
 import type { BoardInfo, Chip } from "../wasm/types";
 import type { RoleId } from "../ui/state";
 import { boardData } from "./board-data";
-import type { ManifestFile } from "./types";
+import { GDFU_BANDS, type GdfuBand, type GdfuBootloader, type ManifestFile } from "./types";
 
 /**
  * Fallback only: used for an em-web that does not report `BoardInfo.status` (absent or null). A newer em-web says
@@ -165,4 +165,61 @@ export function otafixAccepts(f: ManifestFile, driveBoardId: string): boolean {
   const bl = f.bootloader;
   if (bl === undefined) return false;
   return bl.boardId === driveBoardId || (bl.replacesBoardIds ?? []).includes(driveBoardId);
+}
+
+export function isGdfuBand(v: unknown): v is GdfuBand {
+  return GDFU_BANDS.some((b) => b === v);
+}
+
+/** The entry's bootloader when it is a GDFU build that names a known band, else null. */
+export function gdfuPin(f: ManifestFile): GdfuBootloader | null {
+  const bl = f.bootloader;
+  if (f.kind !== "gdfu-dfu" || bl?.name !== "GDFU") return null;
+  const { band } = bl;
+  return isGdfuBand(band) ? { ...bl, band } : null;
+}
+
+/**
+ * The GDFU updater packages of a board, one per band. With the drive's Board-ID, only those whose
+ * `boardId` or `replacesBoardIds` names it.
+ */
+export function gdfuFor(
+  files: readonly ManifestFile[],
+  board: string,
+  driveBoardId?: string,
+): Partial<Record<GdfuBand, ManifestFile>> {
+  const out: Partial<Record<GdfuBand, ManifestFile>> = {};
+  for (const f of files) {
+    const pin = gdfuPin(f);
+    if (pin === null || f.board !== board) continue;
+    if (driveBoardId !== undefined && !otafixAccepts(f, driveBoardId)) continue;
+    // A package for this very Board-ID wins over one that only replaces it.
+    if (pin.boardId === driveBoardId) out[pin.band] = f;
+    else out[pin.band] ??= f;
+  }
+  return out;
+}
+
+/**
+ * Every GDFU package a run may need before the drive's Board-ID is known: one per Board-ID, of
+ * `band` when given (a XIAO and a XIAO Sense are one board with two packages).
+ */
+export function gdfuCandidates(
+  files: readonly ManifestFile[],
+  board: string,
+  band?: GdfuBand,
+): ManifestFile[] {
+  const out = new Map<string, ManifestFile>();
+  for (const f of files) {
+    const pin = gdfuPin(f);
+    if (pin === null || f.board !== board || (band !== undefined && pin.band !== band)) continue;
+    if (!out.has(pin.boardId)) out.set(pin.boardId, f);
+  }
+  return [...out.values()];
+}
+
+/** Whether the GDFU install passed on the bench on this board. Unsaid is no. */
+export function gdfuTested(board: string): boolean {
+  const data = boardData(board);
+  return data.kind === "page" && data.page.gdfuTested === true;
 }

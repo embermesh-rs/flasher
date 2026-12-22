@@ -401,6 +401,85 @@ describe("bootloader", () => {
   });
   const nrfBoard = (): UiBoard => ({ ...board("nRF52840", NRF), roles: ["companion", "repeater"] });
 
+  describe("GDFU", () => {
+    const gdfu = (band: string): ManifestFile => ({
+      ...pin("RAK4631-R", []),
+      kind: "gdfu-dfu",
+      path: `tools/gdfu-${band}.zip`,
+      bootloader: {
+        name: "GDFU",
+        version: "gdfu-2026.12.3-em1",
+        boardId: "RAK4631-R",
+        softdevice: "S140 6.1.1",
+        upstreamUrl: "https://example.invalid/u.uf2",
+        upstreamSha256: "a".repeat(64),
+        band,
+      },
+    });
+    const all = [...files, gdfu("433"), gdfu("915")];
+    const chosen = (st: Partial<UiState>, finish = false): [ActionInput, string[]] => {
+      const { release, fetched } = fakeRelease(all);
+      const i = nrfInput({ bootChoice: "gdfu", blSave: false, ...st }, release);
+      i.board = { ...i.board, gdfu: { packages: {}, tested: false, installed: false, finish } };
+      return [i, fetched];
+    };
+
+    it("fetches the chosen band's package and passes reinstall", async () => {
+      const calls: Call[] = [];
+      const [i, fetched] = chosen({ blBand: "915", blAck: true, blReinstall: true });
+      await runAction("bootloader", i, fakeOps(calls));
+      expect(fetched[0]).toBe("tools/gdfu-915.zip");
+      expect(calls[0]?.op).toBe("otafix");
+      expect((calls[0]?.req as Record<string, unknown>)["reinstall"]).toBe(true);
+    });
+
+    it("needs a band, and the acknowledgement on an untested board", async () => {
+      const [noBand] = chosen({ blAck: true });
+      await expect(runAction("bootloader", noBand, fakeOps([]))).rejects.toMatchObject({
+        code: "E_BAD_REQUEST",
+      });
+      const [noAck] = chosen({ blBand: "915" });
+      await expect(runAction("bootloader", noAck, fakeOps([]))).rejects.toMatchObject({
+        code: "E_NOT_ACKNOWLEDGED",
+      });
+    });
+
+    it("fetches every Board-ID's package of the band, for the run to pick from", async () => {
+      const sense = gdfu("915");
+      const other: ManifestFile = {
+        ...sense,
+        path: "tools/gdfu-915-sense.zip",
+        ...(sense.bootloader && { bootloader: { ...sense.bootloader, boardId: "Other" } }),
+      };
+      const { release, fetched } = fakeRelease([...all, other]);
+      const calls: Call[] = [];
+      const [i] = chosen({ blBand: "915", blAck: true });
+      await runAction("bootloader", { ...i, release }, fakeOps(calls));
+      expect(fetched.slice(0, 2)).toEqual(["tools/gdfu-915.zip", "tools/gdfu-915-sense.zip"]);
+      expect((calls[0]?.req as Record<string, unknown>)["otherUpdaters"]).toHaveLength(1);
+    });
+
+    it("says OTAFIX may replace GDFU only when the person chose it", async () => {
+      const asked = async (bootChoice: UiState["bootChoice"]): Promise<unknown> => {
+        const calls: Call[] = [];
+        const [i] = chosen({ bootChoice });
+        i.board = { ...i.board, gdfu: null };
+        await runAction("bootloader", i, fakeOps(calls));
+        return (calls[0]?.req as Record<string, unknown>)["replaceGdfu"];
+      };
+      expect(await asked(null)).toBeUndefined();
+      expect(await asked("otafix")).toBe(true);
+    });
+
+    it("finishes without a band", async () => {
+      const calls: Call[] = [];
+      const [i, fetched] = chosen({}, true);
+      await runAction("bootloader", i, fakeOps(calls));
+      expect(calls[0]?.op).toBe("otafixFinish");
+      expect(fetched[0]).toBe("tools/gdfu-433.zip");
+    });
+  });
+
   it("is for nRF52840 boards only", async () => {
     await expect(runAction("bootloader", input({}), fakeOps([]))).rejects.toMatchObject({
       code: "E_UNSUPPORTED",

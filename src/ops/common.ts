@@ -1,5 +1,6 @@
 // Pieces shared by the operations: refusals, the identify-and-confirm start, session backups,
 // the journal, and error reporting after a write began.
+import type { BootKind } from "../catalog/types";
 import { buildBackup, type ArchiveCodec } from "../backup/archive";
 import { DeviceError, type DeviceDriver, type Identity, type RunCtx } from "../drivers/types";
 import { unknownBootloaderText } from "../drivers/nrf52/shared-bootloader";
@@ -7,7 +8,15 @@ import { messageOf } from "../drivers/util";
 import type { BackupFileName, BootInfo, Region } from "../wasm/types";
 import { opsDeps } from "./deps";
 import { checkEspLabel, requireEspBoard } from "./esp-board";
-import { journalClear, journalWrite, makeBackup, sha256Hex, type JournalOp } from "./session";
+import {
+  journalClear,
+  journalRead,
+  journalWrite,
+  type JournalEntry,
+  makeBackup,
+  sha256Hex,
+  type JournalOp,
+} from "./session";
 import type { SaveFile, Session, SessionBackup } from "./types";
 
 export type OpErrorCode =
@@ -207,13 +216,15 @@ export function factsText(id: Identity, knownId: string | null = null): string {
 export async function begin(
   d: DeviceDriver,
   title: string,
-  intro: string,
+  /** A function: what it says depends on what identify read, and runs after `check`. */
+  intro: string | (() => string),
   ctx: RunCtx,
   check: (d: DeviceDriver, id: Identity) => unknown = requireEspBoard,
 ): Promise<Identity> {
   const id = await identifyBoard(d, ctx);
   check(d, id);
-  await askFirst(d, id, ctx, { title, body: `${intro}\n\n${factsText(id)}` });
+  const text = typeof intro === "string" ? intro : intro();
+  await askFirst(d, id, ctx, { title, body: `${text}\n\n${factsText(id)}` });
   checkAbort(ctx);
   return id;
 }
@@ -557,7 +568,11 @@ export class Run {
   readonly #ctx: RunCtx;
   #device: string | null = null;
 
-  constructor(op: JournalOp, board: string, ctx: RunCtx) {
+  readonly #boot: BootKind;
+  #unsent = false;
+
+  constructor(op: JournalOp, board: string, ctx: RunCtx, boot: BootKind = "otafix") {
+    this.#boot = boot;
     this.#op = op;
     this.#board = board;
     this.#ctx = ctx;
@@ -568,27 +583,51 @@ export class Run {
     this.#device = id.toUpperCase();
   }
 
+  /** A same-version reinstall whose updater is not fully sent (session.ts `unsent`). */
+  setUnsent(on: boolean): void {
+    this.#unsent = on;
+  }
+
   /** Record a step. `writes` says the device may change from here on. */
   step(step: string, writes: boolean): void {
     if (writes) {
       checkAbort(this.#ctx);
       this.wrote = true;
     }
-    journalWrite(
-      this.#device === null
-        ? { op: this.#op, board: this.#board, step }
-        : { op: this.#op, board: this.#board, step, device: this.#device },
-    );
+    const e: JournalEntry = { op: this.#op, board: this.#board, step };
+    if (this.#device !== null) e.device = this.#device;
+    if (this.#boot === "gdfu") e.boot = "gdfu";
+    if (this.#unsent) e.unsent = true;
+    journalWrite(e);
   }
 
-  /** Run `fn`; clear the journal on success; on a device error after a write, say what to do. */
+  /**
+   * Run `fn`; clear the journal on success; on a device error after a write, say what to do.
+   * A run that ends without having written leaves an earlier `unsent` entry in place: the node is
+   * as that unfinished reinstall left it.
+   */
   async exec<T>(fn: () => Promise<T>): Promise<T> {
+    // Read before the first step overwrites it.
+    const before = journalRead();
+    // A retry carries the mark from its first step, so that closing the page during the backup
+    // does not lose it. The run sets it anew when it sends the updater.
+    if (
+      before?.unsent === true &&
+      before.op === this.#op &&
+      before.board === this.#board &&
+      this.#boot === "gdfu"
+    ) {
+      this.#unsent = true;
+    }
     try {
       const out = await fn();
       journalClear();
       return out;
     } catch (e) {
-      if (!this.wrote) journalClear();
+      if (!this.wrote) {
+        if (before?.unsent === true) journalWrite(before);
+        else journalClear();
+      }
       if (this.wrote && e instanceof DeviceError) {
         // Not logged here: the thrown error is what the caller reports, once.
         const msg = `${e.message} ${advice(this.#op, e.state)}`;

@@ -1,4 +1,7 @@
-// OTAFIX bootloader update (nRF52840), FLASHER-DESIGN.md "otafixUpdate" and its note 11:
+// Bootloader update (nRF52840) to OTAFIX or GDFU, FLASHER-DESIGN.md "otafixUpdate" and its note 11.
+// The package's manifest kind says which; the run is the same, with that bootloader's own checks
+// (GDFU: `gdfuCheck` and `gdfuAfterCheck`, and it waits for a LoRa update, not Bluetooth).
+// The OTAFIX steps:
 //  1. em-web's otafixCheck (src/ops/otafix-rules.ts): the drive's Board-ID is the package's
 //     `boardId` or a stock `replacesBoardIds`, the installed version is lower than the pinned one,
 //     and the package's SoftDevice gives this board's app base. The updater package holds one
@@ -9,8 +12,8 @@
 //     waits for its port to go and then a few seconds more), and the app area is left erased.
 //  5. Bring USB back. OTAFIX starts in Bluetooth DFU mode when there is no valid app: no drive,
 //     no port, only a BLE advertisement (`<BOARD>_DFU`). A double reset asks for the UF2 drive, so
-//     the user is asked to double-press reset (with retries); stopping there is safe and is
-//     finished later with `otafixFinish`.
+//     the user is asked to double-press reset (with retries); a run stopped there is finished
+//     later with `otafixFinish`. (A node left waiting in GDFU takes anyone's image over LoRa.)
 //  6. Re-read the drive: INFO_UF2.TXT must show the pinned version and `boardId`
 //     (otafixAfterCheck); maint must then report the backup's device id.
 //  7. DFU wipe. It resets into the bootloader with GPREGRET 0x57 (UF2 mode), which OTAFIX honours
@@ -26,11 +29,14 @@
 // the earlier backup of this node still in the tab, else the one just taken; then steps 7 to 10.
 import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { VerifiedImage } from "../catalog/manifest";
-import type { OtafixBootloader } from "../catalog/types";
+import { gdfuPin } from "../catalog/policy";
+import type { BootKind, GdfuBootloader, OtafixBootloader } from "../catalog/types";
 import {
-  bluetoothDfuText,
+  GDFU_RISK_TEXT,
+  bootKindOfVersion,
   doublePressText,
   lowerFirst as lower,
+  noAppText,
   nrfBoardHints,
 } from "../drivers/nrf52/hints";
 import {
@@ -55,9 +61,11 @@ import {
   type NrfDriver,
 } from "./common";
 import { nrfZip, prepareNrfImage, refuseUnverified } from "./flash";
+import { gdfuNotApplied, gdfuVerdict } from "./gdfu-rules";
+import { opsDeps } from "./deps";
 import { otafixNotApplied, otafixVerdict } from "./otafix-rules";
 import { openBackup } from "./restore";
-import { journalRead, sha256Hex, type JournalEntry } from "./session";
+import { bootKindOf, journalRead, sha256Hex, type JournalEntry } from "./session";
 import type { OtafixRequest, SaveFile, Session } from "./types";
 
 /** The base request plus the board's wipe package and an optional save of the backup. */
@@ -83,19 +91,23 @@ export type OtafixFinishRequestNrf = OtafixRequestNrf & {
 const BEFORE_UPDATER: readonly string[] = ["backup", "save backup"];
 
 /**
- * Whether the journal says an OTAFIX run on `board` got as far as the updater and did not finish,
- * so "Finish bootloader update" applies (the drive must still show the new bootloader).
+ * Whether the journal says a bootloader update on `board` got as far as the updater and did not
+ * finish, so "Finish bootloader update" applies (the drive must still show the new bootloader).
+ * `kind`: only a run that was installing that bootloader.
  */
 export function otafixResumable(
   e: JournalEntry | null,
   board: string,
   deviceId: string | null = null,
+  kind?: BootKind,
 ): boolean {
   // With a device id known, the journal must not name another device.
   return (
     e !== null &&
     e.op === "otafix" &&
     e.board === board &&
+    e.unsent !== true &&
+    (kind === undefined || bootKindOf(e) === kind) &&
     !BEFORE_UPDATER.includes(e.step) &&
     (deviceId === null || e.device === undefined || e.device === deviceId.toUpperCase())
   );
@@ -103,7 +115,7 @@ export function otafixResumable(
 
 /**
  * Whether Connect (which reads no drive) offers "Finish bootloader update": the board showed up
- * in its bootloader (or maint) and the journal holds a stopped OTAFIX run for it. Only an offer:
+ * in its bootloader (or maint) and the journal holds a stopped update for it. Only an offer:
  * `otafixFinish`'s own identify refuses a node that runs an app or is another device.
  */
 export function otafixFinishOffered(
@@ -119,10 +131,10 @@ export function otafixFinishOffered(
 }
 
 /**
- * Whether a drive read offers "Finish bootloader update". `current`: the drive shows the pinned
- * bootloader. The node must run no app (blank, or a tool image) and the journal must not name a
- * stopped run of another device. A board that is offered no new update (`offersUpdate` false)
- * also needs the journal's own stopped run.
+ * Whether a drive read offers "Finish bootloader update" for `kind`. `current`: the drive shows
+ * that kind's pinned bootloader. The node must run no app (blank, or a tool image) and the journal
+ * must not name a stopped run of another device or bootloader. A board that is offered no new
+ * update (`offersUpdate` false) also needs the journal's own stopped run.
  */
 export function otafixFinishOnDrive(
   e: JournalEntry | null,
@@ -131,21 +143,25 @@ export function otafixFinishOnDrive(
   current: boolean,
   offersUpdate: boolean,
   deviceId: string | null = null,
+  kind: BootKind = "otafix",
 ): boolean {
   if (!current || !["blank", "wipe", "maint"].includes(firmware)) return false;
-  const stopped = otafixResumable(e, board, deviceId);
+  const stopped = otafixResumable(e, board, deviceId, kind);
   if (!offersUpdate) return stopped;
   return stopped || e === null || e.op !== "otafix" || e.board !== board;
 }
 
-function updaterOf(
-  d: NrfDriver,
-  r: OtafixRequestNrf,
-): {
-  pinned: OtafixBootloader;
-  img: InstallImage;
-} {
-  const u = r.updater;
+/** The updater's bootloader, with the kind its manifest entry says. */
+type Updater = { img: InstallImage } & (
+  { kind: "otafix"; pinned: OtafixBootloader } | { kind: "gdfu"; pinned: GdfuBootloader }
+);
+
+/** Null when INFO_UF2.TXT shows the bootloader that `u` installs, else why not. */
+function notApplied(info: string, u: Updater): string | null {
+  return u.kind === "gdfu" ? gdfuNotApplied(info, u.pinned) : otafixNotApplied(info, u.pinned);
+}
+
+function updaterOf(d: NrfDriver, u: OtafixRequestNrf["updater"]): Updater {
   if (!(u instanceof VerifiedImage)) {
     throw new OpError(
       "E_REFUSED",
@@ -153,10 +169,52 @@ function updaterOf(
     );
   }
   const e = u.entry;
+  if (e.kind === "gdfu-dfu") {
+    const pinned = gdfuPin(e);
+    if (pinned === null || e.board !== d.board.name) {
+      throw new OpError("E_BAD_IMAGE", `${e.path} is not a GDFU updater for ${d.board.name}.`);
+    }
+    if (opsDeps().em.gdfu === null) {
+      throw new OpError(
+        "E_UNSUPPORTED",
+        "This version of the flasher cannot check a GDFU bootloader.",
+      );
+    }
+    return { kind: "gdfu", pinned, img: nrfZip(u, "bootloader") };
+  }
   if (e.kind !== "otafix-dfu" || e.board !== d.board.name || e.bootloader === undefined) {
     throw new OpError("E_BAD_IMAGE", `${e.path} is not the OTAFIX updater for ${d.board.name}.`);
   }
-  return { pinned: e.bootloader, img: nrfZip(u, "otafix") };
+  return { kind: "otafix", pinned: e.bootloader, img: nrfZip(u, "bootloader") };
+}
+
+/** Every package of the request, each checked before the user is asked anything. */
+function updatersOf(d: NrfDriver, r: OtafixRequestNrf): [Updater, ...Updater[]] {
+  return [updaterOf(d, r.updater), ...(r.otherUpdaters ?? []).map((u) => updaterOf(d, u))];
+}
+
+/** The package for the drive's Board-ID. With none, the first: its check says why it is refused. */
+function pickUpdater(all: [Updater, ...Updater[]], boardId: string | undefined): Updater {
+  return (
+    all.find((u) => u.pinned.boardId === boardId) ??
+    all.find((u) => boardId !== undefined && u.pinned.replacesBoardIds?.includes(boardId)) ??
+    all[0]
+  );
+}
+
+/** Whether the drive identify read shows GDFU. */
+function runsGdfu(d: NrfDriver): boolean {
+  const v = d.bootInfo?.version;
+  return v !== undefined && bootKindOfVersion(v) === "gdfu";
+}
+
+/** What the confirm of an update says about the link updates will come over. */
+function linkNote(d: NrfDriver, u: Updater): string {
+  if (u.kind === "otafix") {
+    return runsGdfu(d) ? " This replaces GDFU: LoRa radio updates stop working." : "";
+  }
+  const lost = runsGdfu(d) ? "" : " Bluetooth updates stop working.";
+  return ` It is the ${u.pinned.band} MHz build: the band must match the board's radio, the GDFU sender and what is legal where you are. With GDFU, updates come over the LoRa radio.${lost} ${GDFU_RISK_TEXT}`;
 }
 
 function wipeOf(d: NrfDriver, w: VerifiedImage): InstallImage {
@@ -174,12 +232,12 @@ function present(d: DeviceDriver): BackupFileName[] {
   return DATA_ORDER.filter((n) => have.includes(n));
 }
 
-/** The run stopped while the node waits in Bluetooth DFU mode: safe, and finished later. */
-function paused(d: NrfDriver, saved: boolean): OpError {
+/** The run stopped while the node waits for an update on its own link: safe, finished later. */
+function paused(d: NrfDriver, boot: BootKind, saved: boolean): OpError {
   const name = d.board.name;
   return new OpError(
     "E_OTAFIX_PAUSED",
-    `Stopped with the new bootloader installed. ${bluetoothDfuText(name)} To finish later: ${lower(doublePressText(name))} so its USB drive appears, press Connect, then choose "Finish bootloader update" on the Bootloader tab. Your backup is held in this tab${saved ? " and in the file you saved" : ", so keep the tab open"}.`,
+    `Stopped with the new bootloader installed. ${noAppText(name, boot)} To finish later: ${lower(doublePressText(name))} so its USB drive appears, press Connect, then choose "Finish bootloader update" on the Bootloader tab. Your backup is held in this tab${saved ? " and in the file you saved" : ", so keep the tab open"}.`,
   );
 }
 
@@ -190,13 +248,14 @@ function hasReset(d: NrfDriver): boolean {
 
 /**
  * Get the bootloader port back. It may come by itself (a tool that resets into UF2 mode); if not,
- * the board waits in OTAFIX's Bluetooth DFU mode and the user double-presses reset (or
+ * the board waits for an update over Bluetooth (OTAFIX) or LoRa (GDFU) and the user double-presses reset (or
  * does what the board has instead), as often as it takes. Closing the instruction, or declining
  * another try, stops the run with E_OTAFIX_PAUSED.
  */
 async function bringBackUsb(
   d: NrfDriver,
   what: string,
+  boot: BootKind,
   saved: boolean,
   ctx: RunCtx,
 ): Promise<void> {
@@ -207,13 +266,13 @@ async function bringBackUsb(
     try {
       await ctx.ui.instruct({
         title: reset ? "Double-press reset" : "Open the bootloader drive",
-        body: `${what} To continue, ${lower(doublePressText(name))}. The board's USB drive will appear.\n\n${bluetoothDfuText(name)}`,
+        body: `${what} To continue, ${lower(doublePressText(name))}. The board's USB drive will appear.\n\n${noAppText(name, boot)}`,
         action: reset ? "I pressed it twice" : "Continue",
       });
     } catch {
       checkAbort(ctx);
       // Closed: the node is safe where it is. (No cause: a dialog cancel would read as "Cancelled.")
-      throw paused(d, saved);
+      throw paused(d, boot, saved);
     }
     checkAbort(ctx);
     const back = await d.waitBootloader(ctx, {
@@ -223,11 +282,11 @@ async function bringBackUsb(
     if (back) return;
     const again = await ctx.ui.confirm({
       title: "Didn't work? Try again",
-      body: `The ${name}'s USB drive did not appear. ${reset ? "The two presses must come within half a second of each other: quick, but each one a full press." : "It can take several tries."} Try again, or stop here and finish later.\n\n${bluetoothDfuText(name)}`,
+      body: `The ${name}'s USB drive did not appear. ${reset ? "The two presses must come within half a second of each other: quick, but each one a full press." : "It can take several tries."} Try again, or stop here and finish later.\n\n${noAppText(name, boot)}`,
       action: "Try again",
     });
     checkAbort(ctx);
-    if (!again) throw paused(d, saved);
+    if (!again) throw paused(d, boot, saved);
   }
 }
 
@@ -241,13 +300,14 @@ async function wipeAndInstall(
     after: "restore" | "fresh";
     data: Map<BackupFileName, Uint8Array>;
     saved: boolean;
+    boot: BootKind;
   },
   ctx: RunCtx,
 ): Promise<void> {
   // 7. Wipe; it resets into UF2 mode, or the user brings USB back.
   run.step("wipe", true);
   await d.install(o.wipe, ctx);
-  await bringBackUsb(d, "The wipe tool has run.", o.saved, ctx);
+  await bringBackUsb(d, "The wipe tool has run.", o.boot, o.saved, ctx);
 
   // 8. Blank check through maint.
   run.step("check blank", true);
@@ -289,7 +349,7 @@ async function wipeAndInstall(
     } else {
       ctx.log(
         "warn",
-        `The node did not come back on USB. ${bluetoothDfuText(d.board.name)} ${doublePressText(d.board.name)} to bring its UF2 drive back, then install firmware.`,
+        `The node did not come back on USB. ${noAppText(d.board.name, o.boot)} ${doublePressText(d.board.name)} to bring its UF2 drive back, then install firmware.`,
       );
     }
   }
@@ -333,34 +393,60 @@ export async function otafixUpdate(
   ctx: RunCtx,
 ): Promise<void> {
   if (!isNrf(d)) {
-    throw new OpError("E_UNSUPPORTED", `The OTAFIX bootloader is for nRF52840 boards only.`);
+    throw new OpError("E_UNSUPPORTED", "Bootloader updates are for nRF52840 boards only.");
   }
   checkRequest(r, false);
   // Packages first: nothing is asked of the user for a request that cannot run.
-  const { pinned, img: updater } = updaterOf(d, r);
+  const all = updatersOf(d, r);
+  let u = all[0];
   const wipe = wipeOf(d, r.wipe);
+  // The drive as read before this run, if it was: the band and the other choices were made for it.
+  const seen = d.bootInfoText;
+  const asked = u.kind === "gdfu" || r.replaceGdfu === true;
 
   const id = await begin(
     d,
     "Update the bootloader",
-    `This replaces the bootloader of the ${d.board.name} with ${pinned.name} ${pinned.version} and wipes the node. A full backup is taken first. Partway through you will be asked to ${hasReset(d) ? "double-press its reset button" : "open its bootloader drive by hand"}.`,
+    () =>
+      `This replaces the bootloader of the ${d.board.name} with ${u.pinned.name} ${u.pinned.version} and wipes the node.${linkNote(d, u)} A full backup is taken first. Partway through you will be asked to ${hasReset(d) ? "double-press its reset button" : "open its bootloader drive by hand"}.`,
     ctx,
     (_d, identity) => {
       refuseLocalApp(identity, r);
+      if (asked && seen !== null && d.bootInfoText !== seen) {
+        throw new OpError(
+          "E_REFUSED",
+          "The bootloader drive differs from the one read before. Check your choices on the Bootloader tab and start again. Nothing was written.",
+        );
+      }
+      u = pickUpdater(all, d.bootInfo?.boardId);
+      if (u.kind === "otafix" && runsGdfu(d) && r.replaceGdfu !== true) {
+        throw new OpError(
+          "E_REFUSED",
+          "This node runs GDFU, and OTAFIX would replace it. LoRa radio updates would stop working. Choose OTAFIX or GDFU on the Bootloader tab, then start again. Nothing was written.",
+        );
+      }
     },
   );
+  const { kind, pinned, img: updater } = u;
   // 1. The checks, from INFO_UF2.TXT as identify read it.
   const info = d.bootInfoText;
   if (info === null) throw new OpError("E_BOOTLOADER", "The bootloader drive was not read.");
-  const verdict = otafixVerdict(d.board.name, info, pinned);
-  if (!verdict.ok) throw new OpError("E_BOOTLOADER", `${verdict.why} (${verdict.code})`);
+  let reinstall = false;
+  if (u.kind === "gdfu") {
+    const verdict = gdfuVerdict(d.board.name, info, u.pinned, r.reinstall === true);
+    if (!verdict.ok) throw new OpError("E_BOOTLOADER", `${verdict.why} (${verdict.code})`);
+    reinstall = verdict.plan.reinstall;
+  } else {
+    const verdict = otafixVerdict(d.board.name, info, u.pinned);
+    if (!verdict.ok) throw new OpError("E_BOOTLOADER", `${verdict.why} (${verdict.code})`);
+  }
   const app =
     r.install === null
       ? null
       : await prepareNrfImage(d, r.install, null, r.after === "restore", ctx);
   await askPlainSave(r, ctx);
 
-  const run = new Run("otafix", d.board.name, ctx);
+  const run = new Run("otafix", d.board.name, ctx, kind);
   await run.exec(async () => {
     // 2. Full backup (maint gives the device id; the bond store is cross-checked).
     run.step("backup", false);
@@ -383,26 +469,38 @@ export async function otafixUpdate(
     const saved = b.savedSha256 !== null;
 
     // 4. The updater (the driver waits out the MBR's copy of the new bootloader).
+    run.setUnsent(reinstall);
     run.step("updater", true);
     await d.install(updater, ctx);
+    run.setUnsent(false);
 
-    // 5. OTAFIX starts in Bluetooth DFU mode with the app gone: the user brings USB back.
+    // 5. With the app gone the new bootloader waits for an update: the user brings USB back.
     run.step(hasReset(d) ? "double-press reset" : "open the bootloader drive", true);
-    await bringBackUsb(d, "The new bootloader is installed.", saved, ctx);
+    await bringBackUsb(d, "The new bootloader is installed.", kind, saved, ctx);
 
     // 6. The new bootloader's drive.
     run.step("check bootloader", true);
     await d.identify(ctx);
     const nowText = d.bootInfoText;
-    const notApplied =
-      nowText === null ? "The bootloader drive was not read." : otafixNotApplied(nowText, pinned);
-    if (notApplied !== null) {
+    const why = nowText === null ? "The bootloader drive was not read." : notApplied(nowText, u);
+    if (why !== null) {
       throw new OpError(
         "E_BOOTLOADER",
-        `${notApplied} The node is in its bootloader; your backup is in this tab.`,
+        `${why} The node is in its bootloader; your backup is in this tab.`,
       );
     }
-    ctx.log("info", `Bootloader is now ${d.bootInfo?.version ?? pinned.version}.`);
+    const installed = `Bootloader is now ${d.bootInfo?.version ?? pinned.version}.`;
+    if (u.kind === "gdfu") {
+      // The drive does not show the band. After a reinstall it also shows the same version as
+      // before, so nothing read here tells the new build from the old one.
+      const unconfirmed = `${installed} The drive does not show the radio band, so the ${u.pinned.band} MHz build that was sent cannot be confirmed from the drive.`;
+      if (reinstall) {
+        ctx.log(
+          "warn",
+          `${unconfirmed} If radio updates do not work, run "Reinstall to change the radio band" again.`,
+        );
+      } else ctx.log("info", unconfirmed);
+    } else ctx.log("info", installed);
 
     // 6b. The drive (and maybe the port) was picked again: before the wipe, maint must report the
     // backup's device id, or a board picked by mistake would be wiped.
@@ -423,7 +521,8 @@ export async function otafixUpdate(
       );
     }
 
-    await wipeAndInstall(d, run, { wipe, app, after: r.after, data: b.files, saved }, ctx);
+    const data = b.files;
+    await wipeAndInstall(d, run, { wipe, app, after: r.after, data, saved, boot: kind }, ctx);
   });
 }
 
@@ -438,28 +537,48 @@ export async function otafixFinish(
   ctx: RunCtx,
 ): Promise<void> {
   if (!isNrf(d)) {
-    throw new OpError("E_UNSUPPORTED", `The OTAFIX bootloader is for nRF52840 boards only.`);
+    throw new OpError("E_UNSUPPORTED", "Bootloader updates are for nRF52840 boards only.");
   }
   checkRequest(r, r.archive !== undefined);
-  const { pinned } = updaterOf(d, r);
+  const all = updatersOf(d, r);
+  let u = all[0];
+  // One kind and version in all of them: only the Board-ID differs, picked once the drive is read.
+  const { kind, pinned } = u;
+  // A stopped run is finished as what it was installing, never checked as the other bootloader.
+  const stopped = journalRead();
+  if (stopped !== null && stopped.op === "otafix" && stopped.board === d.board.name) {
+    if (stopped.unsent === true) {
+      throw new OpError(
+        "E_REFUSED",
+        'The GDFU reinstall stopped before the updater was sent, so it cannot be finished. Use "Reinstall to change the radio band" again. Nothing was written.',
+      );
+    }
+    if (!BEFORE_UPDATER.includes(stopped.step) && bootKindOf(stopped) !== kind) {
+      throw new OpError(
+        "E_REFUSED",
+        `The unfinished update was installing ${bootKindOf(stopped) === "gdfu" ? "GDFU" : "OTAFIX"}, not ${pinned.name}. Nothing was written.`,
+      );
+    }
+  }
   const wipe = wipeOf(d, r.wipe);
 
   const id = await begin(
     d,
     "Finish the bootloader update",
-    `The ${d.board.name} already has ${pinned.name} ${pinned.version}; this finishes the update. It wipes the node${r.after === "restore" ? ", writes your identity and contacts back" : ""} and ${r.install === null ? "leaves the wipe tool in place of an app" : "installs the app"}. A full backup is taken first.`,
+    `The ${d.board.name} already has ${pinned.name} ${pinned.version}; this finishes the update.${kind === "gdfu" ? ` The drive does not show the radio band, so it is not checked. ${GDFU_RISK_TEXT}` : ""} It wipes the node${r.after === "restore" ? ", writes your identity and contacts back" : ""} and ${r.install === null ? "leaves the wipe tool in place of an app" : "installs the app"}. A full backup is taken first.`,
     ctx,
     (_d, identity) => {
       refuseLocalApp(identity, r);
+      u = pickUpdater(all, d.bootInfo?.boardId);
     },
   );
   const info = d.bootInfoText;
   if (info === null) throw new OpError("E_BOOTLOADER", "The bootloader drive was not read.");
-  const notApplied = otafixNotApplied(info, pinned);
-  if (notApplied !== null) {
+  const why = notApplied(info, u);
+  if (why !== null) {
     throw new OpError(
       "E_BOOTLOADER",
-      `${notApplied} This node does not have the new bootloader yet; use "Update the bootloader" instead.`,
+      `${why} This node does not have the new bootloader yet; use "Update the bootloader" instead.`,
     );
   }
   // Evidence of a stopped run: the app area holds no app (blank, or one of the tools). A node that
@@ -492,7 +611,7 @@ export async function otafixFinish(
     data: Map<BackupFileName, Uint8Array> | null;
     earlier: Map<BackupFileName, Uint8Array> | null;
   } = { data: null, earlier: null };
-  const run = new Run("otafix", d.board.name, ctx);
+  const run = new Run("otafix", d.board.name, ctx, kind);
   try {
     await run.exec(async () => {
       // An update is under way: a failure from here keeps the journal, so it can be finished.
@@ -550,7 +669,14 @@ export async function otafixFinish(
       await wipeAndInstall(
         d,
         run,
-        { wipe, app, after: r.after, data, saved: b.savedSha256 !== null || file !== null },
+        {
+          wipe,
+          app,
+          after: r.after,
+          data,
+          saved: b.savedSha256 !== null || file !== null,
+          boot: kind,
+        },
         ctx,
       );
     });
