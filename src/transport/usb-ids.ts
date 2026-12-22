@@ -12,6 +12,9 @@ export const USB_IDS = {
   // ESP32-S3 USB-Serial-JTAG (ROM download mode and the app's CDC alike); same ID in both,
   // so no re-enumeration to a new ID. Source: Espressif; fw-nrf/tools/tests/test_tools.py:429 "303a:1001".
   esp32s3UsbJtag: { vid: 0x303a, pid: 0x1001 },
+  // Heltec WiFi LoRa 32 V3: a CP2102 USB-UART bridge (many other devices have it too).
+  // Source: Silicon Labs CP210x default id; em-web's BoardInfo.usbIds for heltec-v3.
+  cp2102: { vid: 0x10c4, pid: 0xea60 },
   // EmberMesh nRF52 app, repeater role. Source: embermesh-flasher/fw-nrf/src/chip/nrf52/wired.rs:24,56 (USB_VID 0x2FE3, PID 0x0004).
   nrfAppRepeater: { vid: 0x2fe3, pid: 0x0004 },
   // EmberMesh nRF52 app, companion/room/sensor/kiss/observer roles. Source: wired.rs:57-62 (PID 0x0006).
@@ -118,12 +121,19 @@ export interface BoardUsb {
 const NRF_APP = [f(USB_IDS.nrfAppRepeater), f(USB_IDS.nrfAppNode)];
 const NRF_MAINT = [f(USB_IDS.nrfMaint)];
 const ESP = [f(USB_IDS.esp32s3UsbJtag)];
+const CP2102 = [f(USB_IDS.cp2102)];
 
 // Keyed by the em-flashrules board names (and the xtask board names for nRF52).
 export const BOARD_USB: Readonly<Record<string, BoardUsb>> = {
   "xiao-esp32s3": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
   rak3112: { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
   "lilygo-tdeck": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
+  "heltec-v3": { app: CP2102, bootloader: CP2102, serialOnly: [], maint: [] },
+  "heltec-v4": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
+  "heltec-v4r8": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
+  "lilygo-tbeam-1w": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
+  "station-g2": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
+  "lilygo-tbeam-supreme": { app: ESP, bootloader: ESP, serialOnly: [], maint: [] },
   "xiao-nrf52840": {
     app: NRF_APP,
     bootloader: [f(USB_IDS.xiaoBootloader), f(USB_IDS.xiaoSenseBootloader)],

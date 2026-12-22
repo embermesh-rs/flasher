@@ -1,4 +1,4 @@
-// Board picker search: matches name, maker and chip (and an optional status tag such as "Experimental"), as in the prototype.
+// Board picker search: matches name, maker, chip and aliases (and an optional status tag such as "Experimental"), as in the prototype.
 
 export interface Searchable {
   name: string;
@@ -6,6 +6,8 @@ export interface Searchable {
   chip: string;
   /** "untested" boards list after the others within their chip group. */
   status?: string;
+  /** Other words people know the board by. */
+  aliases?: string;
 }
 
 /** Chips in the order the picker groups them. Unknown chips sort last. */
@@ -22,7 +24,7 @@ function untestedRank(b: Searchable): number {
 
 /**
  * Every whitespace-separated term of `query` must appear (case-insensitive) in the board's name,
- * maker, chip or tag. An empty query lists all boards. Results are grouped by chip; inside a group
+ * maker, chip, aliases or tag. An empty query lists all boards. Results are grouped by chip; inside a group
  * the tested boards come first, then the untested, each in alphabetical order by name.
  */
 export function searchBoards<T extends Searchable>(
@@ -32,7 +34,7 @@ export function searchBoards<T extends Searchable>(
 ): T[] {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   const hits = boards.filter((b) => {
-    const hay = `${b.name} ${b.maker} ${b.chip} ${tagOf(b)}`.toLowerCase();
+    const hay = `${b.name} ${b.maker} ${b.chip} ${b.aliases ?? ""} ${tagOf(b)}`.toLowerCase();
     return terms.every((t) => hay.includes(t));
   });
   return hits

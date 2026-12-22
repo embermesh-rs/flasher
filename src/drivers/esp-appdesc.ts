@@ -80,7 +80,7 @@ export function otaSeq(entry: Uint8Array): number | null {
   const seq = v.getUint32(0, true);
   const state = v.getUint32(24, true);
   const crc = v.getUint32(28, true);
-  if (seq === 0xffffffff || seq === 0) return null;
+  if (seq === 0xffffffff) return null;
   if (state === 3 || state === 4) return null;
   return espOtaCrc(entry.subarray(0, 4)) === crc ? seq : null;
 }
@@ -101,11 +101,10 @@ export function bootPartition(
   const factory = parts.find((p) => p.type === 0 && p.subtype === 0) ?? null;
   const seqs = (entries ?? []).map(otaSeq).filter((s): s is number => s !== null);
   if (seqs.length > 0 && ota.length > 0) {
-    const slot = (Math.max(...seqs) - 1) % ota.length;
-    const want = 0x10 + slot;
-    return ota.find((p) => p.subtype === want) ?? null;
+    // Unsigned, as the bootloader counts: a sequence number of 0 wraps.
+    return ota[((Math.max(...seqs) - 1) >>> 0) % ota.length] ?? null;
   }
-  return factory ?? ota.find((p) => p.subtype === 0x10) ?? null;
+  return factory ?? ota[0] ?? null;
 }
 
 export interface AppDesc {

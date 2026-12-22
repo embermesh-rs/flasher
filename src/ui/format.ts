@@ -80,9 +80,12 @@ export function sharesToPx(shares: readonly number[], widthPx: number): number[]
 /** Measured speed of an ESP32-S3 whole-flash read over USB-Serial/JTAG. */
 export const ESP_READ_BYTES_PER_SECOND = 145 * KB;
 
-/** Seconds to read `bytes` once at the measured ESP speed, rounded to the nearest 5 s. */
-export function espReadSeconds(bytes: number): number {
-  return Math.max(5, Math.round(bytes / ESP_READ_BYTES_PER_SECOND / 5) * 5);
+/** Behind a USB-UART bridge at 460800 baud (Heltec V3): an estimate, the line gives 45 KiB/s. */
+export const ESP_BRIDGE_READ_BYTES_PER_SECOND = 40 * KB;
+
+/** Seconds to read `bytes` once at an ESP read speed, rounded to the nearest 5 s. */
+export function espReadSeconds(bytes: number, perSecond = ESP_READ_BYTES_PER_SECOND): number {
+  return Math.max(5, Math.round(bytes / perSecond / 5) * 5);
 }
 
 /** "55 s", "1 min 50 s", "2 min". */

@@ -5,6 +5,7 @@ import { DeviceError, type DeviceDriver, type Identity, type RunCtx } from "../d
 import { messageOf } from "../drivers/util";
 import type { BackupFileName, BootInfo, Region } from "../wasm/types";
 import { opsDeps } from "./deps";
+import { checkEspLabel, requireEspBoard } from "./esp-board";
 import { journalClear, journalWrite, makeBackup, sha256Hex, type JournalOp } from "./session";
 import type { SaveFile, Session, SessionBackup } from "./types";
 
@@ -28,6 +29,16 @@ export type OpErrorCode =
   | "E_PLAN_OVERWRITES_DATA"
   | "E_UNSUPPORTED"
   | "E_INTERRUPTED"
+  /** ESP32-S3: the node, backup or file is marked for another board (em-flashrules' code). */
+  | "E_ESP_OTHER_BOARD"
+  /** ESP32-S3: the node has another board's EmberMesh partition table. */
+  | "E_ESP_OTHER_TABLE"
+  /** ESP32-S3: an EmberMesh image without the marker every image of the chosen board has. */
+  | "E_ESP_UNMARKED"
+  /** ESP32-S3: the node's partition table points outside its flash. */
+  | "E_ESP_TABLE"
+  /** ESP32-S3: the board check has nothing to judge, though em-web can judge it. */
+  | "E_ESP_UNCHECKED"
   /** The bootloader update stopped at the user's request with the new bootloader in place. */
   | "E_OTAFIX_PAUSED";
 
@@ -166,14 +177,20 @@ export function factsText(id: Identity, knownId: string | null = null): string {
     .join("\n");
 }
 
-/** identify, check the board, and make the user click through the facts. No writes. */
+/**
+ * identify, check the board, and make the user click through the facts. No writes. `check` judges
+ * what identify said before anything is asked; by default an ESP32-S3 that runs another board's
+ * image is refused.
+ */
 export async function begin(
   d: DeviceDriver,
   title: string,
   intro: string,
   ctx: RunCtx,
+  check: (d: DeviceDriver, id: Identity) => unknown = requireEspBoard,
 ): Promise<Identity> {
   const id = await identifyBoard(d, ctx);
+  check(d, id);
   await ask(ctx, { title, body: `${intro}\n\n${factsText(id)}` });
   checkAbort(ctx);
   return id;
@@ -384,6 +401,7 @@ export async function takeBackup(
     const deviceId = deviceIdOf(d, id);
     if (deviceId === null) throw noId();
     if (nrf) checkBondWindow(d, files, ctx);
+    await checkEspLabel(d, files.get("full.bin"));
     const b = makeBackup(d.board.name, deviceId, files);
     addBackup(s, b);
     return b;

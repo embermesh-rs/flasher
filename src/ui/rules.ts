@@ -150,6 +150,7 @@ export function passphraseProblem(pw1: string, pw2: string): string {
  */
 export function newNodeOffered(board: UiBoard, s: UiState, hasBackup: boolean): boolean {
   if (s.tab !== "install" || hasBackup || board.chip === "nRF54L15") return false;
+  if (board.mustBackUp != null) return false;
   if (s.src === "local" || !s.keep) return true;
   return board.firmware !== "EmberMesh";
 }

@@ -60,6 +60,18 @@ export interface UiBoard {
   wipeUf2?: string | null;
   /** The firmware version the connected node reported at Connect (null: not reported). */
   nodeVersion?: NodeVersion | null;
+  /** Other words the picker's search finds it by. */
+  aliases?: string;
+  /** What to know before connecting this board (look-alikes, antenna, how to connect). */
+  notes?: string[];
+  /** Behind a USB-UART bridge: reading the flash takes longer. */
+  slowLink?: boolean;
+  /**
+   * ESP32-S3: why every install on the connected node needs a backup (nothing on it says it is
+   * this board); null when that is not so. "This is a new node" is then not offered
+   * (ops/esp-board.ts enforces it).
+   */
+  mustBackUp?: string | null;
 }
 
 export interface RestoreFile {

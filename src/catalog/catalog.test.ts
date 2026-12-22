@@ -1,15 +1,16 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { loadEm } from "../../test/load-em";
-import { boards as emBoards } from "../wasm/em";
-import { buildBoards, internalRegions, withRelease } from "./boards";
+import { boards as emBoards, espChecks } from "../wasm/em";
+import { buildBoards as build, internalRegions, withRelease } from "./boards";
 import { BOARD_UI } from "./boards-ui";
 import {
   CHIPS_WITH_DRIVER,
   HIDDEN_BOARDS,
-  WITHHELD_BOARDS,
-  listedBoards,
+  NEEDS_ESP_CHECKS,
+  listedBoards as listed,
   rolesFor,
 } from "./policy";
+import type { BoardInfo } from "../wasm/types";
 import type { ManifestFile } from "./types";
 
 beforeAll(loadEm);
@@ -28,6 +29,15 @@ const LISTED = [
   "xiao-nrf52840",
   "xiao-nrf54l15",
 ];
+/** Listed only by an em-web that has the ESP32-S3 board checks. */
+const CHECKED = [
+  "heltec-v3",
+  "heltec-v4",
+  "heltec-v4r8",
+  "lilygo-tbeam-1w",
+  "station-g2",
+  "lilygo-tbeam-supreme",
+];
 const NEXT = [
   "seeed-t1000e",
   "seeed-sensecap-solar",
@@ -36,9 +46,12 @@ const NEXT = [
   "rak-wismesh-tag",
 ];
 
+const listedBoards = (all: readonly BoardInfo[]) => listed(all, espChecks !== null);
+const buildBoards = (all: readonly BoardInfo[]) => build(all, espChecks !== null);
 const has = (name: string): boolean => emBoards().some((b) => b.name === name);
 const isNext = (): boolean => has("seeed-t1000e");
-const expectedListed = (): string[] => [...LISTED, ...(isNext() ? NEXT : [])].sort();
+const expectedListed = (): string[] =>
+  [...LISTED, ...(isNext() ? NEXT : []), ...(espChecks === null ? [] : CHECKED.filter(has))].sort();
 
 function entry(board: string, kind: string, role: string | null, path?: string): ManifestFile {
   return {
@@ -52,20 +65,32 @@ function entry(board: string, kind: string, role: string | null, path?: string):
 }
 
 describe("boards-ui parity with em-web", () => {
-  it("has display data for every board em-web has that is not withheld", () => {
-    for (const b of emBoards().filter((x) => !WITHHELD_BOARDS.includes(x.name))) {
+  it("has display data for every board em-web has", () => {
+    for (const b of emBoards()) {
       expect(Object.keys(BOARD_UI), b.name).toContain(b.name);
     }
   });
   it("has display data for no board outside the known ones", () => {
-    const known = [...LISTED, ...NEXT, "ablabs-xiao-nrf54l15-lr2021"];
+    const known = [...LISTED, ...NEXT, ...CHECKED, "ablabs-xiao-nrf54l15-lr2021"];
     expect(Object.keys(BOARD_UI).sort()).toEqual(known.sort());
   });
   it("gets all of the next release's boards from em-web, or none", () => {
     expect([0, NEXT.length]).toContain(NEXT.filter(has).length);
   });
+  it("gets the boards that need the checks together with the checks, and lists them then", () => {
+    expect(NEEDS_ESP_CHECKS).toEqual(CHECKED);
+    if (espChecks !== null) expect(CHECKED.filter(has)).toEqual(CHECKED);
+    const names = listed(emBoards(), false).map((b) => b.name);
+    for (const n of CHECKED) expect(names).not.toContain(n);
+    const ui = buildBoards(emBoards());
+    for (const n of CHECKED) {
+      const b = ui.find((x) => x.id === n);
+      expect(b !== undefined, n).toBe(espChecks !== null);
+      if (b !== undefined) expect(b.status, n).toBe(n === "lilygo-tbeam-1w" ? "ok" : "untested");
+    }
+  });
   it("agrees with em-web on each board's chip", () => {
-    for (const b of emBoards().filter((x) => !WITHHELD_BOARDS.includes(x.name))) {
+    for (const b of emBoards()) {
       expect(BOARD_UI[b.name]?.chip, b.name).toBe(b.chip);
     }
   });

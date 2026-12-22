@@ -1,5 +1,7 @@
 // An in-memory ESP32-S3 driver and a scripted UserPort, for the operation tests.
-import { espTableKind, boards } from "../../src/wasm/em";
+import { boards } from "../../src/wasm/em";
+import { readEspNode } from "../../src/drivers/esp-board";
+import { opsDeps } from "../../src/ops/deps";
 import {
   DeviceError,
   type DeviceDriver,
@@ -19,6 +21,8 @@ export function board(): BoardInfo {
   if (b === undefined) throw new Error("board missing");
   return b;
 }
+
+const defaultBoard = board;
 
 export class FakeUi implements UserPort {
   asked: { title: string; body: string; typed?: string }[] = [];
@@ -62,7 +66,6 @@ export function makeCtx(): TestCtx {
 }
 
 export class FakeEsp implements DeviceDriver {
-  readonly board = board();
   readonly caps = { appReadable: true, eraseChip: true };
   flash: Uint8Array;
   mac = MAC;
@@ -77,8 +80,13 @@ export class FakeEsp implements DeviceDriver {
   /** The options of each writeData call. */
   writeOptions: (WriteOptions | undefined)[] = [];
   installed: InstallImage[] = [];
+  /** The next install stops (a pulled cable) after this many of its writes. */
+  stopAfter: number | null = null;
 
-  constructor(flash?: Uint8Array) {
+  constructor(
+    flash?: Uint8Array,
+    readonly board: BoardInfo = defaultBoard(),
+  ) {
     this.flash = flash ?? new Uint8Array(this.board.flashSize).fill(0xff);
   }
 
@@ -96,17 +104,27 @@ export class FakeEsp implements DeviceDriver {
     return s;
   }
 
-  identify(): Promise<Identity> {
+  async identify(): Promise<Identity> {
     this.#maybeFail("identify");
-    const kind = espTableKind(this.board.name, this.flash.slice(0x8000, 0x9000));
-    return Promise.resolve({
+    const em = opsDeps().em;
+    const table = this.flash.slice(0x8000, 0x9000);
+    const kind = em.espTableKind(this.board.name, table);
+    const got =
+      em.espChecks === null
+        ? null
+        : await readEspNode(this.board, table, em, em.espChecks, (at, len) =>
+            Promise.resolve(this.flash.slice(at, at + len)),
+          );
+    return {
       chip: "ESP32-S3",
       board: this.board.name,
       deviceId: this.mac,
       firmware: kind.kind === "ours" ? "embermesh" : kind.kind === "blank" ? "blank" : "foreign",
       facts: [{ label: "MAC", value: this.mac }],
       source: "test",
-    });
+      espNode: got?.node ?? null,
+      espTable: table,
+    };
   }
   read(files: BackupFileName[]): Promise<Map<BackupFileName, Uint8Array>> {
     this.#maybeFail("read");
@@ -153,7 +171,14 @@ export class FakeEsp implements DeviceDriver {
     this.#maybeFail("install");
     this.installed.push(img);
     if (img.kind !== "esp") throw new DeviceError("BAD_IMAGE", "untouched", "not esp");
-    for (const w of img.writes) this.flash.set(w.data, w.addr);
+    const stop = this.stopAfter;
+    this.stopAfter = null;
+    for (const [i, w] of img.writes.entries()) {
+      if (i === stop) {
+        return Promise.reject(new DeviceError("SERIAL_LOST", "interrupted", "Install: gone."));
+      }
+      this.flash.set(w.data, w.addr);
+    }
     if (img.blankOtadata) {
       this.flash.fill(0xff, img.blankOtadata.addr, img.blankOtadata.addr + img.blankOtadata.len);
     }

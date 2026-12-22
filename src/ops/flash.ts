@@ -42,12 +42,12 @@ import {
   leaveNrf,
   planConfirmAsks,
   sessionBackupFor,
-  tableOf,
   windowText,
   type Ask,
   type NrfDriver,
 } from "./common";
 import { opsDeps } from "./deps";
+import { checkEspFile, espFlashGate, requireCurrentEspBackup, requireEspBackup } from "./esp-board";
 import type { FlashRequest, ImageSource, Session, SessionBackup } from "./types";
 
 /** `FlashRequest` plus the release's `.ota` file, which the base contract has no field for. */
@@ -75,6 +75,8 @@ function sub(b: Uint8Array, addr: number, len: number): Uint8Array {
   }
   return b.subarray(addr, addr + len);
 }
+
+type EspInstall = Extract<InstallImage, { kind: "esp" }>;
 
 function verifiedEsp(
   d: DeviceDriver,
@@ -120,13 +122,29 @@ function verifiedEsp(
   if (app.length === 0 || app.length > layout.appSlot.len) {
     throw new OpError("E_BAD_IMAGE", "The app does not fit its slot.");
   }
+  return espInstall(image.bytes, layout, app);
+}
+
+/**
+ * The writes of an EmberMesh install, the partition table last: it is what makes the node
+ * EmberMesh's, so an install that stops anywhere before leaves a node that counts as what it was
+ * (other firmware, blank, or EmberMesh with the same table) and can be backed up and installed
+ * again. The table with no marked app behind it would be refused by Back up and Install alike.
+ */
+function espInstall(merged: Uint8Array, layout: EspReleaseLayout, app: Uint8Array): EspInstall {
+  const { appSlot, otadata, boot } = layout;
   return {
     kind: "esp",
     writes: [
-      { addr: layout.boot.addr, data: sub(image.bytes, layout.boot.addr, layout.boot.len) },
-      { addr: layout.appSlot.addr, data: app },
+      { name: "app", addr: appSlot.addr, data: app },
+      { name: "otadata", addr: otadata.addr, data: new Uint8Array(otadata.len).fill(0xff) },
+      {
+        name: "bootloader and partition table",
+        addr: boot.addr,
+        data: sub(merged, boot.addr, boot.len),
+      },
     ],
-    blankOtadata: layout.otadata,
+    blankOtadata: null,
   };
 }
 
@@ -214,14 +232,14 @@ export function startFreshAsk(saved: boolean): Ask {
  * before identify, so nothing is asked, restarted or read for a file that cannot go on. The full
  * plan check follows identify; a file this cannot judge (unreadable, refused, no plan) is left to it.
  */
-function preflightDataRisk(d: DeviceDriver, r: FlashRequest, s: Session): void {
+function preflightDataRisk(d: DeviceDriver, r: FlashRequest): void {
   const image = r.image;
   if (image instanceof VerifiedImage || !r.keepData) return;
   let verdict: Verdict;
   try {
     if (isEsp(d) && ownLayoutEsp(d, image.bytes) !== null) return;
-    const newest = [...s.backups].reverse().find((b) => b.board === d.board.name) ?? null;
-    verdict = opsDeps().em.checkForeign(d.board.name, image.bytes, tableOf(newest));
+    // Without the node's table: an app alone, which needs it, is judged after identify.
+    verdict = opsDeps().em.checkForeign(d.board.name, image.bytes);
   } catch {
     return;
   }
@@ -234,7 +252,10 @@ function preflightDataRisk(d: DeviceDriver, r: FlashRequest, s: Session): void {
  * same boot + app slot + otadata install as a release, so the data windows are left alone. Null
  * when the file is anything else.
  */
-function ownLayoutEsp(d: DeviceDriver, bytes: Uint8Array): InstallImage | null {
+function ownLayoutEsp(
+  d: DeviceDriver,
+  bytes: Uint8Array,
+): { img: EspInstall; app: Uint8Array } | null {
   let layout: EspReleaseLayout;
   try {
     layout = opsDeps().em.espReleaseLayout(d.board.name, bytes);
@@ -245,14 +266,7 @@ function ownLayoutEsp(d: DeviceDriver, bytes: Uint8Array): InstallImage | null {
   if (app.length === 0 || app.length > layout.appSlot.len) {
     throw new OpError("E_BAD_IMAGE", "The app does not fit its slot.");
   }
-  return {
-    kind: "esp",
-    writes: [
-      { addr: layout.boot.addr, data: sub(bytes, layout.boot.addr, layout.boot.len) },
-      { addr: layout.appSlot.addr, data: app },
-    ],
-    blankOtadata: layout.otadata,
-  };
+  return { img: espInstall(bytes, layout, app), app };
 }
 
 /** Refusals of an em-web verdict that leave nothing to install. */
@@ -272,31 +286,37 @@ function checkLocal(d: DeviceDriver, bytes: Uint8Array, espTable?: Uint8Array): 
   }
 }
 
-function planLocalEsp(
+async function planLocalEsp(
   d: DeviceDriver,
   image: Extract<ImageSource, { verified: false }>,
   backup: SessionBackup | null,
+  table: Uint8Array | undefined,
   keepData: boolean,
-): Planned<InstallImage> {
+): Promise<Planned<InstallImage>> {
   const own = ownLayoutEsp(d, image.bytes);
+  const named = await checkEspFile(d, image.bytes, own?.app ?? null);
   if (own !== null) {
     return {
-      img: own,
-      asks: [unverifiedAsk(image.name, [])],
+      img: own.img,
+      asks: [
+        unverifiedAsk(image.name, []),
+        ...(named ? [] : planConfirmAsks(d, ["BoardUnverified"], "the bootloader")),
+      ],
       note: `${image.name} carries EmberMesh's own table: installed like a release.`,
     };
   }
-  const v = checkLocal(d, image.bytes, tableOf(backup));
-  if (v.refusals.length === 0 && v.plan === null && v.needsNodeTable && backup === null) {
+  // The node's table as it is now, not the backup's.
+  const v = checkLocal(d, image.bytes, table);
+  if (v.refusals.length === 0 && v.format === "EspApp" && backup === null) {
     throw new OpError(
       "E_NO_BACKUP",
-      "This is an app without a partition table: back up this device first, so its own table is known.",
+      "This is an app without a partition table, which goes into the layout the node has now: back up this device first.",
     );
   }
   refusedOrNoPlan(
     v,
     v.needsNodeTable
-      ? "This is an app without a partition table, and no backup of this node's table is available."
+      ? "This is an app without a partition table, and this node's own table is not known."
       : "This file has no install plan.",
   );
   refuseDataRisk(d, v, keepData);
@@ -320,24 +340,26 @@ function planLocalEsp(
   };
 }
 
-function planEsp(
+async function planEsp(
   d: DeviceDriver,
   image: ImageSource,
   role: string | null,
   ota: VerifiedImage | null,
   backup: SessionBackup | null,
+  table: Uint8Array | undefined,
   keepData: boolean,
-): Planned<InstallImage> {
+): Promise<Planned<InstallImage>> {
   checkAcknowledged(image);
   if (image instanceof VerifiedImage) {
     return { img: verifiedEsp(d, image, role, ota), asks: [] };
   }
-  return planLocalEsp(d, image, backup, keepData);
+  return planLocalEsp(d, image, backup, table, keepData);
 }
 
 /**
  * Build the install for an ESP image. Refuses before any write. Shared with restore.
- * `backup` is the session backup (its table is the node's table for an app-only file).
+ * `table` is the node's partition table, which an app-only file goes by; such a file also needs
+ * `backup`, the session backup.
  * `keepData`: a local file that would write into (or put at risk) the data is refused.
  */
 export async function prepareEspImage(
@@ -346,10 +368,11 @@ export async function prepareEspImage(
   role: string | null,
   ota: VerifiedImage | null,
   backup: SessionBackup | null,
+  table: Uint8Array | undefined,
   keepData: boolean,
   ctx: RunCtx,
 ): Promise<InstallImage> {
-  const p = planEsp(d, image, role, ota, backup, keepData);
+  const p = await planEsp(d, image, role, ota, backup, table, keepData);
   await askEach(ctx, p);
   return p.img;
 }
@@ -640,7 +663,7 @@ function dataFiles(d: DeviceDriver): BackupFileName[] {
  */
 export function espFreshWrites(
   d: DeviceDriver,
-  img: Extract<InstallImage, { kind: "esp" }>,
+  img: EspInstall,
 ): { erase: BackupFileName[]; write: { file: BackupFileName; data: Uint8Array }[] } {
   const erase: BackupFileName[] = [];
   const write: { file: BackupFileName; data: Uint8Array }[] = [];
@@ -703,7 +726,7 @@ export async function flash(
     throw new OpError("E_UNSUPPORTED", `Installing on ${d.board.chip} is not available yet.`);
   }
   checkAcknowledged(r.image);
-  preflightDataRisk(d, r, s);
+  preflightDataRisk(d, r);
   // identify only: the one confirm comes after every check, the backup requirement included, so
   // an install that cannot go on is refused before the user is asked anything.
   const id = await identifyBoard(d, ctx);
@@ -713,6 +736,8 @@ export async function flash(
       "The nRF54L15's debug access is locked, so it cannot be backed up or flashed. Recover (a full chip erase) is the only way in.",
     );
   }
+  // ESP32-S3: a node that runs another board's image is refused here, whatever the backup.
+  const unproven = espFlashGate(d, id);
   // nRF52 before maint ran: a candidate found by app.bin (from memory, no device read).
   const backup = await sessionBackupFor(d, s, id, ctx);
   // Every check of the image and its plan comes before the backup requirement, so a file that
@@ -721,8 +746,10 @@ export async function flash(
     ? await planNrf(d, r.image, r.role, r.keepData)
     : nrf54
       ? planNrf54(d, r.image, r.role, r.keepData)
-      : planEsp(d, r.image, r.role, r.ota ?? null, backup, r.keepData);
+      : await planEsp(d, r.image, r.role, r.ota ?? null, backup, id.espTable, r.keepData);
   const img = plan.img;
+  // Before the "new node" box and the keep-data rule: neither lifts this one.
+  if (unproven) requireEspBackup(id, backup);
   // Addendum 10: nothing about an nRF54L15's app proves it is EmberMesh, so a backup is always
   // required there, whatever the image and keepData say.
   const skip = r.skipBackup === true && !nrf54;
@@ -738,6 +765,12 @@ export async function flash(
   }
   if (blankKept && !skip && backup === null) {
     ctx.log("info", "No firmware on the node, and its data is kept: no backup needed.");
+  }
+  // ESP32-S3: a backup this install relies on must be of the node as it is now.
+  if (isEsp(d) && backup !== null && (unproven || needed || !r.keepData)) {
+    const data = !r.keepData || !(r.image instanceof VerifiedImage) || id.firmware !== "embermesh";
+    await requireCurrentEspBackup(d, id, backup, data, ctx);
+    checkAbort(ctx);
   }
   // One confirm for the one decision: the facts, then each thing the user agrees to.
   const noBackup = skip && backup === null;

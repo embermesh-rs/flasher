@@ -19,7 +19,7 @@ Read [Before you start](#before-you-start) once. Then go to the section for what
 
 ## Connect a node
 
-1. In **Connect a node**, search for your board (by name, maker or chip) and pick it.
+1. In **Connect a node**, search for your board (by name, maker, chip or short name such as `v4r8`) and pick it.
 2. Choose **Connect**. The page reads the node and shows what it found: the node's ID, what firmware
    it runs, the flash size. Nothing is written yet, and the node keeps running its app. (An nRF52840
    shows only what its USB port says; the action's first dialog shows the rest.)
@@ -33,11 +33,54 @@ What the browser asks you to choose depends on the chip.
 
 ### ESP32-S3 (XIAO ESP32-S3)
 
+The other ESP32-S3 boards in the list work the same way; see the table below for what differs.
+
 One picker: **Choose port**. Choose the USB Serial/JTAG device. The page may ask once more after the
 node restarts. Connect reads the chip, then restarts the node so it runs its app again.
 
 If the page cannot connect, hold the BOOT button while you plug the board in, then connect again.
 This is also what to do when the node runs other firmware that does not show this port.
+
+The six boards below appear in the list once the site has the checks they need (it gets them from an
+EmberMesh release). The T-Beam 1W has been tested on hardware, as a companion only. The other five are
+[Untested](#untested-boards).
+
+| Board                          | Good to know                                                                                                                                                     | If it does not connect                               |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| Heltec WiFi LoRa 32 V3         | Its USB port is a CP2102 bridge (see below).                                                                                                                     | Hold BOOT while you plug it in.                      |
+| Heltec WiFi LoRa 32 V4         | Not the V4-R8: the two are wired differently. Has a power amplifier.                                                                                             | The same.                                            |
+| Heltec WiFi LoRa 32 V4-R8      | Not the V4. Has a power amplifier.                                                                                                                               | The same.                                            |
+| LilyGo T-Beam 1W               | Has a 1 W power amplifier. With other firmware it may not show its port until you do what the next column says. If it does not start after an action, press RST. | Hold BOOT, press and release RST, then release BOOT. |
+| B&Q Station G2                 | Has a power amplifier: `set tx 7`, where a new node starts, is about 27 dBm at the antenna. If it does not start after an action, press RESET.                   | Hold BOOT, press RESET, then release BOOT.           |
+| LilyGo T-Beam Supreme (SX1262) | Only the version with the SX1262 radio, not the LR1121. If it does not start after an action, press RESET.                                                       | Hold BOOT, press RESET, then release BOOT.           |
+
+**Antenna first.** On a board with a power amplifier, attach the antenna before you power it. The
+amplifier can be damaged without one.
+
+**Heltec V3.** In the browser's list it is **CP2102 USB to UART Bridge**. Many other devices have the
+same bridge and the browser cannot tell them apart, so the page always asks, and you should unplug the
+others first. If the V3 is not in the list, install the CP210x driver from Silicon Labs; some Windows
+and macOS systems need it. The page checks the chip's own ID (its MAC) every time it reconnects.
+
+**Is it the right board?** An image for the wrong board can drive the radio's pins or its power
+amplifier wrongly, so the page checks what it can, and refuses when something does not fit:
+
+- The memory (PSRAM) in the chip must be the chosen board's. If it is not, the page stops before it
+  reads or writes anything and names the board it looks like. If it cannot be read, the page warns
+  and goes on.
+- If the node runs EmberMesh, its firmware says which board it was made for. Another board's node is
+  not backed up, erased, restored or installed on. Choose the board the page names. If the wrong image
+  was put on the node, use **Recover** with the node's own backup.
+- If it has EmberMesh's layout but its app does not say which board it is for, or there is no app, an
+  install needs a backup from this tab, even for a new node. The **Install** tab says so. **Back up**
+  refuses a node whose app does not say its board. An interrupted install or restore can leave the
+  right board like that: use **Recover** with the node's own backup. Do not choose a board you do not
+  have to get past the check.
+
+A node with other firmware, or a blank one, says nothing about its board. The page cannot tell a V3
+from a T-Beam Supreme then, or the V4-R8, the T-Beam 1W, the Station G2, the T-Deck and the RAK3112
+from each other. The
+**Check the board** line reminds you: look at the board itself.
 
 ### nRF52840 (XIAO nRF52840, Heltec T1 and T096, LilyGo T-Echo, RAK3401)
 
@@ -64,7 +107,7 @@ confirmation of an action then has a **Check the board** line. Read it and make 
 picked is the one attached.
 
 **Seeed T1000-E.** It has no reset button. The page gets it into its bootloader over USB, from
-EmberMesh. The other way in, also from other firmware, is the button: press and hold the device
+EmberMesh (a signal on its port, or type `start dfu` in the node's console). The other way in, also from other firmware, is the button: press and hold the device
 button, then quickly connect the charging cable twice. The green LED stays solid, and the `T1000-E`
 drive appears after 10 to 15 seconds. It can take several tries. To force a restart (a unit stuck in
 its bootloader): unplug the cable, press and hold the button, then connect the cable again. It has a
@@ -87,8 +130,11 @@ jobs:
 
 Chrome remembers ports you have chosen, so on later runs some pickers do not appear.
 
+If two nodes of the same kind are plugged in, the page may ask you which one to use, or refuse because
+it cannot tell which was checked. Unplug the other one and run it again.
+
 If the node runs other firmware, its port is not listed. Double-tap its reset button (on the Heltec
-T1, double-click the power button) so the bootloader drive appears, then choose the bootloader port.
+T1, double-click the power button; on the T1000-E, use the button sequence above) so the bootloader drive appears, then choose the bootloader port.
 The same applies if no bootloader port shows up after the restart.
 
 On some boards the page cannot tell the bootloader port from the app port. It then asks "Is the board
@@ -124,16 +170,23 @@ writes anything.
 - is not running EmberMesh (other firmware, or blank), or
 - is an nRF54L15 (always), or
 - is being installed with **Start fresh**, or
+- has EmberMesh's layout and an app that does not say it is for the board you chose, where that
+  board's firmware always does, or no app at all (**This is a new node** does not lift this one), or
 - gets a file of your own (below).
 
-A backup taken earlier in the same browser tab counts. Reloading the page loses it.
+A backup taken earlier in the same browser tab counts. Reloading the page loses it. On an ESP32-S3 it
+must also match what is on the node now: before it asks you anything, the page compares the partition
+table and, unless you install a release that keeps the data of an EmberMesh node, the pairings and
+stored data. A node that ran since the backup has usually saved something, so back up and then install
+right after, without disconnecting in between. If the page says the backup is older than what is on the
+node, take a new one.
 
 **A new node.** When a backup would be required (and the node is not an nRF54L15), Install shows
 **This is a new node: install without a backup**. Tick it and the page skips the backup. It asks
 once, before it writes, and says plainly what is at risk: anything on the node now, including any
 identity, contacts and settings, will not be saved and may be lost. If the node has no firmware at
-all (blank), the box starts ticked and reads **This node has no firmware, so there's nothing to back
-up**; you still confirm. The box is only on Install: OTAFIX, Restore, Recover and Erase keep their
+all (blank), the confirmation says **This node has no firmware, so there's nothing to back up**. The
+box never starts ticked. The box is only on Install: OTAFIX, Restore, Recover and Erase keep their
 own rules. The other checks stay: the node's device ID, Keep identity against a file that would
 overwrite the data, and the data-window refusals.
 
@@ -142,8 +195,9 @@ no app, and to run Install again.
 
 How it installs:
 
-- ESP32-S3: the app goes into the first app slot and the boot slot is reset. Identity and contacts
-  stay unless you chose **Start fresh**.
+- ESP32-S3: the app goes into the first app slot, the boot slot is reset, and the bootloader and
+  partition table go on last, so an install that stops can be run again. Identity and contacts stay
+  unless you chose **Start fresh**.
 - nRF52840: the file is sent to the bootloader over serial DFU, like a phone's BLE update.
 - nRF54L15: written over SWD and read back.
 
@@ -156,7 +210,9 @@ from working, erase its contacts or expose its keys.
 
 You must tick "I understand this file is not verified and I accept the risk", and the page asks
 again before it writes. The page still checks that the file fits your board and refuses it if it
-would write over the node's identity and contacts while you chose to keep them. Back up first. The
+would write over the node's identity and contacts while you chose to keep them. On an ESP32-S3 it also
+refuses a file made for another EmberMesh board, and an EmberMesh file that does not say its board when
+all of that board's own files do. Back up first. The
 accepted file types: an EmberMesh or other ESP32-S3 image, a UF2 for nRF52840, Intel HEX for
 nRF54L15.
 
@@ -207,7 +263,7 @@ The file is named `<board>-<last 6 digits of the node ID>-<UTC time>.embackup`.
 
 What a backup contains:
 
-- ESP32-S3: the whole flash (8 MB on the XIAO). On a node that ran an observer, this includes its
+- ESP32-S3: the whole flash (8 or 16 MB, by board). On a node that ran an observer, this includes its
   WiFi password.
 - nRF52840: the app, the Bluetooth bonds, `/lfs` (identity, settings) and, on the XIAO and T-Echo,
   the external flash (contacts, channels).
@@ -215,11 +271,12 @@ What a backup contains:
 
 ### How long it takes
 
-| Board    | Time                                                                               |
-| -------- | ---------------------------------------------------------------------------------- |
-| ESP32-S3 | About 55 s for each read of the 8 MB flash, and it is read twice: about 2 minutes. |
-| nRF52840 | About 65 s.                                                                        |
-| nRF54L15 | About 35 s.                                                                        |
+| Board     | Time                                                                                   |
+| --------- | -------------------------------------------------------------------------------------- |
+| ESP32-S3  | About 55 s for each read of an 8 MB flash (2 minutes for 16 MB), and it is read twice. |
+| Heltec V3 | Its USB bridge is slower: an estimated 3 to 4 minutes for each of the two reads.       |
+| nRF52840  | About 65 s.                                                                            |
+| nRF54L15  | About 35 s.                                                                            |
 
 Keep the node connected the whole time. The page shows a time estimate beside the button; for
 nRF52840 it shows "About 2 minutes".
@@ -327,7 +384,8 @@ Steps the page runs:
 4. Sends the updater. The node restarts and copies the new bootloader into place; the page waits a
    few seconds for that.
 5. Asks you to **double-press reset**: two presses within half a second (on the Heltec T1,
-   double-click the power button). Until you do, the node shows nothing on USB. This is expected:
+   double-click the power button). The T1000-E has no reset button: press and hold its button, then
+   quickly connect the charging cable twice, until the green LED stays solid. Until you do, the node shows nothing on USB. This is expected:
    the update erased the app, and with no app OTAFIX waits in Bluetooth update mode. It advertises
    under its Bluetooth update name (the table under [nRF52840](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401)). The double-press brings the UF2
    drive and the bootloader port back. If the drive does not appear, the page offers the port
@@ -347,7 +405,7 @@ from step 2 stays in the tab.
 
 To finish:
 
-1. Double-press reset so the UF2 drive appears.
+1. Double-press reset so the UF2 drive appears (on a T1000-E, the button sequence of step 5).
 2. Choose **Connect**. With the bootloader port, the device panel says the board is in its
    bootloader; it reads the drive only when an action starts.
 3. It now offers **Finish bootloader update**. It checks the drive
@@ -361,8 +419,8 @@ then connect and start it. If the node had already been wiped when the page clos
 **Restore** with the backup file you saved.
 
 A node with OTAFIX and no working app (for example after an install that was cut short) also waits in
-Bluetooth update mode. You can update it over Bluetooth with a DFU app, or double-press reset to
-bring its USB drive back.
+Bluetooth update mode. You can update it over Bluetooth with a DFU app, or double-press reset (on a T1000-E, the button
+sequence of step 5) to bring its USB drive back.
 
 Your choices:
 
@@ -375,7 +433,8 @@ Your choices:
   bootloader: the drive shows and it runs nothing until you install firmware. Use it to hand a board
   on or to start clean with another firmware. The wipe tool stays in place of the app, so the node
   keeps coming back to its UF2 drive rather than Bluetooth update mode. If it ever shows nothing on
-  USB, the page says so: double-press reset to bring the drive back.
+  USB, the page says so: double-press reset (T1000-E: the button sequence of step 5) to bring the
+  drive back.
 
 ### The wipe .uf2
 
@@ -417,7 +476,8 @@ What to do:
 1. Plug the node in and choose **Connect**. The page reads what state it is in (an nRF52840 shows
    its USB port; the action's first dialog shows the rest).
 2. If it did not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840:
-   double-tap reset; on a T1000-E, hold its button and connect the cable twice).
+   double-tap reset; on a T1000-E, which has no reset button, hold its button and connect the cable
+   twice, or, while EmberMesh still runs, let the page restart it or type `start dfu`).
 3. Use **Recover** (ESP32-S3) or **Restore** (nRF52840) with your backup file, or **Install** to put
    firmware back.
 
@@ -438,8 +498,12 @@ it when you ask for help.
 **"Use Chrome or Edge on desktop".** Your browser has no Web Serial. Use desktop Chrome or Edge.
 
 **No port is listed.** The node may run firmware that does not show up here, or the cable has no
-data lines. On an ESP32-S3, hold BOOT while you plug it in. On an nRF52840, double-tap reset so the
-bootloader drive appears.
+data lines. On an ESP32-S3, hold BOOT while you plug it in (a Heltec V3 may need the CP210x driver).
+On an nRF52840, double-tap reset so the bootloader drive appears (T1000-E: see the next entry).
+
+**"This node runs an EmberMesh image made for ..." / "This is not a ...".** The board you picked is not
+the one attached, or the wrong image was put on it. See
+[Is it the right board?](#esp32-s3-xiao-esp32-s3).
 
 **Double-tap reset.** Press the reset button twice quickly, within half a second. The Heltec T1 uses
 a double-click of the power button. The T1000-E has no reset button: press and hold its button,
@@ -448,7 +512,8 @@ runs other firmware or does not start.
 
 **An nRF52840 with OTAFIX shows nothing on USB.** With no working app, OTAFIX waits in Bluetooth
 update mode and advertises as `<BOARD>_DFU` (for example `T1_DFU`). That is safe. Double-tap reset to
-bring its drive back, or update it over Bluetooth with a DFU app.
+bring its drive back (on a T1000-E, the button sequence above), or update it over Bluetooth with a DFU
+app.
 
 **"Could not open the serial port" / port busy.** Another tab or program holds the port. Close serial
 monitors, other tabs of this site, other flasher pages and any tool such as `cargo xtask` or

@@ -13,6 +13,7 @@ import { createDriver } from "../drivers";
 import type { DeviceDriver, Identity } from "../drivers/types";
 import { isNrf } from "../ops/common";
 import { opsDeps } from "../ops/deps";
+import { espBackupReason } from "../drivers/esp-board";
 import { otafixFinishOffered, otafixResumable } from "../ops/otafix";
 import { otafixVerdict } from "../ops/otafix-rules";
 import { journalClear, journalRead, newSession } from "../ops/session";
@@ -356,6 +357,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       firmware: FIRMWARE_LABEL[conn.identity.firmware],
       // What the node reported at Connect; a write since then makes it stale.
       nodeVersion: conn.stale ? null : (conn.identity.version ?? null),
+      mustBackUp: conn.stale ? null : espBackupReason(conn.identity),
     };
     // nRF52: the bootloader as INFO_UF2.TXT showed it, against the release's OTAFIX pin.
     const info = isNrf(conn.driver) ? conn.driver.bootInfo : null;

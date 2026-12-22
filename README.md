@@ -33,8 +33,12 @@ T114, the Seeed Wio Tracker L1 (not the L1 1W) and the RAK WisMesh Tag (all nRF5
 once an EmberMesh release that knows them is out and the page's em-web comes from it. The release also
 says which other boards are listed and which are marked untested.
 
-The AB Labs LR2021 carrier is not listed, and neither are the Heltec WiFi LoRa 32 V3, V4 and V4-R8
-and the LilyGo T-Beam 1W, which the page cannot check safely yet (`src/catalog/policy.ts`). Which roles
+The same goes for the Heltec WiFi LoRa 32 V3, V4 and V4-R8, the LilyGo T-Beam 1W, the B&Q Station G2 and
+the LilyGo T-Beam Supreme (SX1262), all ESP32-S3: they appear once the page's em-web has the board
+checks they need. The T-Beam 1W is released (tested as a companion only); the others are marked
+untested (`src/catalog/policy.ts`, [docs/security.md](docs/security.md)).
+
+The AB Labs LR2021 carrier is not listed. Which roles
 you can install (companion, repeater, room server, sensor, KISS modem, observer) depends on what the
 release lists for your board.
 

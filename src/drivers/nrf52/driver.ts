@@ -197,6 +197,16 @@ export class Nrf52 implements DeviceDriver {
    * user chose by hand once the id was known is not, and the wipe and the updater refuse it.
    */
   #bootTrusted = false;
+  /**
+   * The bootloader port in hand was only found: already in its bootloader, the one remembered port
+   * that fitted. Nothing ties it to the drive that was checked (see #refuseAmbiguous).
+   */
+  #bootFound = false;
+  /**
+   * The remembered ports of other devices, noted before this one was last told to restart: none of
+   * them can be the port it comes back with, so the waits for that port pass them over.
+   */
+  #others: readonly SerialPort[] = [];
   /** The last #getPort / waitBootloader went through the port chooser. */
   #picked = false;
   /**
@@ -331,6 +341,7 @@ export class Nrf52 implements DeviceDriver {
             serial: this.#serial(),
             signal: ctx.signal,
             state: this.#state,
+            exclude: this.#others,
           });
     } catch (e) {
       this.#checkAbort(ctx);
@@ -409,7 +420,31 @@ export class Nrf52 implements DeviceDriver {
     return ports.length === 1 ? (ports[0] ?? null) : null;
   }
 
-  #getPort(
+  /** Note the attached ports that are not `own`, right before the device on `own` restarts. */
+  async #noteOthers(own: SerialPort): Promise<void> {
+    this.#others = (await this.#serial().getPorts()).filter((p) => p !== own);
+  }
+
+  /**
+   * Before a write: a port that was only found is refused while a second bootloader of this kind is
+   * attached, unless its USB serial number is the device's. The drive that was checked may be the
+   * other board's.
+   */
+  async #refuseAmbiguous(port: SerialPort): Promise<void> {
+    if (!this.#bootFound) return;
+    const known = this.#deviceId ?? this.#expectId;
+    if (known !== null && serialNumberOf(port)?.toUpperCase() === known.toUpperCase()) return;
+    const rivals = (await this.#serial().getPorts()).filter(
+      (p) => p !== port && matchesFilters(p, this.#usb.bootloader) && !isArduinoApp(p),
+    );
+    if (rivals.length === 0) return;
+    throw this.#err(
+      "DEVICE_AMBIGUOUS",
+      `More than one board that could be the ${boardLabel(this.board.name)} is in its bootloader, and the browser cannot tell which one was checked. Nothing was sent. Unplug the other board and run this again.`,
+    );
+  }
+
+  async #getPort(
     filters: SerialPortFilter[],
     ctx: RunCtx,
     purpose: string,
@@ -429,13 +464,26 @@ export class Nrf52 implements DeviceDriver {
       },
     };
     const known = this.#deviceId ?? this.#expectId;
-    return this.#broker.get(filters, tracked, {
+    const port = await this.#broker.get(filters, tracked, {
       purpose,
       graceMs,
       state: this.#state,
+      exclude: this.#others,
       ...(known === null ? {} : { serialNumber: known }),
       ...(this.#serialOpt ? { serial: this.#serialOpt } : {}),
     });
+    // The search skips #others, but the chooser lists them too. A USB serial number that is the
+    // device's proves the port is its own after all.
+    if (
+      this.#others.includes(port) &&
+      (known === null || serialNumberOf(port)?.toUpperCase() !== known.toUpperCase())
+    ) {
+      throw this.#err(
+        "DEVICE_CHANGED",
+        "That port belongs to another node that was already attached. Nothing was written to it. Unplug the other node and try again.",
+      );
+    }
+    return port;
   }
 
   async #waitGone(port: SerialPort, ctx: RunCtx): Promise<void> {
@@ -484,6 +532,7 @@ export class Nrf52 implements DeviceDriver {
   #atBootloader(port: SerialPort | null, picked = false): void {
     this.#mode = "bootloader";
     this.#bootPort = port;
+    this.#bootFound = false;
     if (port !== null) this.#wiping = false;
     this.#identity = null;
     this.#bootTrusted = port !== null && this.#isTheDevice(port, picked);
@@ -509,9 +558,18 @@ export class Nrf52 implements DeviceDriver {
     return !picked || known === null;
   }
 
-  /** From the running app (or a port the user picks): touch it and take the bootloader port. */
-  async #appToBootloader(ctx: RunCtx): Promise<UsbSeen | null> {
-    const maint = await this.#grantedUnique(this.#usb.maint);
+  /**
+   * From the running app (or a port the user picks): touch it and take the bootloader port. With
+   * `ask` the user picks even when one remembered port fits; so too when a node is in the maint
+   * tool and another one is attached, since Connect may have read that other one.
+   */
+  async #appToBootloader(ctx: RunCtx, ask = false): Promise<UsbSeen | null> {
+    const running = (await this.#serial().getPorts()).filter((p) =>
+      matchesFilters(p, [...this.#usb.app, ...this.#usb.maint]),
+    );
+    const choose =
+      ask || (running.length > 1 && running.some((p) => matchesFilters(p, this.#usb.maint)));
+    const maint = choose ? null : await this.#grantedUnique(this.#usb.maint);
     if (maint) {
       this.#mode = "maint";
       this.#maintPort = maint;
@@ -522,14 +580,15 @@ export class Nrf52 implements DeviceDriver {
     // The chooser lists the app and bootloader ports: the port Connect used (an app on Adafruit's
     // Arduino core is only matched by the bootloader's vendor filter) is reused when it is the one
     // granted port that fits, so the user is not asked for a port already paired.
-    const filters = [...this.#usb.app, ...this.#usb.bootloader];
-    const granted =
-      (await this.#grantedUnique(this.#usb.app)) ?? (await this.#grantedUnique(filters));
+    const filters = [...this.#usb.app, ...(choose ? this.#usb.maint : []), ...this.#usb.bootloader];
+    const granted = choose
+      ? null
+      : ((await this.#grantedUnique(this.#usb.app)) ?? (await this.#grantedUnique(filters)));
     const picked = granted === null;
     const port =
       granted ??
       (await ctx.ui.pickPort({
-        purpose: `Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
+        purpose: `${choose ? "More than one node is attached: choose the one you want to work on. " : ""}Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${bluetoothDfuText(this.board.name)}`,
         filters,
       }));
     this.#checkAbort(ctx);
@@ -537,8 +596,12 @@ export class Nrf52 implements DeviceDriver {
     const seen: UsbSeen = { vid: info.usbVendorId, pid: info.usbProductId };
     if (await this.#isBootloader(port, ctx)) {
       this.#atBootloader(port, picked);
+      this.#bootFound = !picked;
       // Left in the serial-only mode (by an earlier touch of an Arduino-core app): no drive there.
-      if (this.#isSerialOnly(port)) await this.#doublePressForDrive(ctx, port);
+      if (this.#isSerialOnly(port)) {
+        await this.#noteOthers(port);
+        await this.#doublePressForDrive(ctx, port);
+      }
       return null; // already in the bootloader: no app was seen
     }
     if (matchesFilters(port, this.#usb.maint)) {
@@ -551,6 +614,7 @@ export class Nrf52 implements DeviceDriver {
       "info",
       `Restarting the board into its bootloader (USB ${hex4(seen.vid)}:${hex4(seen.pid)}).`,
     );
+    await this.#noteOthers(port);
     await touch1200(port, { ...this.#touch, signal: ctx.signal, state: this.#state });
     // The touch worked: the board is in its bootloader now, whether or not its port is found.
     this.#atBootloader(null);
@@ -687,8 +751,9 @@ export class Nrf52 implements DeviceDriver {
       (await this.#getPort(
         this.#usb.maint,
         ctx,
-        "Choose the maintenance tool's port in the list, then press Connect. It is the port the board shows while the backup tool runs in place of the app.",
+        "Choose the maintenance tool's port in the list, then press Connect. It is the port the board shows while the backup tool runs in place of the app. Unplug other nodes of the same kind first: the browser cannot tell them apart.",
       ));
+    await this.#noteOthers(port);
     const done = { asked: false };
     try {
       await withPort(
@@ -730,6 +795,7 @@ export class Nrf52 implements DeviceDriver {
         serial: this.#serial(),
         signal: ctx.signal,
         state: this.#state,
+        exclude: this.#others,
       });
       // A vendor-only filter also matches an Arduino-core app (the board was reset into it).
       if (!isArduinoApp(port)) return port;
@@ -773,6 +839,8 @@ export class Nrf52 implements DeviceDriver {
         `The bootloader port had to be chosen by hand, so it cannot be shown to be the board that was backed up (${this.#deviceId ?? this.#expectId ?? "unknown"}). Nothing was sent. Unplug other boards of this kind and run it again.`,
       );
     }
+    await this.#refuseAmbiguous(port);
+    await this.#noteOthers(port);
     const padded = label === "app" ? this.#coverPrevious(pkg) : null;
     const send = padded ?? pkg;
     if (padded !== null) {
@@ -1028,7 +1096,7 @@ export class Nrf52 implements DeviceDriver {
     this.#maintPort ??= await this.#getPort(
       this.#usb.maint,
       ctx,
-      `Choose the maintenance tool's port in the list, then press Connect. The ${boardLabel(this.board.name)} now runs the backup tool in place of its app.`,
+      `Choose the maintenance tool's port in the list, then press Connect. The ${boardLabel(this.board.name)} now runs the backup tool in place of its app. Unplug other nodes of the same kind first: the browser cannot tell them apart.`,
     );
     return this.#maintPort;
   }
@@ -1416,7 +1484,14 @@ export class Nrf52 implements DeviceDriver {
     const exact = this.#usb.bootloader.filter((f) => f.usbProductId !== undefined);
     const boot = exact.length > 0 ? await this.#grantedUnique(exact) : null;
     if (boot) {
+      // A second node with its app (or maint) running may be the one Connect read: let the user say.
+      const running = [...this.#usb.app, ...this.#usb.maint];
+      const ports = await this.#serial().getPorts();
+      if (ports.some((p) => p !== boot && matchesFilters(p, running))) {
+        return this.#appToBootloader(ctx, true);
+      }
       this.#atBootloader(boot);
+      this.#bootFound = true;
       return null;
     }
     return this.#appToBootloader(ctx);
@@ -1699,6 +1774,7 @@ export class Nrf52 implements DeviceDriver {
     this.#appPkg = null;
     this.#bootPort = null;
     this.#maintPort = null;
+    this.#others = [];
     return Promise.resolve();
   }
 }

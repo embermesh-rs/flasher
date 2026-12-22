@@ -20,17 +20,30 @@ export const HIDDEN_BOARDS: readonly string[] = [
 ];
 
 /**
- * Boards the site does not list whatever em-web says about them. Each needs checks the flasher does
- * not make yet: that an app and the chip's PSRAM belong to the chosen board (em-web's `espAppBoard`,
- * `espBoardGate` and `espPsramCheck`), and, on the Heltec V3, its CP2102 USB bridge. Offering one
- * without them could put the wrong image on a node. Remove a board only with those in place.
+ * ESP32-S3 boards that need em-web's three board checks (`espAppBoard`, `espBoardGate`,
+ * `espPsramCheck`): a wrong image can drive a radio's pins or its power amplifier wrongly. Named
+ * here as well as recognised by what em-web says of them (`needsEspChecks`), so an em-web that
+ * knows a board but reports nothing about it never gets it listed.
  */
-export const WITHHELD_BOARDS: readonly string[] = [
+export const NEEDS_ESP_CHECKS: readonly string[] = [
   "heltec-v3",
   "heltec-v4",
   "heltec-v4r8",
   "lilygo-tbeam-1w",
+  "station-g2",
+  "lilygo-tbeam-supreme",
 ];
+
+/** Whether this board may be offered, and connected to, only with em-web's board checks. */
+export function needsEspChecks(b: BoardInfo): boolean {
+  return (
+    b.chip === "ESP32-S3" &&
+    (NEEDS_ESP_CHECKS.includes(b.name) ||
+      b.appMarker != null ||
+      b.embeddedPsram != null ||
+      b.usb === "uart-bridge")
+  );
+}
 
 /** Chips the site has a device driver for. */
 export const CHIPS_WITH_DRIVER: readonly Chip[] = ["ESP32-S3", "nRF52840", "nRF54L15"];
@@ -38,11 +51,12 @@ export const CHIPS_WITH_DRIVER: readonly Chip[] = ["ESP32-S3", "nRF52840", "nRF5
 /**
  * Boards shown in the picker. With `status` (em-web reports it): the released and untested boards
  * whose chip has a driver, and nothing else. Without it (an older em-web): `boards()` minus
- * HIDDEN_BOARDS, as before. A board in WITHHELD_BOARDS is never shown.
+ * HIDDEN_BOARDS, as before. A board that needs the ESP32-S3 checks is shown only when em-web has
+ * them (`espChecks`).
  */
-export function listedBoards(all: readonly BoardInfo[]): BoardInfo[] {
+export function listedBoards(all: readonly BoardInfo[], espChecks = false): BoardInfo[] {
   return all.filter((b) => {
-    if (!CHIPS_WITH_DRIVER.includes(b.chip) || WITHHELD_BOARDS.includes(b.name)) return false;
+    if (!CHIPS_WITH_DRIVER.includes(b.chip) || (needsEspChecks(b) && !espChecks)) return false;
     if (b.status == null) return !HIDDEN_BOARDS.includes(b.name);
     return b.status === "released" || b.status === "untested";
   });

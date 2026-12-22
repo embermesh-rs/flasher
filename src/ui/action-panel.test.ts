@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ManifestError } from "../catalog/manifest";
+import { espBackupReason } from "../drivers/esp-board";
 import { flush, installFakeDom, type FakeElement } from "../../test/ui/fake-dom";
 import { renderActionPanel, type ActionDeps } from "./action-panel";
 import { initialState, type UiBoard, type UiState } from "./state";
@@ -76,6 +77,39 @@ describe("action panel", () => {
     expect(render({ tab: "install" }, true).textContent).not.toContain("new node");
     expect(render({ tab: "restore" }).textContent).not.toContain("new node");
     expect(render({ tab: "erase" }).textContent).not.toContain("new node");
+  });
+
+  it("says on Install why this node needs a backup, until there is one", () => {
+    const node = (app: "unmarked" | "none"): UiBoard => ({
+      ...BOARD,
+      id: "heltec-v3",
+      chip: "ESP32-S3",
+      firmware: "EmberMesh",
+      mustBackUp: espBackupReason({
+        board: "heltec-v3",
+        espNode: {
+          layout: "ours",
+          layoutOf: [],
+          app: { kind: app },
+          gate: "needs-backup",
+          implausible: false,
+        },
+      }),
+    });
+    const text = (b: UiBoard, has = false): string =>
+      render({ tab: "install" }, has, b).textContent;
+    expect(text(node("unmarked"))).toContain("does not say it is for the Heltec WiFi LoRa 32 V3");
+    expect(text(node("none"))).toContain("no app in the slot it starts");
+    expect(text(node("none"))).toContain("Take a backup on the Back up tab first");
+    expect(text(node("none"))).not.toContain("This is a new node");
+    expect(text(node("none"), true)).not.toContain("no app in the slot");
+    expect(text({ ...BOARD, mustBackUp: null })).not.toContain("an install needs one here");
+  });
+
+  it("says an ESP32-S3 backup can hold WiFi and MQTT passwords", () => {
+    const esp: UiBoard = { ...BOARD, id: "xiao-esp32s3", chip: "ESP32-S3" };
+    expect(render({ tab: "backup" }, false, esp).textContent).toContain("WiFi and MQTT passwords");
+    expect(render({ tab: "backup" }).textContent).not.toContain("WiFi");
   });
 
   it("on a node with no firmware, leaves the box unticked", () => {

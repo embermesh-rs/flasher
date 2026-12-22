@@ -4,10 +4,22 @@ import type { ArchiveCodec } from "../backup/archive";
 import type { EnvelopeOptions } from "../backup/envelope";
 import { OTA_PUBKEY_HEX } from "../config/keys";
 import * as realEm from "../wasm/em";
-import type { EspReleaseLayout, OtafixPlan, OtaInfo, Verdict } from "../wasm/types";
+import type {
+  BoardInfo,
+  EspChecks,
+  EspReleaseLayout,
+  OtafixPlan,
+  OtaInfo,
+  TableKind,
+  Verdict,
+} from "../wasm/types";
 
 /** The slice of em-web the operations call. `initEm()` must have resolved before an op runs. */
 export interface OpsEm extends ArchiveCodec {
+  boards(): BoardInfo[];
+  espTableKind(board: string, table: Uint8Array): TableKind;
+  /** The ESP32-S3 board checks; null with an em-web that does not have them. */
+  espChecks: EspChecks | null;
   boardText(board: string, source: string, device: string | null): string;
   espReleaseLayout(board: string, merged: Uint8Array): EspReleaseLayout;
   verifyOta(pkg: Uint8Array, board: string, role: string, otaPubkey: Uint8Array): OtaInfo;

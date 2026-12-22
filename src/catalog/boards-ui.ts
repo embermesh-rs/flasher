@@ -1,6 +1,5 @@
 // What em-web does not know about a board: its name, maker and USB identity.
-// Keyed by the em board name; a test requires an entry for every board `boards()` returns that is
-// not withheld (policy.ts). Entries may be ahead of the vendored em-web.
+// Keyed by the em board name; a test requires an entry for every board `boards()` returns. Entries may be ahead of the vendored em-web.
 import { boardUsb, type BoardUsb } from "../transport/usb-ids";
 import type { Chip } from "../wasm/types";
 
@@ -10,7 +9,21 @@ export interface BoardUi {
   chipLabel: string;
   chip: Chip;
   usb: BoardUsb;
+  /** Other words people search this board by. */
+  aliases?: string;
+  /** ESP32-S3: boards it is easily taken for. Shown until its firmware says it is this board. */
+  check?: string;
+  /** The board has a power amplifier: what to do about the antenna. */
+  antenna?: string;
+  /** How to connect it, where that differs from other boards. */
+  connect?: string;
+  /** How to put it in download mode by hand: completes "Could not connect (..., then retry)". */
+  downloadMode?: string;
 }
+
+const BOOT_RST = "hold BOOT, press and release RST, then release BOOT";
+const PA_ANTENNA =
+  "Attach an antenna before you power the board. It has a power amplifier, which can be damaged without one.";
 
 const NO_USB: BoardUsb = { app: [], bootloader: [], serialOnly: [], maint: [] };
 
@@ -132,6 +145,81 @@ export const BOARD_UI: Readonly<Record<string, BoardUi>> = {
     chip: "ESP32-S3",
     chipLabel: "ESP32-S3",
     usb: usb("lilygo-tdeck"),
+  },
+  "heltec-v3": {
+    name: "Heltec WiFi LoRa 32 V3",
+    maker: "Heltec",
+    chip: "ESP32-S3",
+    chipLabel: "ESP32-S3",
+    usb: usb("heltec-v3"),
+    aliases: "hv3 v3 cp2102",
+    check:
+      "A LilyGo T-Beam Supreme has the same chip, so the flasher cannot tell the two apart unless EmberMesh is on it. Make sure this is a Heltec V3, not a V4 either.",
+    connect:
+      "The V3 shows up in the browser's list as CP2102 USB to UART Bridge. If it is not there, install the CP210x driver from Silicon Labs (some Windows and macOS systems need it). Unplug other devices with the same name.",
+  },
+  "heltec-v4": {
+    name: "Heltec WiFi LoRa 32 V4",
+    maker: "Heltec",
+    chip: "ESP32-S3",
+    chipLabel: "ESP32-S3",
+    usb: usb("heltec-v4"),
+    aliases: "hv4 v4 v4.2 v4.3",
+    check:
+      "The V4 (2 MB PSRAM) and the V4-R8 (8 MB PSRAM) look alike but are wired differently: on the R8, GPIO33 to GPIO37 belong to its PSRAM. Make sure this is the V4, not the V4-R8.",
+    antenna: PA_ANTENNA,
+  },
+  "heltec-v4r8": {
+    name: "Heltec WiFi LoRa 32 V4-R8",
+    maker: "Heltec",
+    chip: "ESP32-S3",
+    chipLabel: "ESP32-S3",
+    usb: usb("heltec-v4r8"),
+    aliases: "hv4r8 v4r8 v4 r8",
+    check:
+      "The V4-R8 (8 MB PSRAM) and the V4 (2 MB PSRAM) look alike but are wired differently: on the R8, GPIO33 to GPIO37 belong to its PSRAM. Make sure this is the V4-R8, not the V4.",
+    antenna: PA_ANTENNA,
+  },
+  "lilygo-tbeam-1w": {
+    name: "LilyGo T-Beam 1W",
+    maker: "LilyGo",
+    chip: "ESP32-S3",
+    chipLabel: "ESP32-S3",
+    usb: usb("lilygo-tbeam-1w"),
+    aliases: "tbeam1w tbeam t-beam-1w",
+    check:
+      "The Heltec V4-R8, Station G2, T-Deck and RAK3112 have the same chip, flash and PSRAM, so the flasher cannot tell them apart unless EmberMesh is on them. Make sure this is a T-Beam 1W.",
+    antenna: PA_ANTENNA,
+    connect: `With other firmware on it, the board may not show up in the browser's list: ${BOOT_RST}. If it does not start after an action, press RST.`,
+    downloadMode: BOOT_RST,
+  },
+  "station-g2": {
+    name: "B&Q Station G2",
+    maker: "B&Q Consulting",
+    chip: "ESP32-S3",
+    chipLabel: "ESP32-S3",
+    usb: usb("station-g2"),
+    aliases: "g2 bq unit engineering",
+    check:
+      "The Heltec V4-R8, T-Beam 1W, T-Deck and RAK3112 have the same chip, flash and PSRAM, so the flasher cannot tell them apart unless EmberMesh is on them. Make sure this is a Station G2.",
+    antenna:
+      "Attach an antenna before you power the board. Its power amplifier can be damaged without one: even set tx 7, where it starts, is about 27 dBm out.",
+    connect:
+      "If the board does not connect, hold BOOT, press RESET, then release BOOT. If it does not start after an action, press RESET.",
+    downloadMode: "hold BOOT, press RESET, then release BOOT",
+  },
+  "lilygo-tbeam-supreme": {
+    name: "LilyGo T-Beam Supreme (SX1262)",
+    maker: "LilyGo",
+    chip: "ESP32-S3",
+    chipLabel: "ESP32-S3",
+    usb: usb("lilygo-tbeam-supreme"),
+    aliases: "tbeams3 tbeam s3 t-beam-supreme",
+    check:
+      "Only the version with the SX1262 radio is supported, not the LR1121. A Heltec V3 has the same chip, so the flasher cannot tell the two apart unless EmberMesh is on it. Make sure this is a T-Beam Supreme with an SX1262.",
+    connect:
+      "If the board does not connect, hold BOOT, press RESET, then release BOOT. If it does not start after an action, press RESET.",
+    downloadMode: "hold BOOT, press RESET, then release BOOT",
   },
 };
 

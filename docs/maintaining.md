@@ -147,6 +147,19 @@ writes `vendor/em-web/VENDOR.md` with the tag and SHA-256 of each file. `scripts
 chooses the newest listed release that has an em-web entry; it uses the same release rules and
 `firmware.json`'s `exclude` and `minimum`.
 
+**ESP32-S3 boards and the board checks.** The Heltec V3, V4 and V4-R8, the T-Beam 1W, the Station G2 and
+the T-Beam Supreme are listed only when em-web exports `espAppBoard`, `espBoardGate` and
+`espPsramCheck` (`NEEDS_ESP_CHECKS` and `needsEspChecks` in `src/catalog/policy.ts`). Any other
+ESP32-S3 board that em-web reports with an app marker, a known PSRAM or a UART bridge follows the same
+rule. They appear by themselves, with the checks on, when an em-web that has them is vendored; no code
+changes. A new board also needs its entry in `src/catalog/boards-ui.ts`; a test fails without it.
+
+Run the tests against an em-web build before you vendor it:
+
+```sh
+EM_WEB_DIR=/path/to/em-web npm test
+```
+
 ### Local development without the proxy
 
 `npm run dev` and `npm run preview` have no `/firmware/*` route. To get firmware locally:

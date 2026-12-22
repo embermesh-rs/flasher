@@ -171,13 +171,28 @@ function passOf(s: UiState): string | null {
 
 /**
  * Run the operation of `tab`. Rejects with whatever the operation threw (`OpError`,
- * `DeviceError`, `BackupError`, `ManifestError`); the caller turns that into a message.
+ * `DeviceError`, `BackupError`, `ManifestError`); the caller turns that into a message. A node
+ * that a refusal left in its loader starts its app again where it can (`startApp`), except when
+ * Install stopped with a backup of it in this tab: a node that runs changes its data, and the
+ * next try would need a new backup.
  */
 export async function runAction(
   tab: TabId,
   i: ActionInput,
   ops: Ops = realOps,
 ): Promise<ActionResult> {
+  try {
+    return await run(tab, i, ops);
+  } catch (e) {
+    const id = i.board.deviceId === "" ? null : i.board.deviceId;
+    if (tab !== "install" || i.session.current(i.board.id, id) === null) {
+      await i.driver.startApp?.();
+    }
+    throw e;
+  }
+}
+
+async function run(tab: TabId, i: ActionInput, ops: Ops): Promise<ActionResult> {
   const { state: s, board, driver, session, ctx } = i;
   switch (tab) {
     case "install": {
