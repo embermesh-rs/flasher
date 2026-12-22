@@ -98,6 +98,13 @@ describe("journalNotice", () => {
     expect(n.body).toMatch(/"install"/);
     expect(n.body).toMatch(/Recover/);
   });
+  it("gives a board without a reset button its own way into the bootloader", () => {
+    const n = journalNotice({ op: "flash", board: "seeed-t1000e", step: "install" });
+    expect(n.body).toContain(
+      "press and hold the T1000-E's button, then quickly connect the charging cable twice",
+    );
+    expect(n.body).not.toContain("nRF52840: double-press");
+  });
   it("a bootloader update past the updater: Bluetooth DFU mode is safe, double-press, finish", () => {
     const n = journalNotice({ op: "otafix", board: "heltec-t1", step: "double-press reset" });
     expect(n.title).toBe("Your bootloader update didn't finish");

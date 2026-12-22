@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   bluetoothDfuText,
   doublePressText,
+  drivePromptText,
   driveText,
+  leaveBootloaderText,
   lowerFirst,
   nrfBoardHints,
+  restartText,
   waitingInBootloaderText,
 } from "../../../src/drivers/nrf52/hints";
 
@@ -46,5 +49,60 @@ describe("nRF52 board hints", () => {
     );
     expect(lowerFirst("Double")).toBe("double");
     expect(lowerFirst("")).toBe("");
+  });
+});
+
+describe("the boards of the next release", () => {
+  it("names each one's drive and Bluetooth DFU name", () => {
+    const of = (b: string) => [nrfBoardHints(b).bleName, driveText(b)];
+    expect(of("seeed-t1000e")).toEqual(["T1KE_DFU", "a drive named T1000-E"]);
+    expect(of("seeed-sensecap-solar")).toEqual(["SCAP_DFU", "a drive named SENSECAP or XIAO-BOOT"]);
+    expect(of("heltec-t114")).toEqual(["T114_DFU", "a drive named HT-n5262"]);
+    expect(of("seeed-wio-tracker-l1")).toEqual(["WTL1_DFU", "a drive named TRACKER L1"]);
+    expect(of("rak-wismesh-tag")).toEqual(["RTAG_DFU", "a drive named RAK4631"]);
+    expect(nrfBoardHints("rak4631").bleName).toBe("4631_DFU");
+    expect(nrfBoardHints("rak-wismesh-tag").reset).toBe("the button on the Tag's back");
+  });
+
+  it("never tells a T1000-E user to press a reset button", () => {
+    const b = "seeed-t1000e";
+    expect(doublePressText(b)).toMatch(
+      /^Press and hold the T1000-E's button, then quickly connect the charging cable twice,/,
+    );
+    expect(doublePressText(b)).toContain("several tries");
+    const texts = [
+      doublePressText(b),
+      drivePromptText(b).title,
+      drivePromptText(b).body,
+      leaveBootloaderText(b),
+      waitingInBootloaderText(b),
+    ];
+    for (const t of texts) expect(t).not.toMatch(/double-press|press (the )?reset/i);
+    expect(leaveBootloaderText(b)).toContain("no reset button");
+    expect(leaveBootloaderText(b)).toContain(
+      "force a restart: unplug the cable, press and hold the T1000-E's button, then connect the cable again",
+    );
+    expect(leaveBootloaderText(b)).toContain("Back up on this page");
+    expect(leaveBootloaderText(b)).not.toContain("Install firmware");
+    expect(waitingInBootloaderText(b)).toContain("It has no reset button");
+  });
+
+  it("has a restart phrase only for a board without a reset button", () => {
+    expect(restartText("seeed-t1000e")).toContain("unplugging alone may not restart it");
+    expect(restartText("heltec-t114")).toBeNull();
+    expect(restartText("unknown")).toBeNull();
+  });
+
+  it("names the button on the back of a WisMesh Tag", () => {
+    expect(doublePressText("rak-wismesh-tag")).toContain(
+      "Double-press the button on the Tag's back",
+    );
+  });
+
+  it("keeps the reset wording for a board with a button", () => {
+    expect(drivePromptText("heltec-t114").title).toBe(
+      "Double-press reset to open the bootloader drive",
+    );
+    expect(leaveBootloaderText("heltec-t114")).toContain("Press the reset button of the");
   });
 });

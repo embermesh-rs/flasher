@@ -10,6 +10,7 @@
 import { sleep, type PortIO } from "../../transport/serial";
 import { DeviceError, type DeviceState, type RunCtx } from "../types";
 import { crc16 } from "./dfupkg";
+import { lowerFirst } from "./hints";
 
 export const DFU_BAUD = 115200;
 
@@ -290,7 +291,16 @@ export function dfuDurationMs(totalSize: number, timing: Partial<DfuTiming> = {}
  * The message for a write the device never took: its USB receiver stopped. `started`: the
  * bootloader acked START, so it has begun erasing the app area.
  */
-function stalledMessage(started: boolean): string {
+/** What to say instead of naming a reset press, for a board without a reset button. */
+export interface NoResetHints {
+  restart: string;
+  enter: string;
+}
+
+function stalledMessage(started: boolean, noReset: NoResetHints | null): string {
+  if (noReset !== null) {
+    return `The bootloader's USB stopped responding ${started ? "during the update" : "as the update began"}. This board has no reset button. To restart it: ${lowerFirst(noReset.restart)}. Then run this step again. If its bootloader does not come back: ${lowerFirst(noReset.enter)}.`;
+  }
   return started
     ? "The bootloader's USB stopped responding during the update. Double-press reset to restart the bootloader, then run this step again."
     : "The bootloader's USB stopped responding as the update began. If the app area was not changed yet, press reset once to return to the app; otherwise double-press reset to restart the bootloader. Then run this step again.";
@@ -303,13 +313,15 @@ function stalledMessage(started: boolean): string {
  * a write the device did not take within `writeTimeoutMs`; the caller releases the port, which
  * `withPort` does without waiting for the stuck write), DFU_NACK (bootloader kept refusing the
  * packet), DFU_ABORTED (ctx.signal, checked between packets), DFU_PACKAGE (bad input); a
- * transport error keeps its own code.
+ * transport error keeps its own code. `noReset`: for a board without a reset button, how to
+ * restart it and how to open its bootloader (the stall message says that, not a reset press).
  */
 export async function dfuSend(
   io: PortIO,
   pkg: DfuPackage,
   ctx: RunCtx,
   timing: Partial<DfuTiming> = {},
+  noReset: NoResetHints | null = null,
 ): Promise<void> {
   const t: DfuTiming = { ...DFU_TIMING, ...timing };
   let state: DeviceState = "in-bootloader";
@@ -339,7 +351,7 @@ export async function dfuSend(
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(fail("DFU_TIMEOUT", stalledMessage(started)));
+        reject(fail("DFU_TIMEOUT", stalledMessage(started, noReset)));
       }, t.writeTimeoutMs);
     });
     try {

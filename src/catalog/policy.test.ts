@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { BoardInfo, BoardReleaseStatus, Chip } from "../wasm/types";
 import { buildBoards, toUiBoard } from "./boards";
-import { HIDDEN_BOARDS, listedBoards } from "./policy";
+import { HIDDEN_BOARDS, WITHHELD_BOARDS, listedBoards } from "./policy";
 
 function info(name: string, chip: Chip, status?: BoardReleaseStatus): BoardInfo {
   return {
@@ -69,5 +69,18 @@ describe("UI status", () => {
       ["heltec-t096", "untested"],
       ["xiao-nrf52840", "ok"],
     ]);
+  });
+});
+
+describe("withheld boards", () => {
+  it("names the ESP32-S3 boards the flasher cannot check yet", () => {
+    expect(WITHHELD_BOARDS).toEqual(["heltec-v3", "heltec-v4", "heltec-v4r8", "lilygo-tbeam-1w"]);
+  });
+  it("is never listed, whatever status em-web gives", () => {
+    for (const status of ["released", "untested", undefined] as const) {
+      const all = WITHHELD_BOARDS.map((n) => info(n, "ESP32-S3", status));
+      expect(listedBoards(all), String(status)).toEqual([]);
+      expect(buildBoards(all)).toEqual([]);
+    }
   });
 });

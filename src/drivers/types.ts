@@ -96,6 +96,11 @@ export interface DeviceDriver {
    * (null or absent: the app is running, or the user was asked to restart the board).
    */
   readonly leftWithoutApp?: "bootloader" | "maint" | null;
+  /**
+   * nRF52: true when `reset` found nothing written and only asked the user to restart the board,
+   * so no app was put back (the board may still be in its bootloader).
+   */
+  readonly leftUnwritten?: boolean;
   close(): Promise<void>;
 }
 

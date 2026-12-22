@@ -107,6 +107,16 @@ describe("action panel", () => {
     expect(render(fresh, true).textContent).not.toContain("is required");
   });
 
+  it("gives a T1000-E its button sequence for a node that will not start", () => {
+    const t1000e = { ...BOARD, id: "seeed-t1000e", name: "Seeed T1000-E" };
+    const text = render({ tab: "restore" }, false, t1000e).textContent;
+    expect(text).toContain(
+      "If the node does not start: press and hold the T1000-E's button, then quickly connect",
+    );
+    expect(text).not.toContain("reset button");
+    expect(render({ tab: "restore" }).textContent).toContain("double-tap its reset button");
+  });
+
   it("asks for Everything or Data only on an nRF52 restore when the backup holds an app", () => {
     const bk = {
       name: "b.embackup",

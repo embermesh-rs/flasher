@@ -62,8 +62,11 @@ import { NRF52840_UNLOCK_REV, makeInitPacket, parseInitPacket, readDfuZip } from
 import {
   bluetoothDfuText,
   doublePressText,
+  drivePromptText,
   driveText,
+  leaveBootloaderText,
   lowerFirst as lower,
+  restartText,
   WAITING_IN_BOOTLOADER,
   waitingInBootloaderText,
 } from "./hints";
@@ -77,6 +80,7 @@ import {
   type MaintCodec,
   type MaintTimeouts,
 } from "./maint";
+import { sharedBootloaderWarning } from "./shared-bootloader";
 
 /** The em-web functions this driver calls. */
 export interface Nrf52Em extends MaintCodec {
@@ -225,6 +229,7 @@ export class Nrf52 implements DeviceDriver {
    */
   #appEnd = 0;
   #noAppLeft: "bootloader" | "maint" | null = null;
+  #leftUnwritten = false;
 
   constructor(
     readonly board: BoardInfo,
@@ -592,8 +597,7 @@ export class Nrf52 implements DeviceDriver {
     await this.#orWaiting(
       ctx,
       ctx.ui.instruct({
-        title: "Double-press reset to open the bootloader drive",
-        body: `This firmware's reset only opens a serial updater, without the drive the flasher reads. ${doublePressText(name)} now; ${driveText(name)} will appear. Then continue.`,
+        ...drivePromptText(name),
         action: "Continue",
       }),
     );
@@ -782,6 +786,7 @@ export class Nrf52 implements DeviceDriver {
       "info",
       `Sending ${label} (${String(send.bin.length)} bytes) over serial DFU; this takes about ${String(secs)} s.`,
     );
+    const restart = restartText(this.board.name);
     const done = { sent: false };
     try {
       await withPort(
@@ -797,6 +802,7 @@ export class Nrf52 implements DeviceDriver {
             },
             ctx,
             this.#dfuTiming,
+            restart === null ? null : { restart, enter: doublePressText(this.board.name) },
           );
           done.sent = true;
         },
@@ -1114,7 +1120,10 @@ export class Nrf52 implements DeviceDriver {
     fn: (c: MaintClient, regions: Map<BackupFileName, MaintRegion>) => Promise<T>,
   ): Promise<T> {
     const guarded = (c: MaintClient, ch: MaintChecked, r: Map<BackupFileName, MaintRegion>) => {
-      if (ch.writeDisabled) throw this.#err("MAINT_WRITE_DISABLED", writeDisabledText(ch.wdtMs));
+      if (ch.writeDisabled) {
+        const text = writeDisabledText(ch.wdtMs, restartText(this.board.name));
+        throw this.#err("MAINT_WRITE_DISABLED", text);
+      }
       return fn(c, r);
     };
     try {
@@ -1123,7 +1132,11 @@ export class Nrf52 implements DeviceDriver {
       if (!(e instanceof DeviceError && e.code === "MAINT_WRITE_DISABLED")) throw e;
       await ctx.ui.instruct({
         title: "Power-cycle the board",
-        body: `${e.message} Nothing was written. Unplug the ${boardLabel(this.board.name)}, plug it back in, then continue.`,
+        body: `${e.message} Nothing was written. ${
+          restartText(this.board.name) === null
+            ? `Unplug the ${boardLabel(this.board.name)}, plug it back in, then continue.`
+            : "Restart it that way, then continue."
+        }`,
         action: "Continue",
       });
       this.#checkAbort(ctx);
@@ -1288,6 +1301,13 @@ export class Nrf52 implements DeviceDriver {
         label: "Board-ID",
         value: known === "match" ? info.boardId : `${info.boardId} (not one known for this board)`,
       });
+      // A fact, so it is in the confirm before the first write and in the device panel. It never
+      // blocks: the refusals are em-web's.
+      const shared = sharedBootloaderWarning(this.board.name, info);
+      if (shared !== null) {
+        ctx.log("warn", shared);
+        facts.push({ label: "Check the board", value: shared });
+      }
       facts.push({ label: "App", value: appFact });
       facts.push({
         label: "App size",
@@ -1627,8 +1647,13 @@ export class Nrf52 implements DeviceDriver {
     return this.#noAppLeft;
   }
 
+  get leftUnwritten(): boolean {
+    return this.#leftUnwritten;
+  }
+
   async reset(ctx: RunCtx): Promise<void> {
     this.#noAppLeft = null;
+    this.#leftUnwritten = false;
     try {
       if (this.#mode === "app" || this.#mode === "unknown") {
         ctx.log("info", "The board is running its app.");
@@ -1637,11 +1662,12 @@ export class Nrf52 implements DeviceDriver {
       if (!this.#appAreaChanged && !this.#broken && this.#mode === "bootloader") {
         await ctx.ui.instruct({
           title: "Restart the board",
-          body: `Press the reset button of the ${boardLabel(this.board.name)} once (or unplug it and plug it back in) so it leaves its bootloader and starts its app. Nothing was written to it.`,
+          body: leaveBootloaderText(this.board.name),
           action: "Done",
         });
         this.#mode = "unknown";
         this.#bootPort = null;
+        this.#leftUnwritten = true;
         return;
       }
       const pkg = await this.#appToRestore();

@@ -41,6 +41,35 @@ This is also what to do when the node runs other firmware that does not show thi
 
 ### nRF52840 (XIAO nRF52840, Heltec T1 and T096, LilyGo T-Echo, RAK3401)
 
+The Seeed T1000-E, SenseCAP Solar Node P1, Heltec T114, Wio Tracker L1 and RAK WisMesh Tag work the
+same way. They appear in the list once an EmberMesh release that knows them is out.
+
+| Board                  | Bootloader drive          | Bluetooth update name |
+| ---------------------- | ------------------------- | --------------------- |
+| XIAO nRF52840          | `XIAO-BOOT`               | `XIAO_DFU`            |
+| Heltec T1              | `HeltecT1`                | `T1_DFU`              |
+| Heltec T096            | `HeltecT096`              | `T096_DFU`            |
+| LilyGo T-Echo          | `TECHOBOOT`               | `LGTE_DFU`            |
+| RAK3401                | `RAK3401` or `RAK4631`    | `3401_DFU`            |
+| RAK4631                | `RAK4631`                 | `4631_DFU`            |
+| Seeed T1000-E          | `T1000-E`                 | `T1KE_DFU`            |
+| SenseCAP Solar Node P1 | `SENSECAP` or `XIAO-BOOT` | `SCAP_DFU`            |
+| Heltec T114            | `HT-n5262`                | `T114_DFU`            |
+| Wio Tracker L1         | `TRACKER L1`              | `WTL1_DFU`            |
+| RAK WisMesh Tag        | `RAK4631`                 | `RTAG_DFU`            |
+
+Some boards share a bootloader, so the drive cannot say which one is attached: a XIAO and a Solar
+Node, a RAK4631 and a factory WisMesh Tag, and a Wio Tracker L1 and the unsupported L1 1W. The first
+confirmation of an action then has a **Check the board** line. Read it and make sure the board you
+picked is the one attached.
+
+**Seeed T1000-E.** It has no reset button. The page gets it into its bootloader over USB, from
+EmberMesh. The other way in, also from other firmware, is the button: press and hold the device
+button, then quickly connect the charging cable twice. The green LED stays solid, and the `T1000-E`
+drive appears after 10 to 15 seconds. It can take several tries. To force a restart (a unit stuck in
+its bootloader): unplug the cable, press and hold the button, then connect the cable again. It has a
+battery, so unplugging alone may not restart it.
+
 These boards have a bootloader that shows a USB drive. **Connect** asks for one thing: the node's
 port (the App port below). It reads only which USB device that is (EmberMesh app, maint tool, other
 firmware, or a bootloader), does not restart the node, and does not read the drive. Every action
@@ -221,7 +250,8 @@ On an nRF52840, restore writes the data (external flash, bonds, then `/lfs`) and
 back. With **Everything** that is the app saved in the backup, sent through the bootloader (DFU).
 With **Data only** it is the one already running, or, if the node has none, the one in the backup.
 If the node does not start, double-tap its reset button so the bootloader drive appears, then
-connect and restore.
+connect and restore. A T1000-E has no reset button: use its
+[button sequence](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401) instead.
 
 ### Restore onto another node (clone an identity)
 
@@ -299,7 +329,7 @@ Steps the page runs:
 5. Asks you to **double-press reset**: two presses within half a second (on the Heltec T1,
    double-click the power button). Until you do, the node shows nothing on USB. This is expected:
    the update erased the app, and with no app OTAFIX waits in Bluetooth update mode. It advertises
-   as `<BOARD>_DFU` (`T1_DFU`, `T096_DFU`, `3401_DFU`, `XIAO_DFU`, `LGTE_DFU`). The double-press brings the UF2
+   under its Bluetooth update name (the table under [nRF52840](#nrf52840-xiao-nrf52840-heltec-t1-and-t096-lilygo-t-echo-rak3401)). The double-press brings the UF2
    drive and the bootloader port back. If the drive does not appear, the page offers the port
    chooser and then **Try again**.
 6. Asks you to choose the bootloader drive again. It must report the new version.
@@ -387,7 +417,7 @@ What to do:
 1. Plug the node in and choose **Connect**. The page reads what state it is in (an nRF52840 shows
    its USB port; the action's first dialog shows the rest).
 2. If it did not start, put it in its bootloader (ESP32-S3: hold BOOT while plugging in; nRF52840:
-   double-tap reset).
+   double-tap reset; on a T1000-E, hold its button and connect the cable twice).
 3. Use **Recover** (ESP32-S3) or **Restore** (nRF52840) with your backup file, or **Install** to put
    firmware back.
 
@@ -412,7 +442,8 @@ data lines. On an ESP32-S3, hold BOOT while you plug it in. On an nRF52840, doub
 bootloader drive appears.
 
 **Double-tap reset.** Press the reset button twice quickly, within half a second. The Heltec T1 uses
-a double-click of the power button. The bootloader drive appears. This is how you reach a board that
+a double-click of the power button. The T1000-E has no reset button: press and hold its button,
+then quickly connect the charging cable twice. The bootloader drive appears. This is how you reach a board that
 runs other firmware or does not start.
 
 **An nRF52840 with OTAFIX shows nothing on USB.** With no working app, OTAFIX waits in Bluetooth

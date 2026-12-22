@@ -8,6 +8,7 @@ import {
 } from "../../../src/drivers/nrf52/driver";
 import { crc16, parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
 import { DeviceError, type DeviceState, type RunCtx } from "../../../src/drivers/types";
+import { putBackAfter } from "../../../src/ops/flash";
 import { boardUsb } from "../../../src/transport/usb-ids";
 import type { BoardInfo } from "../../../src/wasm/types";
 import * as em from "../../../vendor/em-web/em_web.js";
@@ -784,6 +785,83 @@ describe("install and reset", () => {
     expect(fb.now).toBe("maint");
     await d.read(["bond.bin"], ctx);
     expect(fb.dfus).toHaveLength(1);
+  });
+});
+
+describe("a board without a reset button (T1000-E)", () => {
+  const T1000E = "seeed-t1000e";
+  const restart = "press and hold the T1000-E's button, then connect the cable again";
+
+  // The vendored em-web does not know the T1000-E: a RAK3401 stands in for every board check.
+  async function t1000e(): Promise<{ fb: FakeBoard; d: Nrf52; ctx: RunCtx; bodies: string[] }> {
+    const rak = boardInfo(RAK);
+    const [usb] = boardUsb(T1000E)?.bootloader ?? [];
+    if (usb?.usbVendorId === undefined || usb.usbProductId === undefined)
+      throw new Error("no usb id");
+    const fb = new FakeBoard(rak, { bootVid: usb.usbVendorId, bootPid: usb.usbProductId });
+    const as =
+      <A extends unknown[], R>(f: (board: string, ...rest: A) => R) =>
+      (_board: string, ...rest: A): R =>
+        f(RAK, ...rest);
+    const stand = {
+      ...em,
+      checkBootInfo: as(em.checkBootInfo),
+      appFromCurrentUf2: as(em.appFromCurrentUf2),
+      bondFromCurrentUf2: as(em.bondFromCurrentUf2),
+      classifyApp: as(em.classifyApp),
+      maintCheckInfo: as(em.maintCheckInfo),
+    };
+    const d = new Nrf52({ ...rak, name: T1000E }, stand, await maintTool(fb, T1000E), OPTS(fb));
+    const t = fb.ctx();
+    const bodies: string[] = [];
+    const instruct = fb.ui.instruct.bind(fb.ui);
+    t.ctx.ui.instruct = (r) => {
+      bodies.push(r.body);
+      return instruct(r);
+    };
+    return { fb, d, ctx: t.ctx, bodies };
+  }
+
+  it("says how to restart it when the bootloader stops taking data", async () => {
+    const { fb, d, ctx } = await t1000e();
+    const open = fb.bootPort.open.bind(fb.bootPort);
+    fb.bootPort.open = async (o) => {
+      await open(o);
+      fb.bootPort.writable = new WritableStream({
+        write: () => new Promise<void>(() => undefined),
+      });
+    };
+    const bin = new Uint8Array(4096).fill(1);
+    const dat = Uint8Array.of(0x52, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0, 0xb6, 0, 0, 0);
+    const e = await failure(d.install({ kind: "nrf-dfu", bin, dat, label: "app" }, ctx));
+    expect(e.code).toBe("DFU_TIMEOUT");
+    expect(e.message).toContain(restart.slice(0, 40));
+    expect(e.message).toContain("quickly connect the charging cable twice");
+    expect(e.message).not.toMatch(/double-press|press reset/i);
+  });
+
+  it("asks for a forced restart, not a replug, when maint refuses writes", async () => {
+    const { fb, d, ctx, bodies } = await t1000e();
+    await d.identify(ctx);
+    fb.wdtMs = 100;
+    fb.writeDisabled = true;
+    await d.eraseData(["bond.bin"], ctx);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain(restart);
+    expect(bodies[0]).toContain("Restart it that way");
+    expect(bodies[0]).not.toContain("plug it back in");
+  });
+
+  it("reports nothing put back when nothing was written", async () => {
+    const { d, ctx, bodies } = await t1000e();
+    await d.identify(ctx);
+    const e = await putBackAfter(d, new Error("boom"), "Its data was not touched.", ctx).catch(
+      (x: unknown) => x,
+    );
+    expect(bodies[0]).toContain(restart);
+    expect(d.leftUnwritten).toBe(true);
+    expect(String(e)).toContain("boom Nothing was written to the board");
+    expect(String(e)).not.toContain("The app was put back");
   });
 });
 

@@ -349,6 +349,12 @@ describe("syncRegion", () => {
   });
 });
 
+it("the write-disabled text gives the restart of a board without a reset button", () => {
+  const t = writeDisabledText(100, "Hold the button, then connect the cable");
+  expect(t).toContain("(hold the button, then connect the cable)");
+  expect(t).not.toContain("unplug it and plug it back in");
+});
+
 it("the write-disabled text names the watchdog and the power cycle", () => {
   const t = writeDisabledText(100);
   expect(t).toContain("100 ms");
