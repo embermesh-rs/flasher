@@ -1,14 +1,22 @@
 // The board catalog: layouts from em-web `boards()`, display data from boards-ui, filtered by
 // policy. `catalogBoards()` reads the loaded wasm; tests can feed `buildBoards` (and board-data.ts).
-import { boards as emBoards, espChecks } from "../wasm/em";
+import { boards as emBoards, espChecks, gdfu as emGdfu } from "../wasm/em";
 import type { BoardInfo } from "../wasm/types";
-import type { RegionId, TabId, UiBoard, UiRegion } from "../ui/state";
+import type { RegionId, TabId, UiBoard, UiGdfu, UiRegion } from "../ui/state";
 import { formatSize } from "../ui/format";
 import { isCp2102 } from "../transport/usb-ids";
 import { boardData } from "./board-data";
 import { boardUi } from "./boards-ui";
-import { installImages, listedBoards, otafixFor, ROLE_ORDER } from "./policy";
-import type { ManifestFile } from "./types";
+import {
+  gdfuFor,
+  gdfuPin,
+  gdfuTested,
+  installImages,
+  listedBoards,
+  otafixFor,
+  ROLE_ORDER,
+} from "./policy";
+import { GDFU_BANDS, type ManifestFile } from "./types";
 
 function region(id: RegionId, name: string, start: number, end: number): UiRegion {
   const kind = id === "bonds" || id === "lfs" || id === "ext" ? "data" : id === "sys" ? "sys" : id;
@@ -124,8 +132,32 @@ export function catalogBoards(): UiBoard[] {
   return buildBoards(emBoards(), espChecks !== null);
 }
 
+/**
+ * The board's GDFU choice out of a release, or null when it has no package (for the drive's
+ * Board-ID, when known). The caller decides whether em-web has the GDFU rules.
+ */
+export function uiGdfu(
+  board: string,
+  files: readonly ManifestFile[],
+  driveBoardId?: string,
+): UiGdfu | null {
+  const found = gdfuFor(files, board, driveBoardId);
+  const packages: UiGdfu["packages"] = {};
+  for (const band of GDFU_BANDS) {
+    const f = found[band];
+    const pin = f === undefined ? null : gdfuPin(f);
+    if (f !== undefined && pin !== null) packages[band] = { path: f.path, pin };
+  }
+  if (Object.keys(packages).length === 0) return null;
+  return { packages, tested: gdfuTested(board), installed: false, finish: false };
+}
+
 /** The board with the roles and image names of a release: what its manifest lists for it. */
-export function withRelease(b: UiBoard, files: readonly ManifestFile[]): UiBoard {
+export function withRelease(
+  b: UiBoard,
+  files: readonly ManifestFile[],
+  gdfuRules = emGdfu !== null,
+): UiBoard {
   const images = installImages(files, { name: b.id, chip: b.chip });
   const roles = ROLE_ORDER.filter((r) => images[r] !== undefined);
   return {
@@ -135,6 +167,7 @@ export function withRelease(b: UiBoard, files: readonly ManifestFile[]): UiBoard
     images: Object.fromEntries(roles.map((r) => [r, images[r]?.path ?? ""])),
     otafixImage: otafixFor(files, b.id)?.path ?? null,
     otafixPin: otafixFor(files, b.id)?.bootloader ?? null,
+    gdfu: gdfuRules && b.chip === "nRF52840" ? uiGdfu(b.id, files) : null,
     wipeUf2: files.find((f) => f.kind === "wipe-uf2" && f.board === b.id)?.path ?? null,
   };
 }

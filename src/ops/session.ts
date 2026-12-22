@@ -1,4 +1,5 @@
 // In-memory session backups (this tab only) and the sessionStorage journal (no data, no keys).
+import type { BootKind } from "../catalog/types";
 import type { BackupFileName } from "../wasm/types";
 import type { Session, SessionBackup } from "./types";
 
@@ -9,6 +10,17 @@ export interface JournalEntry {
   step: string;
   /** The device id of the node the run works on, once known (an identifier, not data). */
   device?: string;
+  /** A bootloader update that installs GDFU. Absent: OTAFIX (also every older entry). */
+  boot?: "gdfu";
+  /**
+   * A reinstall of the same version whose updater was not fully sent. The drive looks the same
+   * either way, so such a run cannot be finished, only run again.
+   */
+  unsent?: true;
+}
+
+export function bootKindOf(e: JournalEntry): BootKind {
+  return e.boot ?? "otafix";
 }
 export const JOURNAL_KEY = "embermesh.journal";
 
@@ -76,12 +88,14 @@ function store(s?: Storage): Storage | null {
   }
 }
 
-/** Record progress. Only op, board, step and the device id are written; anything else is dropped. */
+/** Record progress. Only the fields of JournalEntry are written; anything else is dropped. */
 export function journalWrite(e: JournalEntry, s?: Storage): void {
   const st = store(s);
   if (!st) return;
   const out: JournalEntry = { op: e.op, board: e.board, step: e.step };
   if (e.device !== undefined) out.device = e.device;
+  if (e.boot !== undefined) out.boot = e.boot;
+  if (e.unsent === true) out.unsent = true;
   try {
     st.setItem(JOURNAL_KEY, JSON.stringify(out));
   } catch {
@@ -114,7 +128,16 @@ export function journalRead(s?: Storage): JournalEntry | null {
   if (device !== undefined && (typeof device !== "string" || !/^[0-9A-F]{1,32}$/.test(device))) {
     return null;
   }
-  return device === undefined ? { op, board, step } : { op, board, step, device };
+  const boot: unknown = "boot" in v ? v.boot : undefined;
+  const unsent: unknown = "unsent" in v ? v.unsent : undefined;
+  // A bootloader this page does not know is not resumed as one it does.
+  if (boot !== undefined && boot !== "gdfu") return null;
+  if (unsent !== undefined && unsent !== true) return null;
+  const out: JournalEntry = { op, board, step };
+  if (device !== undefined) out.device = device;
+  if (boot !== undefined) out.boot = boot;
+  if (unsent !== undefined) out.unsent = unsent;
+  return out;
 }
 
 export function journalClear(s?: Storage): void {

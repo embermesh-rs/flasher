@@ -76,7 +76,7 @@ export type InstallImage =
       kind: "nrf-dfu";
       bin: Uint8Array;
       dat: Uint8Array;
-      label: "app" | "maint" | "wipe" | "otafix";
+      label: "app" | "maint" | "wipe" | "bootloader";
     }
   | { kind: "nrf54"; spans: { addr: number; data: Uint8Array }[] }; // reserved; internals after the spike
 export interface WriteOptions {

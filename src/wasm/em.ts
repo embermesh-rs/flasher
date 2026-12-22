@@ -8,6 +8,7 @@ import * as raw from "../../vendor/em-web/em_web.js";
 import init from "../../vendor/em-web/em_web.js";
 import wasmUrl from "../../vendor/em-web/em_web_bg.wasm?url";
 import { readEspChecks } from "./esp-checks";
+import { readGdfuChecks } from "./gdfu-checks";
 import { makeInspectOta } from "./ota-inspect";
 
 export type * from "./types";
@@ -52,6 +53,9 @@ export const inspectOta = makeInspectOta(raw);
 
 /** The ESP32-S3 board checks, or null with an em-web that does not have all of them. */
 export const espChecks = readEspChecks(raw);
+
+/** The GDFU bootloader rules, or null with an em-web that does not have them. */
+export const gdfu = readGdfuChecks(raw);
 
 /**
  * Hand what em-web says of each board to the lookups (src/catalog/board-data.ts). `initEm` does

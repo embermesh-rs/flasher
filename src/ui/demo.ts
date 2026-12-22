@@ -27,6 +27,8 @@ export function withDemoDevice(b: UiBoard): UiBoard {
   const stock = STOCK_BOOTLOADER.includes(b.id);
   return {
     ...b,
+    // The demo simulates OTAFIX only.
+    gdfu: null,
     deviceId: "9F2C41D07A3E55B1",
     firmware: "EmberMesh companion",
     bootloader: stock ? "Adafruit 0.6.1 (stock, no OTA fallback)" : "OTAFIX 0.9.2",

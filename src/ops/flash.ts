@@ -395,7 +395,7 @@ type NrfInstall = Extract<InstallImage, { kind: "nrf-dfu" }>;
 /**
  * A release DFU zip, unzipped once from the verified bytes. Its init packet must be EmberMesh's
  * (device type, and the SoftDevice list the release manifest gives), and its one image the kind
- * the label needs: a bootloader for "otafix" (with the unlock revision), an application otherwise.
+ * the label needs: a bootloader for "bootloader" (with the unlock revision), an application otherwise.
  */
 export function nrfZip(image: VerifiedImage, label: NrfInstall["label"]): NrfInstall {
   let z: ReturnType<typeof readDfuZip>;
@@ -404,7 +404,7 @@ export function nrfZip(image: VerifiedImage, label: NrfInstall["label"]): NrfIns
   } catch (e) {
     throw fromEm(e, "E_BAD_IMAGE", `${image.entry.path} is not a usable DFU package`);
   }
-  const want = label === "otafix" ? "bootloader" : "application";
+  const want = label === "bootloader" ? "bootloader" : "application";
   if (z.kind !== want) {
     throw new OpError(
       "E_BAD_IMAGE",

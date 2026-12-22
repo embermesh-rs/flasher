@@ -5,6 +5,7 @@ import {
   MIN_PASSPHRASE_CODE_POINTS,
   passphraseLength,
 } from "../backup/envelope";
+import type { BootKind } from "../catalog/types";
 import type { Chip } from "../wasm/types";
 import type {
   Op,
@@ -13,6 +14,8 @@ import type {
   RegionKind,
   TabId,
   UiBoard,
+  UiGdfu,
+  UiGdfuPackage,
   UiState,
   WipeChoice,
 } from "./state";
@@ -91,14 +94,68 @@ export function regionOps(
   return ops;
 }
 
+/**
+ * The bootloader the tab is about: the one a stopped run was installing, else the one chosen,
+ * else OTAFIX, or GDFU when the node runs it (or it is all there is).
+ */
+export function bootChoice(board: UiBoard, s: UiState): BootKind {
+  const g = board.gdfu;
+  if (!g) return "otafix";
+  return (
+    board.lockedBoot ??
+    s.bootChoice ??
+    (g.installed || (board.otafixPin ?? null) === null ? "gdfu" : "otafix")
+  );
+}
+
+/**
+ * The node runs GDFU and the person has not chosen OTAFIX: the preselection alone must not
+ * replace GDFU (ops/otafix.ts enforces it).
+ */
+export function otafixUnchosen(board: UiBoard, s: UiState): boolean {
+  return board.runsGdfu === true && s.bootChoice !== "otafix";
+}
+
+/**
+ * The bootloader choices that do not outlive a run: the band, the acknowledgement, the reinstall
+ * and the consent to replace GDFU with OTAFIX.
+ */
+export function bootAsksAfterRun(s: UiState): Partial<UiState> {
+  return {
+    bootChoice: s.bootChoice === "otafix" ? null : s.bootChoice,
+    blBand: null,
+    blAck: false,
+    blReinstall: false,
+  };
+}
+
+/** The GDFU package of the chosen band, and one to describe before a band is chosen. */
+export function gdfuSelected(
+  g: UiGdfu,
+  s: UiState,
+): { chosen: UiGdfuPackage | null; shown: UiGdfuPackage | null } {
+  const chosen = s.blBand === null ? null : (g.packages[s.blBand] ?? null);
+  return { chosen, shown: chosen ?? Object.values(g.packages)[0] ?? null };
+}
+
+/** Whether GDFU's check leaves nothing to install with this package. */
+function gdfuIdle(p: UiGdfuPackage | null, s: UiState): boolean {
+  const state = p?.offer?.state;
+  return state === "newer" || state === "refused" || (state === "same" && !s.blReinstall);
+}
+
 export function lightingFor(board: UiBoard, tab: TabId, s: UiState): Record<string, Op> {
+  const g = bootChoice(board, s) === "gdfu" ? board.gdfu : null;
+  const otafix = g
+    ? { done: !g.finish && gdfuIdle(gdfuSelected(g, s).shown, s), finish: g.finish }
+    : { done: board.otafix === "current", finish: board.otafixFinish === true };
   return regionOps(
     {
       chip: board.chip,
       regions: board.regions,
       hasExt: board.ext !== null,
-      otafix: board.otafix === "current",
-      otafixFinish: board.otafixFinish === true,
+      otafix: otafix.done,
+      otafixFinish: otafix.finish,
     },
     tab,
     { keep: s.keep, wipe: s.wipe, restore: s.bk, blNone: s.blFw === "none" },
@@ -181,13 +238,15 @@ export function canStart(board: UiBoard, s: UiState): boolean {
     case "bootloader": {
       // The update can stop part way (before the drive is back, or after the wipe), so the backup is
       // always saved as a file; finishing may use a backup file opened on the Restore tab instead.
-      const finishing = board.otafixFinish === true;
+      const g = bootChoice(board, s) === "gdfu" ? board.gdfu : null;
+      const finishing = g ? g.finish : board.otafixFinish === true;
       const fileOpened = finishing && s.bk?.parsed !== undefined && s.bk.bytes !== undefined;
       if (!s.blSave && !fileOpened) return false;
-      return (
-        (board.otafix !== "current" || finishing) &&
-        (!s.blSave || !s.enc || passphraseOk(s.pw1, s.pw2))
-      );
+      if (s.blSave && s.enc && !passphraseOk(s.pw1, s.pw2)) return false;
+      if (finishing) return true;
+      if (!g) return board.otafix !== "current" && !otafixUnchosen(board, s);
+      const { chosen } = gdfuSelected(g, s);
+      return chosen !== null && (g.tested || s.blAck) && !gdfuIdle(chosen, s);
     }
   }
 }

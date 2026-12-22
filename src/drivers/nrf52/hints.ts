@@ -10,6 +10,7 @@
 // appear as a USB drive or serial port"; the "BLE advertising names" table).
 
 import { boardData } from "../../catalog/board-data";
+import type { BootKind } from "../../catalog/types";
 import type { BootloaderHints } from "../../wasm/types";
 import { boardLabel } from "../util";
 
@@ -182,6 +183,31 @@ export function leaveBootloaderText(board: string): string {
 export function bluetoothDfuText(board: string): string {
   const name = nrfBoardHints(board).bleName;
   return `With the OTAFIX bootloader and no app, the node waits in Bluetooth update mode${name === null ? "" : ` (it advertises as ${name})`} and shows no drive or port on USB. That is safe: it is not broken.`;
+}
+
+/**
+ * Which bootloader a drive's INFO_UF2.TXT version names. em-web gives the line's first words
+ * ("UF2 Bootloader gdfu-2026.12.3-em1"), so any word may be GDFU's `gdfu-...`.
+ */
+export function bootKindOfVersion(version: string): BootKind {
+  return version.split(/\s+/).some((w) => w.startsWith("gdfu-")) ? "gdfu" : "otafix";
+}
+
+/** What GDFU does not protect against. Said wherever GDFU is chosen or left waiting. */
+export const GDFU_RISK_TEXT =
+  "GDFU does not check who made an image. Anyone in radio range with a GDFU sender can install firmware while the node waits in GDFU, and that firmware could read the node's identity key.";
+
+/**
+ * `bluetoothDfuText` for either bootloader: with no app a GDFU node waits for an update over the
+ * LoRa radio, not Bluetooth. `kind` left out: the page does not know which one the node has.
+ */
+export function noAppText(board: string, kind?: BootKind): string {
+  if (kind === "otafix") return bluetoothDfuText(board);
+  if (kind === "gdfu") {
+    return `With the GDFU bootloader and no app, the node waits for an update over the LoRa radio and shows no drive or port on USB until reset is double-pressed. It is not broken. ${GDFU_RISK_TEXT} Finish the update soon.`;
+  }
+  const name = nrfBoardHints(board).bleName;
+  return `With the OTAFIX or GDFU bootloader and no app, the node shows no drive or port on USB. OTAFIX waits in Bluetooth update mode${name === null ? "" : ` (it advertises as ${name})`}; GDFU waits for an update over the LoRa radio. It is not broken. ${GDFU_RISK_TEXT} With GDFU, finish the update soon.`;
 }
 
 /**

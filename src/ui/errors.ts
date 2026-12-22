@@ -6,14 +6,14 @@ import { DriverUnavailableError } from "../drivers";
 import { DeviceError, type DeviceState } from "../drivers/types";
 import {
   WAITING_IN_BOOTLOADER,
-  bluetoothDfuText,
+  noAppText,
   doublePressText,
   lowerFirst,
   nrfBoardHints,
 } from "../drivers/nrf52/hints";
 import { OpError } from "../ops/common";
 import { otafixResumable } from "../ops/otafix";
-import type { JournalEntry, JournalOp } from "../ops/session";
+import { bootKindOf, type JournalEntry, type JournalOp } from "../ops/session";
 import { FsaError } from "../transport/fsa";
 import { UserCancelledError } from "./userport";
 
@@ -150,7 +150,13 @@ export function journalNotice(e: JournalEntry): { title: string; body: string } 
   if (otafixResumable(e, e.board)) {
     return {
       title: "Your bootloader update didn't finish",
-      body: `The page was closed or reloaded during the bootloader update on ${e.board}, at the step "${e.step}", after the new bootloader may have gone on. ${bluetoothDfuText(e.board)} ${doublePressText(e.board)} so its USB drive appears. Then choose Finish bootloader update below, press Connect, and start it on the Bootloader tab: it wipes the node, puts your data back and installs the app. A backup held in a tab is gone once the tab closes; if the node's data was already wiped, use Restore with the backup file you saved afterwards.`,
+      body: `The page was closed or reloaded during the bootloader update on ${e.board}, at the step "${e.step}", after the new bootloader may have gone on. ${noAppText(e.board, bootKindOf(e))} ${doublePressText(e.board)} so its USB drive appears. Then choose Finish bootloader update below, press Connect, and start it on the Bootloader tab: it wipes the node, puts your data back and installs the app. A backup held in a tab is gone once the tab closes; if the node's data was already wiped, use Restore with the backup file you saved afterwards.`,
+    };
+  }
+  if (e.op === "otafix" && e.unsent === true) {
+    return {
+      title: "Your GDFU reinstall didn't finish",
+      body: `The page was closed or reloaded while GDFU was being sent again to ${e.board}, so its radio band may not have changed. ${noAppText(e.board, "gdfu")} ${doublePressText(e.board)} so its USB drive appears, then connect and use "Reinstall to change the radio band" on the Bootloader tab again. If the node's data was already wiped, use Restore with your backup file.`,
     };
   }
   // Without a reset button the way in gets its own sentence: it may hold parentheses itself.

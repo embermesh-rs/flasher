@@ -2,7 +2,8 @@
 // carry `data-key` so focus survives the rebuild (see dom.snapshotFocus).
 import { fill, h, svgIcon, type Child } from "./dom";
 import { backupFileName, PLAIN_BACKUP_WARNING } from "../backup/archive";
-import { doublePressText, lowerFirst, nrfBoardHints } from "../drivers/nrf52/hints";
+import { GDFU_RISK_TEXT, doublePressText, lowerFirst, nrfBoardHints } from "../drivers/nrf52/hints";
+import { GDFU_BANDS, type BootKind } from "../catalog/types";
 import {
   ESP_BRIDGE_READ_BYTES_PER_SECOND,
   ESP_READ_BYTES_PER_SECOND,
@@ -11,7 +12,10 @@ import {
   formatSize,
 } from "./format";
 import {
+  bootChoice,
   canStart,
+  gdfuSelected,
+  otafixUnchosen,
   confirmCode,
   newNodeOffered,
   PASSPHRASE_RULE,
@@ -30,6 +34,7 @@ import {
   type SavedBackup,
   type TabId,
   type UiBoard,
+  type UiGdfu,
   type UiState,
 } from "./state";
 
@@ -399,6 +404,67 @@ function wipeDownload(
   return h("div", {}, button, status);
 }
 
+const GDFU_BAND_HINT =
+  "The band must match the board's radio hardware, the GDFU sender, and what is legal where you are.";
+
+/** The choice of bootloader, when the release has GDFU for this board. */
+function bootChoiceField(
+  board: UiBoard,
+  kind: BootKind,
+  s: UiState,
+  deps: ActionDeps,
+): HTMLElement {
+  // Left unchecked on a GDFU node until chosen, so that choosing it is an act of the person's.
+  const checked = (value: BootKind): boolean =>
+    kind === value && !(value === "otafix" && otafixUnchosen(board, s));
+  const pick = (value: BootKind, title: string, hint: string): HTMLElement =>
+    radio("boot", value, checked(value), title, hint, () => {
+      deps.update({ bootChoice: value });
+    });
+  return h(
+    "div",
+    { class: "field" },
+    h("span", { class: "lbl", id: "boot-l" }, "Bootloader"),
+    h(
+      "div",
+      { class: "opts", role: "radiogroup", "aria-labelledby": "boot-l" },
+      (board.otafixPin ?? null) === null
+        ? null
+        : pick("otafix", "OTAFIX", "Updates over Bluetooth from a phone nearby."),
+      board.gdfu
+        ? pick(
+            "gdfu",
+            "GDFU",
+            "Updates over the LoRa radio through a GDFU sender. No Bluetooth updates, so for repeaters and not for companions.",
+          )
+        : null,
+    ),
+  );
+}
+
+function bandField(g: UiGdfu, s: UiState, deps: ActionDeps): HTMLElement {
+  return h(
+    "div",
+    { class: "field" },
+    h("span", { class: "lbl", id: "band-l" }, "Radio band"),
+    h(
+      "div",
+      {
+        class: "opts",
+        role: "radiogroup",
+        "aria-labelledby": "band-l",
+        "aria-describedby": "band-help",
+      },
+      ...GDFU_BANDS.filter((b) => g.packages[b] !== undefined).map((b) =>
+        radio("band", b, s.blBand === b, `${b} MHz`, "", () => {
+          deps.update({ blBand: b });
+        }),
+      ),
+    ),
+    h("p", { class: "hint", id: "band-help" }, GDFU_BAND_HINT),
+  );
+}
+
 export function renderActionPanel(
   host: HTMLElement,
   board: UiBoard | null,
@@ -453,7 +519,10 @@ export function renderActionPanel(
       !canStart(board, st) ||
       (st.tab === "bootloader" &&
         !deps.demo &&
-        ((board.otafixPin ?? null) === null || Boolean(board.otafixBlock)));
+        bootChoice(board, st) === "otafix" &&
+        ((board.otafixPin ?? null) === null ||
+          Boolean(board.otafixBlock) ||
+          (board.otafixFinish !== true && otafixUnchosen(board, st))));
     const ackOff = ackShown && ackBlocks(board, st.src, deps.untestedAcked(board.id));
     if (ackOff) go.setAttribute("aria-disabled", "true");
     else go.removeAttribute("aria-disabled");
@@ -1040,11 +1109,25 @@ export function renderActionPanel(
   if (tab === "bootloader") {
     const none = s.blFw === "none";
     const after = none ? "fresh" : s.blAfter;
-    const current = board.otafix === "current";
-    const finishing = current && board.otafixFinish === true;
+    const kind = bootChoice(board, s);
+    const g = kind === "gdfu" ? (board.gdfu ?? null) : null;
+    const selected = g === null ? null : gdfuSelected(g, s);
+    const offer = selected?.shown?.offer ?? null;
+    const current = g === null ? board.otafix === "current" : offer?.state === "same";
+    const finishing = g === null ? current && board.otafixFinish === true : g.finish;
     const bleName = nrfBoardHints(board.id).bleName;
-    const pin = board.otafixPin ?? null;
+    const pin = g === null ? (board.otafixPin ?? null) : (selected?.shown?.pin ?? null);
     const pinText = pin === null ? "OTAFIX" : `${pin.name} ${pin.version}`;
+    const image =
+      g === null
+        ? board.otafixImage
+        : ((g.finish ? selected?.shown : selected?.chosen)?.path ?? null);
+    const block = g === null ? board.otafixBlock : offer?.state === "refused" ? offer.why : null;
+    const boot = g === null ? "OTAFIX" : "GDFU";
+    const waits =
+      g === null
+        ? `waits in Bluetooth update mode${bleName === null ? "" : ` (as ${bleName})`}`
+        : "waits for an update over the LoRa radio";
     const tag = deps.releaseTag();
     body.push(
       h(
@@ -1052,7 +1135,9 @@ export function renderActionPanel(
         { class: "lead" },
         finishing
           ? `Finish updating the bootloader to ${pinText}.`
-          : `Update the bootloader to ${pinText}. With it, a failed Bluetooth update falls back to the bootloader instead of leaving the node unreachable.`,
+          : g === null
+            ? `Update the bootloader to ${pinText}. With it, a failed Bluetooth update falls back to the bootloader instead of leaving the node unreachable.`
+            : `Update the bootloader to ${pinText}. Updates then come over the LoRa radio through a GDFU sender, not over Bluetooth.`,
       ),
       h(
         "dl",
@@ -1065,10 +1150,77 @@ export function renderActionPanel(
           {},
           pin === null
             ? "No OTAFIX package for this board in this release"
-            : `${pinText}, Board-ID ${pin.boardId}, SoftDevice ${pin.softdevice}`,
+            : `${pinText}, Board-ID ${pin.boardId}, SoftDevice ${pin.softdevice}${selected?.chosen ? `, ${selected.chosen.pin.band} MHz` : ""}`,
         ),
       ),
     );
+    if ((board.gdfu || board.runsGdfu) && board.lockedBoot === undefined) {
+      body.push(bootChoiceField(board, kind, s, deps));
+    }
+    if (g !== null) {
+      body.push(h("div", { class: "warn danger" }, GDFU_RISK_TEXT));
+    } else if (board.runsGdfu && !finishing) {
+      body.push(
+        h(
+          "div",
+          { class: "warn danger" },
+          "This node runs GDFU. OTAFIX replaces it, and LoRa radio updates stop working.",
+        ),
+      );
+      if (otafixUnchosen(board, s)) {
+        body.push(h("p", { class: "hint", id: "bl-why" }, "Choose OTAFIX above to replace GDFU."));
+        whyId = "bl-why";
+      }
+    }
+    if (g !== null && !finishing) {
+      body.push(bandField(g, s, deps));
+      if (!g.tested) {
+        body.push(
+          h(
+            "div",
+            { class: "warn danger" },
+            h("b", {}, "Not tested on this board"),
+            checkbox(
+              "bl-ack",
+              s.blAck,
+              "I understand that a failed bootloader install needs an SWD probe to recover",
+              "",
+              (c) => {
+                deps.update({ blAck: c });
+              },
+            ),
+          ),
+        );
+      }
+      if (offer?.state === "same") {
+        body.push(
+          h("div", { class: "warn" }, `This node already runs ${pinText}.`),
+          h(
+            "div",
+            { class: "field" },
+            checkbox(
+              "bl-reinstall",
+              s.blReinstall,
+              "Reinstall to change the radio band",
+              "Installs the same version again, built for the band chosen above.",
+              (c) => {
+                deps.update({ blReinstall: c });
+              },
+            ),
+          ),
+        );
+      }
+      const why =
+        s.blBand === null
+          ? "Choose a radio band."
+          : !g.tested && !s.blAck
+            ? "Tick the box above."
+            : null;
+      if (why !== null && offer?.state !== "newer" && offer?.state !== "refused") {
+        body.push(h("p", { class: "hint", id: "bl-why" }, why));
+        whyId = "bl-why";
+      }
+    }
     if (pin === null) {
       body.push(
         h(
@@ -1077,25 +1229,33 @@ export function renderActionPanel(
           "This release has no OTAFIX package for this board, so the bootloader cannot be updated here.",
         ),
       );
-    } else if (current && !finishing) {
-      body.push(
-        h("div", { class: "warn" }, `This node already runs ${pinText} or newer. Nothing to do.`),
-      );
-    } else if (board.otafixBlock && !finishing) {
-      body.push(h("div", { class: "warn danger" }, board.otafixBlock));
+    } else if (g !== null && offer?.state === "newer" && !finishing) {
+      body.push(h("div", { class: "warn" }, `${offer.why} Nothing to do.`));
+    } else if (current && !finishing && (g === null || !s.blReinstall)) {
+      if (g === null) {
+        body.push(
+          h("div", { class: "warn" }, `This node already runs ${pinText} or newer. Nothing to do.`),
+        );
+      }
+    } else if (block && !finishing) {
+      body.push(h("div", { class: "warn danger" }, block));
     } else {
       body.push(
         h(
           "div",
           { class: "warn danger" },
           h("b", {}, "This wipes the node."),
-          ` OTAFIX needs a full erase after the bootloader goes in: bonds, /lfs${hasExt ? " and the external flash" : ""} are all cleared. The flasher takes a backup first and will not start without it.`,
+          ` ${boot} needs a full erase after the bootloader goes in: bonds, /lfs${hasExt ? " and the external flash" : ""} are all cleared. The flasher takes a backup first and will not start without it.`,
         ),
         finishing
           ? h(
               "div",
               { class: "warn" },
-              `${pinText} is already on this node, but the update stopped before the node was wiped and its app put back. Finish it here.`,
+              `${pinText} is already on this node, but the update stopped before the node was wiped and its app put back. Finish it here.${
+                g === null
+                  ? ""
+                  : ` The drive does not show the radio band, so it is not checked.${board.lockedBoot === undefined ? " To change the band, install firmware first, then reinstall." : ""}`
+              }`,
             )
           : null,
         h(
@@ -1126,7 +1286,7 @@ export function renderActionPanel(
                 h(
                   "li",
                   {},
-                  `When asked, ${lowerFirst(doublePressText(board.id))}. Until then the node shows nothing on USB: with no app, the new bootloader waits in Bluetooth update mode${bleName === null ? "" : ` (as ${bleName})`}. That is expected.`,
+                  `When asked, ${lowerFirst(doublePressText(board.id))}. Until then the node shows nothing on USB: with no app, the new bootloader ${waits}. That is expected.`,
                 ),
                 h("li", {}, "Select the bootloader drive again: it must report the new version."),
               ]),
@@ -1209,8 +1369,18 @@ export function renderActionPanel(
               "The node ends up blank in its bootloader: the UF2 drive shows and the node runs nothing until you install firmware. Use this to hand a board on or to start clean with another firmware.",
             )
           : null,
+        g !== null &&
+          !finishing &&
+          board.roles.includes("companion") &&
+          (s.blFw ?? role) === "companion"
+          ? h(
+              "div",
+              { class: "warn" },
+              "GDFU is meant for repeaters. A companion with GDFU gets no Bluetooth updates.",
+            )
+          : null,
         verifyBox(
-          board.otafixImage ?? "no OTAFIX package in this release",
+          image ?? (g === null ? "no OTAFIX package in this release" : "the package of your band"),
           tag,
           `Board-ID ${pin.boardId} in the manifest must match this bootloader`,
         ),

@@ -13,7 +13,15 @@ export type ManifestKind =
   | "wipe-dfu"
   | "wipe-uf2"
   | "otafix-dfu"
+  | "gdfu-dfu"
   | "em-web";
+
+/** Which bootloader an update installs. */
+export type BootKind = "otafix" | "gdfu";
+
+/** The radio bands GDFU is built for, in MHz. */
+export const GDFU_BANDS = ["433", "868", "915"] as const;
+export type GdfuBand = (typeof GDFU_BANDS)[number];
 
 export interface OtafixBootloader {
   name: string;
@@ -24,6 +32,13 @@ export interface OtafixBootloader {
   upstreamSha256: string;
   /** Board-IDs of the stock bootloaders this update replaces (they differ from `boardId`). */
   replacesBoardIds?: string[];
+  /** gdfu-dfu only: the radio band of the build. Outside `GDFU_BANDS` it is never offered. */
+  band?: string;
+}
+
+/** The `bootloader` object of a gdfu-dfu entry that may be offered. */
+export interface GdfuBootloader extends OtafixBootloader {
+  band: GdfuBand;
 }
 
 export interface ManifestFile {

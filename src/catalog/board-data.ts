@@ -138,6 +138,8 @@ function readPage(v: unknown, chip: Chip): BoardPage {
     ports: readPorts(o["ports"], chip),
     hints: readHints(o["hints"], chip),
     otafixTested,
+    // Absent in an em-web from before GDFU: not tested.
+    gdfuTested: o["gdfuTested"] === true,
   };
 }
 
