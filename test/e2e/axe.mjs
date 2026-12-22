@@ -2,7 +2,7 @@
 // colour schemes and both viewports. Prints violations; exits 1 if any. Usage: node test/e2e/axe.mjs
 import { createRequire } from "node:module";
 import {
-  BOARD, THEMES, VIEWPORTS, gotoDefault, gotoDemo, launch, newPage, openTab, pickBoard, picker,
+  BOARD, THEMES, VIEWPORTS, gotoDefault, gotoDemo, launch, newPage, openTab, pickBoard,
   removeSerial, seedJournal, stubSerial,
 } from "./lib.mjs";
 
@@ -12,7 +12,7 @@ const HARNESS = process.env.HARNESS_URL ?? "http://localhost:5174";
 
 const SCREENS = {
   landing: [[stubSerial()], gotoDefault],
-  "picker-open": [[stubSerial()], async (p) => { await gotoDefault(p); await picker(p).click(); }],
+  chosen: [[stubSerial()], async (p) => { await gotoDefault(p); await pickBoard(p, BOARD.esp32s3); }],
   unsupported: [[removeSerial], async (p) => { await p.goto(`${process.env.FLASHER_URL ?? "http://localhost:4173"}/`); await p.getByRole("heading", { level: 1 }).waitFor(); }],
   resume: [[stubSerial(), seedJournal({ op: "otafix", board: "LilyGo T-Echo", step: "updater" })], gotoDefault],
   ...Object.fromEntries(

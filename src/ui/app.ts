@@ -1,8 +1,8 @@
-// Page shell and wiring: header, device panel, action panel, run panel.
+// Page shell and wiring: header, board list, chosen board, action panel, run panel.
 // Boards come from the catalog (em-web), releases from the same-origin firmware proxy (the list
 // is untrusted; every manifest signature and file hash is checked here), runs from the operations in src/ops on a driver the Connect button creates. The
 // simulated runs of ./demo load only with `?demo=1` and never touch a driver.
-import { renderActionPanel, type ActionDeps } from "./action-panel";
+import { noFirmwareText, renderActionPanel, wipeUf2Field, type ActionDeps } from "./action-panel";
 import { parseBackup } from "../backup/archive";
 import { hasMagic } from "../backup/envelope";
 import { catalogBoards, withRelease } from "../catalog/boards";
@@ -28,7 +28,8 @@ import { createFlashMap } from "./flashmap";
 import { downloadBytes } from "./download";
 import { formatSize } from "./format";
 import { header } from "./header";
-import { createPicker } from "./picker";
+import { createBoardList } from "./picker";
+import { createRecents } from "./recents";
 import { bootAsksAfterRun, lightingFor } from "./rules";
 import { createRunPanel, makeRunCtx, type RunView } from "./run-log";
 import { initialState, TAB_NAMES, type TabId, type UiBoard, type UiState } from "./state";
@@ -328,6 +329,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   const state: UiState = initialState(null);
   const session = newSession();
   const acks = createAckStore();
+  const recents = createRecents();
+  // The simulated node can be disconnected and connected again.
+  let demoConnected = false;
   // A tick set or cleared in another tab: show it here too.
   window.addEventListener("storage", (ev) => {
     if (ev.key === null || ev.key.startsWith(ackKey(""))) renderAll();
@@ -338,8 +342,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   let connectError: string | null = null;
   let connectNote: string | null = null;
 
-  const deviceHost = h("section", { class: "card", id: "device" });
-  const actionHost = h("section", { class: "card", id: "action" });
+  const deviceHost = h("section", { id: "device" });
+  const actionHost = h("section", { id: "action" });
 
   const boardById = (id: string | null): UiBoard | null => boards.find((b) => b.id === id) ?? null;
   /** The chosen board with the loaded release's roles and what the connected node reported. */
@@ -347,7 +351,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     const base = boardById(state.boardId);
     if (base === null) return null;
     const withRel = release ? withRelease(base, release.manifest.files) : base;
-    if (demoMod !== null) return demoMod.withDemoDevice(withRel);
+    if (demoMod !== null) return demoConnected ? demoMod.withDemoDevice(withRel) : withRel;
     if (conn === null) return withRel;
     const out: UiBoard = {
       ...withRel,
@@ -375,7 +379,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     }
     return out;
   };
-  const isConnected = (): boolean => (demo ? state.boardId !== null : conn !== null);
+  const isConnected = (): boolean =>
+    demo ? state.boardId !== null && demoConnected : conn !== null;
 
   /** The bootloader choices are made again for a new node or release. */
   function resetBootAsks(): void {
@@ -430,6 +435,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   }
 
   function renderAll(): void {
+    boardList.element.hidden = state.boardId !== null;
     renderDevice();
     renderAction();
   }
@@ -444,29 +450,59 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     });
   }
 
-  /** Choose a board (the picker, or the journal banner with the tab to open). */
-  function chooseBoard(b: UiBoard, tab?: TabId): void {
-    if (state.running || connecting) return;
-    closeConnection();
-    const want = tab ?? state.tab;
-    Object.assign(state, initialState(b.id), {
+  /** Forget what was chosen and read for the last node; keep what belongs to the person. */
+  function resetChoices(boardId: string | null, tab: TabId): void {
+    Object.assign(state, initialState(boardId), {
       lastBk: state.lastBk,
-      tab: b.tabs.includes(want) ? want : "install",
+      tab,
       pw1: state.pw1,
       pw2: state.pw2,
       enc: state.enc,
     });
-    renderDevice();
-    renderAction();
-    document.getElementById("device-h")?.focus();
   }
 
-  const picker = createPicker(boards, (b) => {
+  const focusBoard = (): void => {
+    document.getElementById("device-h")?.focus();
+  };
+
+  /** Choose a board (the list, or the journal banner with the tab to open). */
+  function chooseBoard(b: UiBoard, tab?: TabId): void {
+    if (state.running || connecting) return;
+    closeConnection();
+    const want = tab ?? state.tab;
+    resetChoices(b.id, b.tabs.includes(want) ? want : "install");
+    demoConnected = true;
+    recents.add(b.id);
+    renderAll();
+    focusBoard();
+  }
+
+  /** Back to the list of boards. */
+  function changeBoard(): void {
+    if (state.running || connecting) return;
+    closeConnection();
+    const left = state.boardId;
+    resetChoices(null, state.tab);
+    renderAll();
+    boardList.show(left);
+  }
+
+  /** Close the connection and stay on the board. */
+  function disconnect(): void {
+    if (state.running || connecting) return;
+    closeConnection();
+    demoConnected = false;
+    resetChoices(state.boardId, state.tab);
+    renderAll();
+    focusBoard();
+  }
+
+  const boardList = createBoardList(boards, recents, (b) => {
     chooseBoard(b);
   });
 
   function connectionView(board: UiBoard): ConnectionView {
-    if (demoMod !== null) {
+    if (demoMod !== null && demoConnected) {
       const facts: Fact[] = [
         { label: board.idKind, value: board.deviceId, mono: true },
         { label: "Running", value: board.firmware },
@@ -482,9 +518,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         status: connecting ? "connecting" : "disconnected",
         error: connectError,
         note: connectNote,
-        facts: [{ label: "Flash", value: board.flash }],
+        facts: [],
         stale: false,
-        simulated: false,
+        simulated: demo,
       };
     }
     // nRF52: maint reports the device id after the facts were taken (identify says it is read
@@ -520,44 +556,43 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     };
   }
 
-  function emptyConnection(): ConnectionView {
-    return {
-      status: "disconnected",
-      error: null,
-      note: null,
-      facts: [],
-      stale: false,
-      simulated: false,
-    };
-  }
-
   function renderDevice(): void {
     const board = current();
-    picker.setCurrent(board);
-    picker.setDisabled(state.running || connecting);
+    deviceHost.hidden = board === null;
+    if (board === null) {
+      fill(deviceHost);
+      return;
+    }
+    const restore = snapshotFocus(deviceHost);
+    const connection = connectionView(board);
+    const tag = release?.tag ?? null;
     renderDevicePanel(deviceHost, board, {
-      picker,
-      map,
-      connection: board === null ? emptyConnection() : connectionView(board),
-      releaseTag: release?.tag ?? null,
+      connection,
+      releaseTag: tag,
+      locked: state.running || connecting,
+      noFirmware: board.roles.length === 0 ? noFirmwareText(tag) : null,
+      // Connected, the Bootloader tab offers the same file.
+      wipe:
+        connection.status === "connected" ? null : wipeUf2Field(board, tag, state.wipeNote, deps),
       onConnect: () => {
         void connect();
       },
-      onDisconnect: () => {
-        if (state.running || connecting) return;
-        closeConnection();
-        state.boardId = null;
-        renderDevice();
-        renderAction();
-        document.getElementById("device-h")?.focus();
-      },
+      onDisconnect: disconnect,
+      onChange: changeBoard,
     });
+    restore();
     updateMap();
   }
 
   /** The Connect button: create the driver and connect (the light, read-only path). The port picker is the first await. */
   async function connect(): Promise<void> {
-    if (demoMod !== null || connecting || state.running || conn !== null) return;
+    if (demoMod !== null) {
+      demoConnected = true;
+      renderAll();
+      focusBoard();
+      return;
+    }
+    if (connecting || state.running || conn !== null) return;
     const base = boardById(state.boardId);
     const info = em.boards().find((b) => b.name === base?.id);
     if (base === null || info === undefined) return;
@@ -590,7 +625,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     } finally {
       connecting = false;
       renderAll();
-      document.getElementById("device-h")?.focus();
+      focusBoard();
     }
   }
 
@@ -600,8 +635,15 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   }
 
   function renderAction(): void {
+    const board = current();
+    // The actions appear once a node is connected.
+    actionHost.hidden = board === null || !isConnected();
+    if (board === null || !isConnected()) {
+      fill(actionHost);
+      return;
+    }
     const restore = snapshotFocus(actionHost);
-    renderActionPanel(actionHost, current(), deps);
+    renderActionPanel(actionHost, board, deps);
     restore();
   }
 
@@ -715,6 +757,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       acks.set(boardId, on);
     },
     connected: isConnected,
+    flashMap: map.element,
     hasBackup() {
       const b = current();
       if (b === null) return false;
@@ -846,8 +889,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           release: release?.tag ?? null,
           onBegin: () => {
             state.running = true;
-            picker.setDisabled(true);
             rel.setBusy(true);
+            renderDevice();
             renderAction();
             updateMap();
           },
@@ -859,8 +902,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       const c = conn;
       if (c === null) return;
       state.running = true;
-      picker.setDisabled(true);
       rel.setBusy(true);
+      renderDevice();
       renderAction();
       updateMap();
       ui.setSteps(
@@ -959,7 +1002,6 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       state.running = false;
       state.rpass = "";
       Object.assign(state, bootAsksAfterRun(state));
-      picker.setDisabled(false);
       rel.setBusy(false);
       renderAll();
       // The button that started the run was rebuilt; put focus on the result.
@@ -991,7 +1033,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     h(
       "div",
       { class: "wrap" },
-      h("div", { class: "grid" }, deviceHost, actionHost),
+      boardList.element,
+      deviceHost,
+      actionHost,
       runPanel.element,
       h(
         "div",

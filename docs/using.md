@@ -19,12 +19,22 @@ Read [Before you start](#before-you-start) once. Then go to the section for what
 
 ## Connect a node
 
-1. In **Connect a node**, search for your board (by name, maker, chip or short name such as `v4r8`) and pick it.
-2. Choose **Connect**. The page reads the node and shows what it found: the node's ID, what firmware
-   it runs, the flash size. Nothing is written yet, and the node keeps running its app. (An nRF52840
-   shows only what its USB port says; the action's first dialog shows the rest.)
+1. Under **Which board do you have?**, choose your board. All boards are on the page, grouped by
+   maker. **Search** narrows the list by name, maker, chip or short name such as `v4r8`; capitals,
+   spaces and punctuation do not matter, and Enter chooses the first hit. **Used last** shows the
+   boards you chose recently in this browser. **Hide untested boards** leaves out the
+   [untested](#untested-boards) ones.
+2. Read **Before you connect**, which lists what to check on that board, then choose **Connect**. The
+   page reads the node and shows what it found: the node's ID, what firmware it runs, the flash size.
+   Nothing is written yet, and the node keeps running its app. (An nRF52840 shows only what its USB
+   port says; the action's first dialog shows the rest.) If the node is not in the browser's list,
+   open **The node is not in the list**.
 3. Choose a tab: **Install**, **Back up**, **Restore**, **Erase**, and **Recover** (ESP32-S3 and
-   nRF54L15) or **Bootloader** (nRF52840).
+   nRF54L15) or **Bootloader** (nRF52840). The tabs appear once the node is connected.
+
+**Disconnect** closes the connection and stays on the board. **Change board** closes it and goes back
+to the list. Beside each action, **Flash map** opens a picture of what the action reads, writes or
+erases, and on Install, **Checks before anything is written** lists what the page verifies.
 
 Every action starts with a dialog that shows what the page found and asks you to confirm. Read it:
 check that the ID is the node you mean.
@@ -129,6 +139,7 @@ Coming from Meshtastic on a ThinkNode M3, run the wipe image once first. Otherwi
 open its storage, and the node gets a new identity at every start. **Back up first: the wipe erases the
 node's identity, contacts and Bluetooth bonds**, and also its channels and settings. The **Bootloader**
 tab offers the file to copy to the drive, if the release has one (see [The wipe .uf2](#the-wipe-uf2)).
+Before you connect, the same download is under **Wipe file for this board**.
 
 **A Board-ID the page does not know.** This applies to every nRF52840 board. The page reads the
 bootloader's Board-ID from the drive. If it names another board, the page refuses. If the page does
@@ -184,14 +195,13 @@ If the chip's debug access is locked, the page cannot read an ID. Back up and In
 Puts a release on the node.
 
 1. Choose the **Install** tab.
-2. **Firmware**: leave it on **A signed EmberMesh release**.
-3. Choose a **Role**. Only roles that the release lists for your board appear.
-4. **Node data**:
+2. Choose a **Role**. Only roles that the release lists for your board appear.
+3. **Node data**:
    - **Keep identity and contacts** leaves the node's identity, contacts and Bluetooth pairings
      alone. This is the default.
    - **Start fresh** gives the node a new identity and no contacts. It needs a backup from this
      session (see below).
-5. Choose **Install** and confirm the dialogs.
+4. Choose **Install** and confirm the dialogs.
 
 The page fetches the file from this site and checks its SHA-256 against the signed manifest before it
 writes anything.
@@ -236,7 +246,8 @@ How it installs:
 
 ### A file from my computer (unverified)
 
-Choose **A file from my computer** to install firmware that is not from a signed release, for example
+On the Install tab, open **Install a file from my computer instead** and choose **Use a file from my
+computer** to install firmware that is not from a signed release, for example
 another firmware's UF2. **Unverified** means nobody has checked the file: it is not in a signed
 release, so the page cannot tell where it came from or whether it was changed. It can stop the node
 from working, erase its contacts or expose its keys.
@@ -251,12 +262,12 @@ nRF54L15.
 
 ## Untested boards
 
-Some boards in the list carry an **Untested** mark, in the picker and next to the board's name once
+Some boards in the list carry an **Untested** mark, in the list and next to the board's name once
 you choose it. It means EmberMesh ships firmware for the board, but nobody has yet proven that
 firmware on real hardware. **Expect bugs**, and do not install it on a node you rely on. The mark is
-a word in an outlined badge, not just a colour, and the warning above the actions stays on screen
-while an untested board is chosen. Boards are listed with the tested ones first, then the untested
-ones. Searching for "untested" finds them all.
+a word in an outlined badge, not just a colour, and the warning under the board's name stays on
+screen while an untested board is chosen, before and after you connect. Searching for "untested"
+finds them all, and **Hide untested boards** leaves them out of the list.
 
 **The acknowledgement.** To install a release on an untested board, tick **I understand this may
 have bugs.** on the Install tab. Until you do, **Install** does nothing: choosing it moves you to the
@@ -492,7 +503,7 @@ anyone in radio range with a sender can install firmware that could read the nod
 To finish:
 
 1. Double-press reset so the UF2 drive appears (on a T1000-E or ThinkNode M3, the button of step 5).
-2. Choose **Connect**. With the bootloader port, the device panel says the board is in its
+2. Choose **Connect**. With the bootloader port, the page says the board is in its
    bootloader; it reads the drive only when an action starts.
 3. It now offers **Finish bootloader update**. It checks the drive
    reports the new version and backs up the node again. Then it sends the wipe tool, checks the
@@ -526,6 +537,7 @@ Your choices:
 ### The wipe .uf2
 
 If the release has one for your board, the tab offers **Download ...WIPE-identity-and-contacts.uf2**.
+You do not need to connect: before you do, open **Wipe file for this board**.
 Dropping this file on the node's bootloader drive erases the node with no browser involved.
 
 **Back up first. The wipe file erases the node's identity and contacts as soon as it runs.** Check the

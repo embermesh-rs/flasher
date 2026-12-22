@@ -1,6 +1,6 @@
 // Action panel: tabs and the form for each action. Rebuilt from state on every change; controls
 // carry `data-key` so focus survives the rebuild (see dom.snapshotFocus).
-import { fill, h, svgIcon, type Child } from "./dom";
+import { fill, fold, h, type Child } from "./dom";
 import { backupFileName, PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { GDFU_RISK_TEXT, doublePressText, lowerFirst, nrfBoardHints } from "../drivers/nrf52/hints";
 import { GDFU_BANDS, type BootKind } from "../catalog/types";
@@ -47,6 +47,8 @@ export interface ActionDeps {
   start(): void;
   /** True while a node is connected (or, in the demo build, simulated). */
   connected(): boolean;
+  /** The flash-map drawing, shown folded beside the action. */
+  readonly flashMap: HTMLElement;
   /** True when this tab holds a backup of the connected node (so Install needs no new one). */
   hasBackup(): boolean;
   /** The `?demo=1` build: runs are simulated and the sample-file shortcuts show. */
@@ -76,21 +78,6 @@ export interface ActionDeps {
   copy(text: string): Promise<boolean>;
 }
 
-const ICON: Record<RoleId | "none", string> = {
-  companion:
-    '<rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M10.5 18.5h3"/><path d="M19.5 7.5a5 5 0 0 1 0 6M21.5 5.5a8 8 0 0 1 0 10"/>',
-  repeater:
-    '<path d="M12 9v12.5M8.5 21.5l3.5-12 3.5 12M9.6 17.5h4.8"/><circle cx="12" cy="7.5" r="1.6"/><path d="M8 4a5.5 5.5 0 0 0 0 7M16 4a5.5 5.5 0 0 1 0 7M5.2 1.8a9 9 0 0 0 0 11.4M18.8 1.8a9 9 0 0 1 0 11.4"/>',
-  room_server:
-    '<path d="M4 5h12a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 16 14H9l-4 3.5V14H4a1.5 1.5 0 0 1-1.5-1.5v-6A1.5 1.5 0 0 1 4 5z"/><path d="M19.5 9.5h.5a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 20 18.5h-.5V21l-3-2.5H11"/>',
-  sensor:
-    '<path d="M10 4a2 2 0 0 1 4 0v9.5a4 4 0 1 1-4 0z"/><path d="M12 8v8"/><circle cx="12" cy="17" r="1.3"/>',
-  kiss: '<rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 12h.01M11 12h.01M15 12h2"/><path d="M8 7V4.5M16 7V4.5"/>',
-  observer:
-    '<path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.8"/><path d="M18.5 3.5a3 3 0 0 1 2 2M17.8 1.5a5.5 5.5 0 0 1 4.7 4.7"/>',
-  none: '<path d="M3.5 7h17M9 7V4.5h6V7M6 7l1 13.5h10L18 7"/><path d="M10 11v6M14 11v6"/>',
-};
-
 function radio(
   name: string,
   value: string,
@@ -110,15 +97,16 @@ function checkbox(
   title: string,
   hint: string,
   onChange: (checked: boolean) => void,
+  cls = "opt",
 ): HTMLElement {
   const input = h("input", { type: "checkbox", checked, "data-key": key });
   input.addEventListener("change", () => {
     onChange(input.checked);
   });
-  return h("label", { class: "opt" }, input, h("span", {}, title, h("small", {}, hint)));
+  return h("label", { class: cls }, input, h("span", {}, title, h("small", {}, hint)));
 }
 
-function roleTiles(
+function roleChoice(
   name: string,
   labelId: string,
   roles: readonly RoleId[],
@@ -127,31 +115,18 @@ function roleTiles(
   onChange: (r: RoleId | "none") => void,
 ): HTMLElement {
   const all: (RoleId | "none")[] = withNone ? [...roles, "none"] : [...roles];
-  const grid = h("div", { class: "roles", role: "radiogroup", "aria-labelledby": labelId });
-  grid.style.setProperty("--n", String(all.length > 5 ? 3 : all.length));
-  for (const r of all) {
-    const input = h("input", {
-      type: "radio",
-      name,
-      value: r,
-      checked: r === selected,
-      "data-key": `${name}-${r}`,
-    });
-    input.addEventListener("change", () => {
-      onChange(r);
-    });
-    grid.append(
-      h(
-        "label",
-        { class: r === "none" ? "rt rt-none" : "rt" },
-        input,
-        svgIcon("0 0 24 24", ICON[r]),
-        h("b", {}, ROLE_NAMES[r]),
-        h("small", {}, ROLE_BLURBS[r]),
-      ),
-    );
-  }
-  return grid;
+  return h(
+    "div",
+    { class: "opts roles", role: "radiogroup", "aria-labelledby": labelId },
+    ...all.map((r) => {
+      const tile = radio(name, r, r === selected, ROLE_NAMES[r], ROLE_BLURBS[r], () => {
+        onChange(r);
+      });
+      // Leaving the node without firmware is marked in the danger colour.
+      if (r === "none") tile.setAttribute("class", "opt opt-none");
+      return tile;
+    }),
+  );
 }
 
 function verifyBox(file: string, tag: string | null, extra?: string): HTMLElement {
@@ -404,6 +379,66 @@ function wipeDownload(
   return h("div", {}, button, status);
 }
 
+/** The wipe UF2 of the loaded release with its warnings, or null when there is none. */
+export function wipeUf2Field(
+  board: UiBoard,
+  tag: string | null,
+  note: string | null,
+  deps: ActionDeps,
+): HTMLElement | null {
+  if (!board.wipeUf2 || tag === null) return null;
+  const name = board.wipeUf2.slice(board.wipeUf2.lastIndexOf("/") + 1);
+  return h(
+    "div",
+    { class: "field" },
+    h("span", { class: "lbl" }, "Wipe without this site"),
+    h(
+      "p",
+      { class: "hint" },
+      "Drop this file on the node's bootloader drive to erase it with no browser connection.",
+    ),
+    h(
+      "div",
+      { class: "warn danger" },
+      h("b", {}, "Back up first: this erases identity and contacts."),
+    ),
+    wipeDownload(name, board.wipeUf2, note, deps),
+  );
+}
+
+/** Why the loaded release (or the lack of one) has nothing to install on a board. */
+export function noFirmwareText(tag: string | null): string {
+  return tag === null
+    ? "No release is loaded, so there is nothing to install. If the release list could not be loaded, use Retry above. Back up, restore and erase still work."
+    : "No firmware for this board in this release. Choose another release above, or try again later.";
+}
+
+/** Switch between the signed release and a file of the user's own, keeping focus on the choice. */
+function sourceSwitch(
+  host: HTMLElement,
+  local: boolean,
+  disabled: boolean,
+  deps: ActionDeps,
+): HTMLElement {
+  const button = h(
+    "button",
+    {
+      type: "button",
+      class: "btn small",
+      "data-key": local ? "src-release" : "src-local",
+      disabled,
+    },
+    local ? "Use the signed release instead" : "Use a file from my computer",
+  );
+  button.addEventListener("click", () => {
+    deps.update({ src: local ? "release" : "local" });
+    host
+      .querySelector<HTMLElement>(`[data-key="${local ? "src-local" : "choose-local"}"]`)
+      ?.focus();
+  });
+  return button;
+}
+
 const GDFU_BAND_HINT =
   "The band must match the board's radio hardware, the GDFU sender, and what is legal where you are.";
 
@@ -465,24 +500,8 @@ function bandField(g: UiGdfu, s: UiState, deps: ActionDeps): HTMLElement {
   );
 }
 
-export function renderActionPanel(
-  host: HTMLElement,
-  board: UiBoard | null,
-  deps: ActionDeps,
-): void {
+export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: ActionDeps): void {
   host.setAttribute("aria-labelledby", "action-h");
-  if (board === null) {
-    fill(
-      host,
-      h("h2", { id: "action-h" }, "What you can do"),
-      h(
-        "p",
-        { class: "lead" },
-        "Install a release, back up a node's identity and contacts, restore them, erase a node, or update an nRF52840 bootloader. Every file is checked against the signed release manifest before anything is written.",
-      ),
-    );
-    return;
-  }
   const s = deps.getState();
   const tab = s.tab;
   const role = s.role ?? board.defaultRole;
@@ -495,6 +514,16 @@ export function renderActionPanel(
   let goClass = "btn primary";
   let goText: string | null = null;
   const body: Child[] = [];
+  // The folded column beside the options.
+  const side: Child[] = [];
+  const flashMapFold = (): HTMLElement =>
+    fold(
+      host,
+      "fold-map",
+      tab === "install" ? "Flash map: what gets written" : "Flash map: what this action touches",
+      false,
+      deps.flashMap,
+    );
 
   const passphraseDone = (st: UiState): boolean =>
     passphraseProblem(st.pw1, st.pw2) === "" && st.pw1 !== "";
@@ -529,7 +558,6 @@ export function renderActionPanel(
     // A disabled button says why: the passphrase rule and message, or that no node is connected.
     const why = [
       go.disabled && pwUsed && !passphraseDone(st) ? "pw-rule pw-msg" : "",
-      !deps.connected() ? "go-why" : "",
       go.disabled && whyId !== null ? whyId : "",
       ackOff ? "ack-why" : "",
     ]
@@ -548,7 +576,7 @@ export function renderActionPanel(
 
   /** The acknowledgement for an untested board: a checkbox, its help, and what was remembered. */
   function untestedAckBlock(): HTMLElement {
-    const acked = deps.untestedAcked(board?.id ?? "");
+    const acked = deps.untestedAcked(board.id);
     const input = h("input", {
       type: "checkbox",
       id: "untested-ack",
@@ -558,7 +586,7 @@ export function renderActionPanel(
     });
     ackInput = input;
     input.addEventListener("change", () => {
-      deps.setUntestedAck(board?.id ?? "", input.checked);
+      deps.setUntestedAck(board.id, input.checked);
       deps.update({});
     });
     const clear = h(
@@ -567,7 +595,7 @@ export function renderActionPanel(
       "Clear",
     );
     clear.addEventListener("click", () => {
-      deps.setUntestedAck(board?.id ?? "", false);
+      deps.setUntestedAck(board.id, false);
       deps.update({});
       // The Clear button is gone after the re-render: put focus on the box it cleared.
       host.querySelector<HTMLElement>('[data-key="untested-ack"]')?.focus();
@@ -594,7 +622,7 @@ export function renderActionPanel(
         ? h(
             "p",
             { class: "hint", "data-key": "untested-ack-saved" },
-            `You acknowledged this for ${board?.name ?? ""} on this browser `,
+            `You acknowledged this for ${board.name} on this browser `,
             clear,
           )
         : null,
@@ -616,52 +644,15 @@ export function renderActionPanel(
         }`,
       ),
       hint === null ? null : h("p", { class: "plain-note", "data-key": "update-hint" }, hint),
-      deps.demo
-        ? null
-        : h(
-            "div",
-            { class: "field" },
-            h("span", { class: "lbl", id: "src-l" }, "Firmware"),
-            h(
-              "div",
-              { class: "opts", role: "radiogroup", "aria-labelledby": "src-l" },
-              radio(
-                "src",
-                "release",
-                s.src === "release",
-                "A signed EmberMesh release",
-                "Checked against the signed manifest",
-                () => {
-                  deps.update({ src: "release" });
-                },
-              ),
-              radio(
-                "src",
-                "local",
-                s.src === "local",
-                "A file from my computer",
-                "Unverified: nobody has checked it",
-                () => {
-                  deps.update({ src: "local" });
-                },
-              ),
-            ),
-          ),
       s.src === "local" && !deps.demo
         ? localFileBox(s, deps)
         : board.roles.length === 0
-          ? h(
-              "div",
-              { class: "warn", id: "install-why" },
-              deps.releaseTag() === null
-                ? "No release is loaded, so there is nothing to install. If the release list could not be loaded, use Retry above. Back up, restore and erase still work."
-                : "No firmware for this board in this release. Choose another release above, or try again later.",
-            )
+          ? h("div", { class: "warn", id: "install-why" }, noFirmwareText(deps.releaseTag()))
           : h(
               "div",
               { class: "field" },
               h("span", { class: "lbl", id: "role-l" }, "Role"),
-              roleTiles("role", "role-l", board.roles, role, false, (r) => {
+              roleChoice("role", "role-l", board.roles, role, false, (r) => {
                 if (r !== "none") deps.update({ role: r });
               }),
             ),
@@ -696,15 +687,6 @@ export function renderActionPanel(
           ),
         ),
       ),
-      s.src === "local" && !deps.demo
-        ? null
-        : verifyBox(
-            file,
-            deps.releaseTag(),
-            board.chip === "ESP32-S3"
-              ? `The OTA package's signed header is checked for board ${board.id}, role ${role}`
-              : undefined,
-          ),
       board.mustBackUp == null || deps.hasBackup()
         ? null
         : h(
@@ -743,10 +725,42 @@ export function renderActionPanel(
               (c) => {
                 deps.update({ newNode: c });
               },
+              "check-row",
             ),
           ),
       ackShown ? untestedAckBlock() : null,
     );
+    const local = s.src === "local" && !deps.demo;
+    if (!local) {
+      side.push(
+        fold(
+          host,
+          "fold-checks",
+          "Checks before anything is written",
+          false,
+          verifyBox(
+            file,
+            deps.releaseTag(),
+            esp
+              ? `The OTA package's signed header is checked for board ${board.id}, role ${role}`
+              : undefined,
+          ),
+        ),
+      );
+    }
+    side.push(flashMapFold());
+    if (!deps.demo) {
+      side.push(
+        fold(
+          host,
+          "fold-local",
+          "Install a file from my computer instead",
+          local,
+          h("p", { class: "hint" }, "Unverified: nobody has checked it."),
+          sourceSwitch(host, local, s.running, deps),
+        ),
+      );
+    }
     const nothing = board.status === "soon" || board.roles.length === 0;
     if (nothing && !(s.src === "local" && !deps.demo)) whyId = "install-why";
     goLabel =
@@ -1358,7 +1372,7 @@ export function renderActionPanel(
           "div",
           { class: "field" },
           h("span", { class: "lbl", id: "blfw-l" }, "Then install"),
-          roleTiles("blfw", "blfw-l", board.roles, none ? "none" : (s.blFw ?? role), true, (r) => {
+          roleChoice("blfw", "blfw-l", board.roles, none ? "none" : (s.blFw ?? role), true, (r) => {
             deps.update(r === "none" ? { blFw: "none" } : { blFw: r, role: r });
           }),
         ),
@@ -1391,33 +1405,15 @@ export function renderActionPanel(
         ),
       );
     }
-    if (board.wipeUf2 && tag !== null) {
-      const name = board.wipeUf2.slice(board.wipeUf2.lastIndexOf("/") + 1);
-      body.push(
-        h(
-          "div",
-          { class: "field" },
-          h("span", { class: "lbl" }, "Wipe without this site"),
-          h(
-            "p",
-            { class: "hint" },
-            "Drop this file on the node's bootloader drive to erase it with no browser connection.",
-          ),
-          h(
-            "div",
-            { class: "warn danger" },
-            h("b", {}, "Back up first: this erases identity and contacts."),
-          ),
-          wipeDownload(name, board.wipeUf2, s.wipeNote, deps),
-        ),
-      );
-    }
+    body.push(wipeUf2Field(board, tag, s.wipeNote, deps));
     goLabel = finishing
       ? "Finish bootloader update"
       : none
         ? "Back up, update and wipe only"
         : "Back up, update and wipe";
   }
+
+  if (tab !== "install") side.push(flashMapFold());
 
   go.className = goClass;
   go.textContent = goLabel;
@@ -1483,24 +1479,27 @@ export function renderActionPanel(
     h(
       "div",
       { id: "tabpanel", role: "tabpanel", "aria-labelledby": `tab-${tab}`, tabindex: 0 },
-      h("h2", { id: "action-h" }, TAB_NAMES[tab]),
+      // The selected tab already names the install form; the heading stays for screen readers.
+      h("h2", { id: "action-h", class: tab === "install" ? "sr-only" : null }, TAB_NAMES[tab]),
       h(
         "fieldset",
-        { class: "plain", disabled: s.running },
-        ...body,
+        { class: "plain cols", disabled: s.running },
         h(
           "div",
-          { class: "row" },
-          go,
-          goText === null ? null : h("span", { class: "hint" }, goText),
-          deps.connected()
-            ? null
-            : h("span", { class: "hint", id: "go-why" }, "Connect the node first"),
-          ackShown && ackBlocks(board, s.src, deps.untestedAcked(board.id))
-            ? h("span", { class: "hint", id: "ack-why" }, ACK_WHY_TEXT)
-            : null,
-          ackLive,
+          { class: "col-main" },
+          ...body,
+          h(
+            "div",
+            { class: "row" },
+            go,
+            goText === null ? null : h("span", { class: "hint" }, goText),
+            ackShown && ackBlocks(board, s.src, deps.untestedAcked(board.id))
+              ? h("span", { class: "hint", id: "ack-why" }, ACK_WHY_TEXT)
+              : null,
+            ackLive,
+          ),
         ),
+        h("div", { class: "col-side" }, ...side),
       ),
     ),
   );

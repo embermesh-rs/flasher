@@ -45,6 +45,7 @@ function render(
     quiet: () => undefined,
     start: () => undefined,
     connected: () => true,
+    flashMap: document.createElement("div"),
     hasBackup: () => hasBackup,
     demo: false,
     releaseTag: () => null,
@@ -354,5 +355,45 @@ describe("action panel", () => {
         expect(byKey(host, "go")?.attrs.has("aria-disabled")).toBe(false);
       }
     });
+  });
+});
+
+describe("folded detail beside the options", () => {
+  const find = (host: FakeElement, key: string): FakeElement | null =>
+    host.querySelector(`[data-key="${key}"]`);
+
+  it("offers a file of your own in a folded section, and the way back to the release", () => {
+    const patches: Partial<UiState>[] = [];
+    const over = { update: (p: Partial<UiState>) => void patches.push(p) };
+    const release = render({ tab: "install" }, false, BOARD, over);
+    expect(release.textContent).toContain("Install a file from my computer instead");
+    expect(find(release, "choose-local")).toBeNull();
+    find(release, "src-local")?.click();
+    const local = render({ tab: "install", src: "local" }, false, BOARD, over);
+    expect(find(local, "choose-local")).not.toBeNull();
+    find(local, "src-release")?.click();
+    expect(patches).toEqual([{ src: "local" }, { src: "release" }]);
+  });
+
+  it("shows the file as Unverified with the risk unticked, and Install off", () => {
+    const local = { name: "my.bin", bytes: new Uint8Array(16) };
+    const host = render({ tab: "install", src: "local", local }, true);
+    expect(host.textContent).toContain("Unverified");
+    expect(host.textContent).toContain("Nobody has checked it.");
+    expect(find(host, "local-ack")?.attrs.has("checked")).toBe(false);
+    expect(find(host, "go")?.disabled).toBe(true);
+  });
+
+  it("has the flash map folded on every tab", () => {
+    for (const tab of ["install", "backup", "restore", "erase"] as const) {
+      expect(find(render({ tab }), "fold-map")?.tagName, tab).toBe("DETAILS");
+    }
+  });
+
+  it("gives Restore a real button to choose a backup file", () => {
+    const host = render({ tab: "restore" });
+    expect(find(host, "drop")?.tagName).toBe("BUTTON");
+    expect(find(host, "drop")?.textContent).toBe("Choose a .embackup file…");
+    expect(find(host, "sample-same")).toBeNull();
   });
 });

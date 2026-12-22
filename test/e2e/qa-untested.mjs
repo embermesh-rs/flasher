@@ -60,15 +60,16 @@ const boards = [["xiao-nrf52840", "nrf-dfu", "companion"], ["heltec-t1", "nrf-df
 const R1 = release("v1.0.0.1", boards);
 const std = { list: ok([gh("v1.0.0.1")]), tags: { "v1.0.0.1": R1 } };
 const ST = "xiao-nrf52840=untested,heltec-t1=released,rak3112=unreleased,lilygo-tdeck=bogus,xiao-esp32s3=released,techo=untested";
-const open = async (p, q = "") => { await p.goto(`${BASE}/?demo=1&st=${ST}${q}`); await p.getByRole("combobox", { name: "Board" }).waitFor(); };
-const opts = async (p) => { await p.getByRole("combobox", { name: "Board" }).click(); return p.locator("#board-list [role=option]").allInnerTexts(); };
+const open = async (p, q = "") => { await p.goto(`${BASE}/?demo=1&st=${ST}${q}`); await p.getByRole("searchbox", { name: "Search" }).waitFor(); };
+const opts = (p) => p.locator(".boards [data-board]").allInnerTexts();
 async function pick(p, name) {
-  await p.getByRole("combobox", { name: "Board" }).click();
-  await p.locator("#board-list").getByRole("option", { name }).first().click();
+  const change = p.locator("[data-key=change-board]");
+  if (await change.isVisible()) await change.click();
+  await p.locator(".boards [data-board]").filter({ hasText: name.replace(/^\S+ /, "") }).first().click();
   await p.locator("#device-h", { hasText: name }).waitFor();
 }
 
-await t("G1 untested listed with pill, sorted after tested in chip group, unreleased/unknown hidden", async () => {
+await t("G1 untested listed with pill, sorted by name, unreleased/unknown hidden", async () => {
   const p = await page(); await mount(p, std); await open(p);
   const o = await opts(p);
   const flat = o.map((x) => x.replace(/\n/g, " | "));
@@ -76,14 +77,14 @@ await t("G1 untested listed with pill, sorted after tested in chip group, unrele
   A(!flat.some((x) => /RAK3112|T-Deck/.test(x)), "unreleased/bogus listed: " + flat.join(";"));
   A(flat.find((x) => /XIAO nRF52840/.test(x))?.includes("Untested"), "no Untested pill on xiao: " + flat.join(";"));
   const iX = flat.findIndex((x) => /XIAO nRF52840/.test(x)), iT1 = flat.findIndex((x) => /Mesh Node T1/.test(x));
-  A(iT1 < iX, "untested not after tested: " + nrf.join(";"));
-  await p.getByRole("combobox", { name: "Board" }).fill("untested");
-  const f = await p.locator("#board-list [role=option]").allInnerTexts();
+  A(iT1 < iX, "not ordered by maker: " + nrf.join(";"));
+  await p.getByRole("searchbox", { name: "Search" }).fill("untested");
+  const f = await p.locator(".boards [data-board]").allInnerTexts();
   A(f.length >= 1 && f.every((x) => x.includes("Untested")), "search untested: " + f.join(";"));
 });
 await t("G1 older em-web (no status) hides the four boards", async () => {
   const p = await page(); await mount(p, std); await p.goto(`${BASE}/?demo=1`);
-  await p.getByRole("combobox", { name: "Board" }).waitFor();
+  await p.getByRole("searchbox", { name: "Search" }).waitFor();
   const o = (await opts(p)).join(";");
   A(!/RAK3112|RAK4631|T-Deck|LR2021/.test(o), o);
   A(/XIAO nRF52840/.test(o), "no boards " + o);
@@ -100,7 +101,7 @@ await t("G2 badge and always-visible warning with report link (title + tag only)
     await p.locator(`[data-key=tab-${tab}]`).click();
     A(await p.locator("#untested-warn").isVisible(), "warn hidden on " + tab);
   }
-  A((await p.locator("#device-h").locator("..").innerText()).includes("Untested"), "badge");
+  A((await p.locator(".board-title").innerText()).includes("Untested"), "badge");
 });
 await t("G3 ack gating: aria-disabled, focusable, focus on checkbox, persisted per board, cleared", async () => {
   const p = await page(); await mount(p, std); await open(p);
@@ -123,7 +124,7 @@ await t("G3 ack gating: aria-disabled, focusable, focus on checkbox, persisted p
   A(!(await p.locator("[data-key=untested-ack]").isChecked().catch(() => false)), "tick carried to another untested board");
   await pick(p, "Seeed XIAO nRF52840");
   A(await p.locator("[data-key=untested-ack]").isChecked(), "tick lost on re-select");
-  await p.reload(); await p.getByRole("combobox", { name: "Board" }).waitFor();
+  await p.reload(); await p.getByRole("searchbox", { name: "Search" }).waitFor();
   await pick(p, "Seeed XIAO nRF52840");
   A(await p.locator("[data-key=untested-ack]").isChecked(), "tick lost on reload");
   await p.locator("[data-key=untested-ack-clear]").click();
@@ -146,7 +147,7 @@ await t("G3 second untested board not acked after first ticked (separate keys)",
 });
 await t("G3 local file install needs no tick (non-demo)", async () => {
   const p = await page(); await mount(p, std);
-  await p.goto(`${BASE}/?st=${ST}`); await p.getByRole("combobox", { name: "Board" }).waitFor();
+  await p.goto(`${BASE}/?st=${ST}`); await p.getByRole("searchbox", { name: "Search" }).waitFor();
   await pick(p, "Seeed XIAO nRF52840");
   await p.locator("#release").selectOption("v1.0.0.1");
   await p.locator("[data-key=untested-ack]").waitFor({ timeout: 8000 });
@@ -218,7 +219,7 @@ const bad = {
 for (const [k, h] of Object.entries(bad)) {
   await t(`G5 hostile releases.json (${k}): unavailable or none, no crash, local file still offered`, async () => {
     const p = await page(); await mount(p, { list: h });
-    await p.goto(`${BASE}/?st=${ST}`); await p.getByRole("combobox", { name: "Board" }).waitFor();
+    await p.goto(`${BASE}/?st=${ST}`); await p.getByRole("searchbox", { name: "Search" }).waitFor();
     await p.waitForFunction(() => /unavailable|No releases/.test(document.querySelector("#release")?.parentElement?.innerText + [...(document.querySelector("#release")?.options ?? [])].map((o) => o.textContent).join()), null, { timeout: 8000 });
     A(p.errs.length === 0, p.errs.join());
     await pick(p, "Seeed XIAO nRF52840");

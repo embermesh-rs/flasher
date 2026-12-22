@@ -316,12 +316,6 @@ summary:focus-visible,
 main.band {
   padding-block: 28px 48px;
 }
-.grid {
-  display: grid;
-  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
-  gap: 24px;
-  align-items: start;
-}
 .card {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -631,6 +625,7 @@ fieldset.plain {
 .opt:has(input:checked) {
   border-color: var(--vio);
   box-shadow: inset 0 0 0 1px var(--vio);
+  background: var(--vioTint);
 }
 .opt:has(input:focus-visible) {
   outline: 2px solid var(--vio);
@@ -899,153 +894,314 @@ code.mono {
 .log .l-error {
   color: #ff8a98;
 }
-.roles {
-  display: grid;
-  grid-template-columns: repeat(var(--n), minmax(0, 1fr));
-  gap: 8px;
-}
-@media (max-width: 1100px) and (min-width: 901px) {
-  .roles {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-@media (max-width: 600px) {
-  .roles {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-.rt {
-  position: relative;
+/* The board list. */
+.pick-head {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px 10px;
-  background: var(--bg);
-  cursor: pointer;
-  min-height: 44px;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 14px 24px;
 }
-.rt input {
-  position: absolute;
-  opacity: 0;
-  pointer-events: none;
+.pick-head > div {
+  flex: 1 1 300px;
 }
-.rt svg {
-  width: 28px;
-  height: 28px;
-  fill: none;
-  stroke: var(--mute);
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  margin-bottom: 4px;
+.pick-head h2 {
+  font-size: clamp(26px, 3vw, 32px);
+  font-weight: 800;
 }
-.rt b {
-  font-size: 15px;
-  font-weight: 600;
-}
-.rt small {
-  font-size: 12.5px;
-  color: var(--mute);
-  line-height: 1.3;
-}
-.rt:hover {
-  border-color: var(--vio);
-}
-.rt:has(input:checked) {
-  border-color: var(--vio);
-  box-shadow: inset 0 0 0 1px var(--vio);
-  background: var(--vioTint);
-}
-.rt:has(input:checked) svg {
-  stroke: var(--vio);
-}
-.rt:has(input:focus-visible) {
+.pick-head h2:focus-visible {
   outline: 2px solid var(--vio);
   outline-offset: 2px;
 }
-.rt-none:has(input:checked) {
+.pick-head p {
+  margin: 6px 0 0;
+  color: var(--mute);
+}
+.search label {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.search input {
+  width: 100%;
+  min-height: 48px;
+  border-color: var(--mute);
+  border-radius: 10px;
+}
+.pick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+  margin: 16px 0 20px;
+  font-size: 14px;
+  color: var(--mute);
+}
+.recent,
+.recent ul {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.recent[hidden] {
+  display: none;
+}
+.recent ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.recent .btn {
+  min-height: 44px;
+  color: var(--vio2);
+}
+.hide-untested {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  margin-left: auto;
+  cursor: pointer;
+}
+.hide-untested input {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  accent-color: var(--vio);
+}
+.count {
+  margin: 0;
+}
+.boards {
+  columns: 3 270px;
+  column-gap: 20px;
+}
+.maker {
+  break-inside: avoid;
+  margin-bottom: 20px;
+}
+.maker h3 {
+  font-size: 17px;
+  padding: 0 12px 6px;
+}
+.maker ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.maker li + li {
+  border-top: 1px solid var(--line);
+}
+.board {
+  width: 100%;
+  min-height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font:
+    500 15px/1.3 Inter,
+    system-ui,
+    sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+.board:hover,
+.board.top {
+  background: var(--vioTint);
+}
+/* Inside the box, which would clip an outline around the row. */
+.board:focus-visible {
+  outline-offset: -2px;
+}
+.board-name {
+  flex: 1;
+}
+.board .pill {
+  flex: none;
+}
+.board-chip {
+  flex: none;
+  width: 68px;
+  text-align: right;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--mute);
+}
+.boards + .none {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 20px;
+  margin: 0;
+}
+
+/* The chosen board. */
+.board-bar {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+}
+.board-id {
+  flex: 1 1 280px;
+}
+.board-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.board-title h2 {
+  font-size: 26px;
+  font-weight: 800;
+}
+.board-state {
+  margin: 4px 0 0;
+  font-size: 15px;
+  color: var(--mute);
+}
+.board-bar .btn {
+  font-size: 15px;
+  color: var(--vio2);
+}
+.board-bar .facts {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  margin: 0;
+}
+.prep {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 24px;
+  margin-top: 24px;
+}
+.prep h3 {
+  font-size: 20px;
+}
+.notes {
+  flex: 3 1 340px;
+}
+.notes ul {
+  margin: 12px 0 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 10px;
+}
+.plug {
+  flex: 2 1 300px;
+}
+.plug > p {
+  margin: 12px 0 16px;
+}
+.plug .btn.primary {
+  min-height: 48px;
+  padding-inline: 24px;
+}
+.plug .fold {
+  margin-top: 8px;
+}
+
+/* The warnings under the board's bar; after .warn, whose margin these replace. */
+#device > .warn {
+  margin: 16px 0 0;
+}
+#device .warn a {
+  color: var(--vio2);
+}
+
+/* The actions: the options, and a column of folded detail beside them. */
+#action {
+  margin-top: 20px;
+}
+/* A fieldset is not a flex container in every browser, so the columns are a grid. */
+.cols {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 28px;
+  align-items: start;
+}
+.col-side {
+  display: grid;
+  gap: 8px;
+}
+@media (max-width: 800px) {
+  .cols {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.fold {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 4px 16px;
+  font-size: 14px;
+}
+.fold summary {
+  min-height: 44px;
+  padding-block: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fold[open] {
+  padding-bottom: 14px;
+}
+.fold .verify {
+  border: 0;
+  background: none;
+  padding: 0;
+  margin: 0;
+}
+.fold .map {
+  margin-top: 4px;
+}
+.fold p {
+  margin: 0 0 8px;
+}
+.roles {
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+}
+.opt-none:has(input:checked) {
   border-color: var(--red);
   box-shadow: inset 0 0 0 1px var(--red);
   background: var(--redTint);
 }
-.rt-none:has(input:checked) svg {
-  stroke: var(--red);
-}
-.pick {
-  position: relative;
-  flex: 1 1 16em;
-}
-.pick-ic {
-  position: absolute;
-  left: 11px;
-  top: 13px;
-  width: 18px;
-  height: 18px;
-  fill: none;
-  stroke: var(--mute);
-  stroke-width: 2.2;
-  stroke-linecap: round;
-  pointer-events: none;
-}
-.pick input {
-  width: 100%;
-  padding-left: 36px;
-}
-.pick input::-webkit-search-cancel-button {
-  display: none;
-}
-.plist {
-  position: absolute;
-  z-index: 5;
-  left: 0;
-  right: 0;
-  top: calc(100% + 4px);
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 14%, transparent);
-  max-height: 320px;
-  overflow: auto;
-  margin: 0;
-  padding: 6px;
-  list-style: none;
-  text-align: left;
-}
-.plist .grp {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--mute);
-  padding: 8px 10px 4px;
-}
-.plist [role="option"] {
+.check-row {
   display: flex;
-  justify-content: space-between;
   gap: 10px;
-  align-items: center;
-  padding: 9px 10px;
-  border-radius: 7px;
+  align-items: flex-start;
   cursor: pointer;
-  font-size: 15px;
-}
-.plist [role="option"] small {
-  color: var(--mute);
-  font-size: 13px;
-  white-space: nowrap;
-}
-.plist [aria-selected="true"],
-.plist [role="option"]:hover {
-  background: var(--vioTint);
-}
-.plist .none {
-  padding: 12px 10px;
-  color: var(--mute);
   font-size: 14px;
 }
-.empty .pick {
-  max-width: 30em;
-  margin: 0 auto;
+.check-row input {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  accent-color: var(--vio);
+}
+.check-row small {
+  display: block;
+  color: var(--mute);
+  font-size: 13px;
+}
+@media (pointer: coarse), (max-width: 600px) {
+  .btn.small {
+    min-height: 44px;
+  }
 }
 .empty {
   text-align: center;
@@ -1094,11 +1250,6 @@ code.mono {
 }
 .dlg-typed {
   width: 100%;
-}
-@media (max-width: 900px) {
-  .grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 @media (max-width: 600px) {
   .card {

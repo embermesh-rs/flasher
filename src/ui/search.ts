@@ -1,63 +1,58 @@
-// Board picker search: matches name, maker, chip and aliases (and an optional status tag such as "Experimental"), as in the prototype.
+// Board list search and grouping. Pure, so it can be tested without a DOM.
 
 export interface Searchable {
   name: string;
   maker: string;
   chip: string;
-  /** "untested" boards list after the others within their chip group. */
+  /** "untested" boards can be hidden from the list. */
   status?: string;
   /** Other words people know the board by. */
   aliases?: string;
 }
 
-/** Chips in the order the picker groups them. Unknown chips sort last. */
-export const CHIP_ORDER: readonly string[] = ["ESP32-S3", "nRF52840", "nRF54L15"];
-
-function chipRank(chip: string): number {
-  const i = CHIP_ORDER.indexOf(chip);
-  return i === -1 ? CHIP_ORDER.length : i;
+/** Letters and digits only, lower case, so "tdeck", "t deck" and "T-Deck" are the same. */
+export function flatten(text: string): string {
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 }
 
-function untestedRank(b: Searchable): number {
-  return b.status === "untested" ? 1 : 0;
-}
+const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 
 /**
- * Every whitespace-separated term of `query` must appear (case-insensitive) in the board's name,
- * maker, chip, aliases or tag. An empty query lists all boards. Results are grouped by chip; inside a group
- * the tested boards come first, then the untested, each in alphabetical order by name.
+ * The boards that match `query`, ordered by maker and then by name. A board matches when the whole
+ * query, or else every one of its words, appears in the board's name, maker, chip, aliases or tag;
+ * case, spaces and punctuation do not count. An empty query matches every board.
  */
 export function searchBoards<T extends Searchable>(
   boards: readonly T[],
   query: string,
   tagOf: (board: T) => string = () => "",
 ): T[] {
-  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const hits = boards.filter((b) => {
-    const hay = `${b.name} ${b.maker} ${b.chip} ${b.aliases ?? ""} ${tagOf(b)}`.toLowerCase();
-    return terms.every((t) => hay.includes(t));
-  });
-  return hits
-    .map((b, i) => ({ b, i }))
-    .sort(
-      (x, y) =>
-        chipRank(x.b.chip) - chipRank(y.b.chip) ||
-        untestedRank(x.b) - untestedRank(y.b) ||
-        x.b.name.localeCompare(y.b.name, "en") ||
-        x.i - y.i,
-    )
-    .map((e) => e.b);
+  const whole = flatten(query);
+  const words = query.split(/\s+/).map(flatten).filter(Boolean);
+  return boards
+    .filter((b) => {
+      // Each field on its own, joined by a character no query keeps, so none matches across two.
+      const hay = [b.name, b.maker, b.chip, b.aliases ?? "", tagOf(b)].map(flatten).join("|");
+      return whole === "" || hay.includes(whole) || words.every((w) => hay.includes(w));
+    })
+    .sort((x, y) => collator.compare(x.maker, y.maker) || collator.compare(x.name, y.name));
 }
 
-/** Split an already-ordered hit list into consecutive chip groups. */
-export function groupByChip<T extends Searchable>(
+/** Split hits that are ordered by maker into one group per maker. */
+export function groupByMaker<T extends Searchable>(
   hits: readonly T[],
-): { chip: string; items: T[] }[] {
-  const groups: { chip: string; items: T[] }[] = [];
+): { maker: string; items: T[] }[] {
+  const groups: { maker: string; items: T[] }[] = [];
   for (const b of hits) {
     const last = groups[groups.length - 1];
-    if (last?.chip === b.chip) last.items.push(b);
-    else groups.push({ chip: b.chip, items: [b] });
+    if (last?.maker === b.maker) last.items.push(b);
+    else groups.push({ maker: b.maker, items: [b] });
   }
   return groups;
+}
+
+/** The name under its maker's heading: without the maker in front, when it starts with it. */
+export function shortName(board: Pick<Searchable, "name" | "maker">): string {
+  const prefix = `${board.maker} `;
+  return board.name.startsWith(prefix) ? board.name.slice(prefix.length) : board.name;
 }

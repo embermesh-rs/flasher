@@ -90,3 +90,25 @@ export function snapshotFocus(root: ParentNode = document): () => void {
     }
   };
 }
+
+/**
+ * A folded section. It stays as the person left it when `host` is rebuilt: the old one is looked
+ * up by `key` before it is replaced. `open` forces it open.
+ */
+export function fold(
+  host: ParentNode,
+  key: string,
+  title: string,
+  open: boolean,
+  ...children: Child[]
+): HTMLDetailsElement {
+  const before = host.querySelector<HTMLDetailsElement>(`[data-key="${key}"]`);
+  const details = h(
+    "details",
+    { class: "fold", "data-key": key },
+    h("summary", { "data-key": `${key}-summary` }, title),
+    ...children,
+  );
+  details.open = open || before?.open === true;
+  return details;
+}

@@ -2,7 +2,7 @@
 // FAIL. Needs `vite preview` on FLASHER_URL (default :4173) and, for the dialog checks, the vite dev
 // server on HARNESS_URL (default :5174). Usage: node test/e2e/checks.mjs
 import {
-  BOARD, assert, checker, gotoDefault, gotoDemo, launch, newPage, openTab, pickBoard, picker,
+  BOARD, assert, boardRows, checker, gotoDefault, gotoDemo, launch, newPage, openTab, pickBoard, picker,
   removeSerial, seedJournal, stubSerial,
 } from "./lib.mjs";
 
@@ -10,7 +10,7 @@ const HARNESS = process.env.HARNESS_URL ?? "http://localhost:5174";
 const { check, done } = checker();
 const browser = await launch();
 const fresh = (init = [stubSerial()]) => newPage(browser, { init });
-const options = (p) => p.locator("#board-list [role=option]");
+const options = boardRows;
 const names = async (p) => (await options(p).allInnerTexts()).map((t) => t.replace(/\n/g, " | "));
 const PW = "correct horse battery";
 
@@ -25,7 +25,6 @@ await check("picker finds boards by name, maker and chip", async () => {
 
 await check("RAK3112 and LR2021 are never listed or findable", async () => {
   const p = await fresh(); await gotoDefault(p);
-  await picker(p).click();
   const all = (await names(p)).join("\n");
   assert(!/rak3112|lr2021|rak ?3112/i.test(all), `listed: ${all}`);
   for (const q of ["rak3112", "lr2021", "3112", "carrier"]) {
@@ -34,18 +33,26 @@ await check("RAK3112 and LR2021 are never listed or findable", async () => {
   }
 });
 
-await check("picker is keyboard operable (ArrowDown, Enter selects, Escape closes)", async () => {
+await check("board list is keyboard operable: Enter in the search picks, Change board returns", async () => {
   const p = await fresh(); await gotoDefault(p);
   await picker(p).focus(); await picker(p).fill("xiao");
-  await p.keyboard.press("ArrowDown"); await p.keyboard.press("Enter");
+  await p.keyboard.press("Enter");
   await p.locator("#device-h").waitFor();
   assert((await p.locator("#device-h").innerText()).includes("XIAO"), "no board selected");
+  await p.locator("[data-key=change-board]").press("Enter");
+  assert(await p.evaluate(() => document.activeElement?.hasAttribute("data-board")), "focus not on the board just left");
+});
+
+await check("no action tabs before a node is connected", async () => {
+  const p = await fresh(); await gotoDefault(p); await pickBoard(p, BOARD.esp32s3);
+  assert((await p.getByRole("tab").count()) === 0, "tabs shown");
+  assert((await p.locator("[data-key=connect]").count()) === 1, "no Connect button");
 });
 
 await check("no Web Serial: clear Chrome/Edge message, no app", async () => {
   const p = await fresh([removeSerial]); await p.goto("http://localhost:4173/");
   await p.getByRole("heading", { name: /Chrome or Edge/ }).waitFor();
-  assert((await p.getByRole("combobox").count()) === 0, "picker still shown");
+  assert((await p.getByRole("searchbox").count()) === 0, "board list still shown");
 });
 
 await check("flash map: backup=read, erase=erase, restore=write, install=write", async () => {
@@ -125,6 +132,7 @@ await check("tabs: tablist with aria-selected, arrow keys move and select", asyn
 
 await check("flash map has a text equivalent: name, size and state of each region", async () => {
   const p = await fresh(); await gotoDemo(p); await pickBoard(p, BOARD.esp32s3); await openTab(p, "backup");
+  await p.locator("[data-key=fold-map-summary]").click();
   const items = await p.locator(".map ul.sr-only li").allInnerTexts();
   assert(items.length > 0 && items.every((t) => /, .*\d.*, (read|written|erased|not touched)$/.test(t)), JSON.stringify(items));
   assert(items.some((t) => t.endsWith("read")), "backup regions not read");
@@ -245,17 +253,6 @@ await check("port refused: the port dialog explains it in words and stays usable
   assert(await p.locator("[data-key=connect]").isEnabled(), "Connect not usable again");
 });
 
-await check("own firmware file: shown as Unverified with an explicit risk acknowledgement, unchecked", async () => {
-  const p = await fresh(); await gotoDefault(p); await pickBoard(p, BOARD.esp32s3); await openTab(p, "install");
-  await p.locator("[data-key=src-local]").check();
-  const [fc] = await Promise.all([p.waitForEvent("filechooser"), p.locator("[data-key=choose-local]").click()]);
-  await fc.setFiles({ name: "my.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(4096, 1) });
-  const ack = p.locator("[data-key=local-ack]"); await ack.waitFor();
-  assert(!(await ack.isChecked()), "acknowledgement pre-ticked");
-  assert(/not verified|Nobody has checked/i.test(await p.locator("#tabpanel").innerText()), "no warning text");
-  assert(await p.locator("[data-key=go]").isDisabled(), "Go enabled while not connected / not acknowledged");
-});
-
 await check("run: progress advances, Stop is honoured, final state announced", async () => {
   const p = await fresh(); await gotoDemo(p); await pickBoard(p, BOARD.nrf52840); await openTab(p, "backup");
   await p.locator("#pw1").fill(PW); await p.locator("#pw2").fill(PW);
@@ -267,25 +264,14 @@ await check("run: progress advances, Stop is honoured, final state announced", a
   assert(await p.locator("#run-title").evaluate((e) => e === document.activeElement), "focus not moved to run result");
 });
 
-await check("no firmware for the board: one explanation, no duplicate disabled-button text", async () => {
-  const p = await fresh(); await gotoDefault(p); await pickBoard(p, BOARD.esp32s3); await openTab(p, "install");
-  const text = await p.locator("#tabpanel").innerText();
+await check("no firmware for the board: said before connecting", async () => {
+  const p = await fresh(); await gotoDefault(p); await pickBoard(p, BOARD.esp32s3);
+  const text = await p.locator("#device").innerText();
   assert(/No release|No firmware/.test(text), "no explanation");
-  assert(!/No release for this board yet/.test(text), "old duplicated wording");
-  const go = p.locator("[data-key=go]");
-  assert((await go.innerText()) === "Install" && (await go.isDisabled()), "button");
-  assert(/install-why/.test((await go.getAttribute("aria-describedby")) ?? ""), "button not tied to the message");
 });
 
-await check("restore: a real focusable button 'Choose a .embackup file…' inside a drop target", async () => {
-  const p = await fresh(); await gotoDefault(p); await pickBoard(p, BOARD.esp32s3); await openTab(p, "restore");
-  const b = p.getByRole("button", { name: "Choose a .embackup file…" });
-  assert((await b.count()) === 1, "button missing");
-  await b.focus(); assert(await b.evaluate((e) => e === document.activeElement), "not focusable");
-  assert((await p.locator("[data-key=sample-same]").count()) === 0, "sample files shown outside the demo");
-  const d = await fresh(); await gotoDemo(d); await pickBoard(d, BOARD.esp32s3); await openTab(d, "restore");
-  assert((await d.locator("[data-key=sample-same]").count()) === 1, "demo lost its sample files");
-});
+// The local firmware file and the backup file button need a connected node outside the demo, which
+// this script cannot have: src/ui/action-panel.test.ts covers them.
 
 await check("duration hints say to keep the cable plugged in", async () => {
   const p = await fresh(); await gotoDemo(p); await pickBoard(p, BOARD.nrf52840); await openTab(p, "backup");

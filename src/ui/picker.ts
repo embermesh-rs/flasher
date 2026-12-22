@@ -1,13 +1,17 @@
-// Searchable board picker: an ARIA combobox with a listbox popup, operable by keyboard.
-import { fill, h, svgIcon } from "./dom";
-import { groupByChip, searchBoards } from "./search";
+// The board list: every board on the page, grouped by maker, with a search box, the boards chosen
+// last and a switch that hides the untested ones.
+import { fill, h } from "./dom";
+import type { Recents } from "./recents";
+import { groupByMaker, searchBoards, shortName } from "./search";
 import type { UiBoard } from "./state";
 
-export interface Picker {
+export interface BoardList {
   readonly element: HTMLElement;
-  /** Show this board's name as the committed value (or empty for none). */
-  setCurrent(board: UiBoard | null): void;
-  setDisabled(disabled: boolean): void;
+  /**
+   * Show the list afresh, with an empty search, and put focus on `from` (the board just left) or,
+   * when it is not listed, on the heading.
+   */
+  show(from: string | null): void;
 }
 
 export function boardTag(b: Pick<UiBoard, "status">): string {
@@ -23,179 +27,153 @@ export function boardTag(b: Pick<UiBoard, "status">): string {
   }
 }
 
-const SEARCH_ICON = '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>';
+/** The status as a word in a bordered pill, so it never rests on colour alone. */
+export function boardPill(b: Pick<UiBoard, "status">): HTMLElement | null {
+  const tag = boardTag(b);
+  return tag === "" ? null : h("span", { class: "pill" }, tag);
+}
 
-export function createPicker(boards: readonly UiBoard[], onPick: (board: UiBoard) => void): Picker {
+const NO_MATCH = "No board matches. Check the spelling, or clear the search to see every board.";
+const ONLY_HIDDEN =
+  "Only untested boards match, and they are hidden. Untick “Hide untested boards” to see them.";
+
+export function createBoardList(
+  boards: readonly UiBoard[],
+  recents: Recents,
+  onPick: (board: UiBoard) => void,
+): BoardList {
+  const heading = h("h2", { id: "pick-h", tabindex: "-1" }, "Which board do you have?");
   const input = h("input", {
     type: "search",
     id: "board-q",
-    class: "pick-input",
-    role: "combobox",
-    "aria-expanded": "false",
-    "aria-controls": "board-list",
-    "aria-autocomplete": "list",
-    "aria-label": "Board",
     autocomplete: "off",
     spellcheck: "false",
-    placeholder: `Search ${String(boards.length)} boards: name, maker or chip`,
-    "data-key": "picker",
+    placeholder: "Name, maker or chip",
+    "data-key": "board-q",
   });
-  const list = h("ul", {
-    class: "plist",
-    id: "board-list",
-    role: "listbox",
-    "aria-label": "Boards",
-    hidden: true,
-  });
+  const hide = h("input", { type: "checkbox", id: "hide-untested", "data-key": "hide-untested" });
+  const count = h("p", { class: "count", role: "status" });
+  const recentHost = h("div", { class: "recent" });
+  const groupHost = h("div", { class: "boards" });
+  const none = h("p", { class: "none", hidden: true });
   const element = h(
-    "div",
-    { class: "pick" },
-    svgIcon("0 0 24 24", SEARCH_ICON, { class: "pick-ic" }),
-    input,
-    list,
+    "section",
+    { class: "picking", "aria-labelledby": "pick-h" },
+    h(
+      "div",
+      { class: "pick-head" },
+      h("div", {}, heading, h("p", {}, "Pick it first, then plug it in over USB.")),
+      h("div", { class: "search" }, h("label", { for: "board-q" }, "Search"), input),
+    ),
+    h(
+      "div",
+      { class: "pick-bar" },
+      recentHost,
+      h("label", { class: "hide-untested" }, hide, "Hide untested boards"),
+      count,
+    ),
+    groupHost,
+    none,
   );
 
-  let current: UiBoard | null = null;
-  let committed = "";
-  let hits: UiBoard[] = [];
-  let cursor = 0;
-  let open = false;
+  /** The hit Enter picks: the first listed, once something was typed. */
+  let top: UiBoard | null = null;
 
-  const optionId = (b: UiBoard): string => `board-opt-${b.id}`;
+  const shown = (b: UiBoard): boolean => !hide.checked || b.status !== "untested";
+
+  function row(b: UiBoard): HTMLElement {
+    const name = shortName(b);
+    const button = h(
+      "button",
+      { type: "button", class: b === top ? "board top" : "board", "data-board": b.id },
+      h(
+        "span",
+        { class: "board-name" },
+        // The maker is in the group's heading; a screen reader still hears the full name.
+        name === b.name ? null : h("span", { class: "sr-only" }, `${b.maker} `),
+        name,
+      ),
+      boardPill(b),
+      h("span", { class: "board-chip" }, b.chip),
+    );
+    button.addEventListener("click", () => {
+      onPick(b);
+    });
+    return h("li", {}, button);
+  }
+
+  function drawRecent(searching: boolean): void {
+    const found = searching
+      ? []
+      : recents.get().flatMap((id) => boards.filter((b) => b.id === id && shown(b)));
+    recentHost.hidden = found.length === 0;
+    fill(
+      recentHost,
+      h("span", { id: "recent-l" }, "Used last"),
+      h(
+        "ul",
+        { "aria-labelledby": "recent-l" },
+        ...found.map((b) => {
+          const button = h(
+            "button",
+            { type: "button", class: "btn small", "data-recent": b.id },
+            b.name,
+            boardTag(b) === "" ? null : " ",
+            boardPill(b),
+          );
+          button.addEventListener("click", () => {
+            onPick(b);
+          });
+          return h("li", {}, button);
+        }),
+      ),
+    );
+  }
 
   function draw(): void {
-    // Until the user types, show everything; the committed name in the box is not a query.
-    const q = input.value === committed ? "" : input.value;
-    hits = searchBoards(boards, q, boardTag);
-    cursor = Math.min(cursor, Math.max(hits.length - 1, 0));
-    if (hits.length === 0) {
-      fill(
-        list,
+    const query = input.value;
+    const searching = query.trim() !== "";
+    const found = searchBoards(boards, query, boardTag);
+    const hits = found.filter(shown);
+    top = searching ? (hits[0] ?? null) : null;
+    drawRecent(searching);
+    fill(
+      groupHost,
+      ...groupByMaker(hits).map((g, i) =>
         h(
-          "li",
-          { class: "none", role: "presentation" },
-          `No board matches "${q.trim()}". More boards are coming; ask on the issue tracker.`,
+          "section",
+          { class: "maker", "aria-labelledby": `maker-${String(i)}` },
+          h("h3", { id: `maker-${String(i)}` }, g.maker),
+          h("ul", {}, ...g.items.map(row)),
         ),
-      );
-      input.removeAttribute("aria-activedescendant");
-    } else {
-      fill(
-        list,
-        ...groupByChip(hits).flatMap((g) => [
-          h("li", { class: "grp", role: "presentation" }, g.chip),
-          ...g.items.map((b) => {
-            const tag = boardTag(b);
-            const li = h(
-              "li",
-              {
-                role: "option",
-                id: optionId(b),
-                "aria-selected": String(hits[cursor] === b),
-                "data-board": b.id,
-              },
-              h("span", {}, b.name),
-              // The word sits in a bordered pill, so the status never rests on colour alone.
-              h(
-                "small",
-                {},
-                b.maker,
-                tag === "" ? null : " · ",
-                tag === "" ? null : h("span", { class: "pill" }, tag),
-              ),
-            );
-            return li;
-          }),
-        ]),
-      );
-      const active = hits[cursor];
-      if (active) {
-        input.setAttribute("aria-activedescendant", optionId(active));
-        list
-          .querySelector(`#${CSS.escape(optionId(active))}`)
-          ?.scrollIntoView({ block: "nearest" });
-      }
-    }
-    list.hidden = false;
-    open = true;
-    input.setAttribute("aria-expanded", "true");
-  }
-
-  function close(): void {
-    list.hidden = true;
-    open = false;
-    input.setAttribute("aria-expanded", "false");
-    input.removeAttribute("aria-activedescendant");
-    input.value = committed;
-  }
-
-  function choose(b: UiBoard): void {
-    close();
-    onPick(b);
-  }
-
-  input.addEventListener("focus", () => {
-    input.select();
-    hits = searchBoards(boards, "", boardTag);
-    cursor = Math.max(
-      hits.findIndex((b) => b === current),
-      0,
+      ),
     );
-    draw();
-  });
-  input.addEventListener("input", () => {
-    cursor = 0;
-    draw();
-  });
+    none.hidden = hits.length > 0;
+    none.textContent = hits.length > 0 ? "" : found.length > 0 ? ONLY_HIDDEN : NO_MATCH;
+    const total = `${String(boards.length)} ${boards.length === 1 ? "board" : "boards"}`;
+    count.textContent =
+      hits.length === boards.length ? total : `${String(hits.length)} of ${total}`;
+  }
+
+  input.addEventListener("input", draw);
   input.addEventListener("keydown", (e) => {
-    switch (e.key) {
-      case "ArrowDown":
-        e.preventDefault();
-        if (open) cursor = Math.min(cursor + 1, hits.length - 1);
-        draw();
-        break;
-      case "ArrowUp":
-        e.preventDefault();
-        cursor = Math.max(cursor - 1, 0);
-        draw();
-        break;
-      case "Enter": {
-        const b = hits[cursor];
-        if (open && b) {
-          e.preventDefault();
-          choose(b);
-        }
-        break;
-      }
-      case "Escape":
-        if (open) {
-          e.preventDefault();
-          close();
-        }
-        break;
-    }
-  });
-  input.addEventListener("blur", close);
-  // Keep focus in the input while the pointer works the list; the click then picks.
-  list.addEventListener("mousedown", (e) => {
+    // Enter that only commits an input method's text picks nothing.
+    if (e.key !== "Enter" || e.isComposing || top === null) return;
     e.preventDefault();
+    onPick(top);
   });
-  list.addEventListener("click", (e) => {
-    const target = e.target;
-    if (!(target instanceof Element)) return;
-    const li = target.closest<HTMLElement>("[data-board]");
-    const b = boards.find((x) => x.id === li?.dataset["board"]);
-    if (b) choose(b);
-  });
+  hide.addEventListener("change", draw);
+  draw();
 
   return {
     element,
-    setCurrent(b) {
-      current = b;
-      committed = b?.name ?? "";
-      input.value = committed;
-    },
-    setDisabled(d) {
-      input.disabled = d;
+    show(from) {
+      input.value = "";
+      draw();
+      const back = Array.from(groupHost.querySelectorAll<HTMLElement>("[data-board]")).find(
+        (e) => e.dataset["board"] === from,
+      );
+      (back ?? heading).focus();
     },
   };
 }

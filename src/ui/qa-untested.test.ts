@@ -106,19 +106,19 @@ describe("QA listing and order", () => {
     ).map((b) => b.name);
     expect(l).toEqual(["heltec-t1"]);
   });
-  it("untested sort after tested inside a chip group only", () => {
+  it("untested boards sort by maker and name like the rest, and are found by the word", () => {
     const b = [
       { name: "A", maker: "m", chip: "nRF52840", status: "untested" },
       { name: "Z", maker: "m", chip: "ESP32-S3", status: "ok" },
       { name: "B", maker: "m", chip: "nRF52840", status: "ok" },
       { name: "C", maker: "m", chip: "ESP32-S3", status: "untested" },
     ];
-    expect(searchBoards(b, "").map((x) => x.name)).toEqual(["Z", "C", "B", "A"]);
+    expect(searchBoards(b, "").map((x) => x.name)).toEqual(["A", "B", "C", "Z"]);
     expect(
       searchBoards(b, "UNTESTED", (x) => (x.status === "untested" ? "Untested" : "")).map(
         (x) => x.name,
       ),
-    ).toEqual(["C", "A"]);
+    ).toEqual(["A", "C"]);
   });
 });
 

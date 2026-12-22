@@ -1,58 +1,60 @@
 import { describe, expect, it } from "vitest";
-import { groupByChip, searchBoards, type Searchable } from "./search";
+import { flatten, groupByMaker, searchBoards, shortName, type Searchable } from "./search";
 
-const BOARDS: (Searchable & { id: string })[] = [
-  { id: "t1", name: "Heltec Mesh Node T1", maker: "Heltec", chip: "nRF52840" },
-  { id: "s3", name: "Seeed XIAO ESP32-S3", maker: "Seeed", chip: "ESP32-S3" },
+type Board = Searchable & { id: string };
+const BOARDS: Board[] = [
   { id: "x52", name: "Seeed XIAO nRF52840", maker: "Seeed", chip: "nRF52840" },
-  { id: "x54", name: "Seeed XIAO nRF54L15", maker: "Seeed", chip: "nRF54L15" },
-  { id: "rak", name: "RAK3401 + RAK13302 1 W", maker: "RAKwireless", chip: "nRF52840" },
-  { id: "odd", name: "Mystery", maker: "Nobody", chip: "RP2040" },
+  { id: "t114", name: "Heltec Mesh Node T114", maker: "Heltec", chip: "nRF52840" },
+  { id: "t96", name: "Heltec Mesh Node T96", maker: "Heltec", chip: "nRF52840" },
+  {
+    id: "v4",
+    name: "Heltec WiFi LoRa 32 V4",
+    maker: "Heltec",
+    chip: "ESP32-S3",
+    aliases: "hv4 v4.2",
+  },
+  { id: "deck", name: "LilyGo T-Deck", maker: "LilyGo", chip: "ESP32-S3" },
+  { id: "g2", name: "B&Q Station G2", maker: "B&Q Consulting", chip: "ESP32-S3" },
 ];
 const ids = (xs: { id: string }[]): string[] => xs.map((x) => x.id);
+const find = (q: string): string[] => ids(searchBoards(BOARDS, q));
 
 describe("searchBoards", () => {
-  it("lists everything for an empty or blank query, grouped by chip, each group alphabetical", () => {
-    expect(ids(searchBoards(BOARDS, ""))).toEqual(["s3", "t1", "rak", "x52", "x54", "odd"]);
-    expect(searchBoards(BOARDS, "   ")).toHaveLength(BOARDS.length);
+  it("lists everything for an empty query, by maker and then name, numbers in number order", () => {
+    const all = ["g2", "t96", "t114", "v4", "deck", "x52"];
+    expect(find("")).toEqual(all);
+    expect(find("   ")).toEqual(all);
+    // Punctuation alone is no query either.
+    expect(find("-")).toEqual(all);
   });
-  it("matches name, maker and chip, ignoring case", () => {
-    expect(ids(searchBoards(BOARDS, "heltec"))).toEqual(["t1"]);
-    expect(ids(searchBoards(BOARDS, "RAKWIRELESS"))).toEqual(["rak"]);
-    expect(ids(searchBoards(BOARDS, "esp32"))).toEqual(["s3"]);
-    expect(ids(searchBoards(BOARDS, "nrf52"))).toEqual(["t1", "rak", "x52"]);
+  it("ignores case, spaces and punctuation", () => {
+    for (const q of ["tdeck", "T-DECK", "t deck", " t.deck "]) expect(find(q), q).toEqual(["deck"]);
+    expect(find("esp32s3")).toEqual(["g2", "v4", "deck"]);
   });
-  it("needs every term to match, in any order", () => {
-    expect(ids(searchBoards(BOARDS, "seeed nrf52"))).toEqual(["x52"]);
-    expect(ids(searchBoards(BOARDS, "nrf52 seeed"))).toEqual(["x52"]);
-    expect(searchBoards(BOARDS, "seeed heltec")).toEqual([]);
+  it("matches name, maker, chip and aliases", () => {
+    expect(find("station")).toEqual(["g2"]);
+    expect(find("lilygo")).toEqual(["deck"]);
+    expect(find("nrf52")).toEqual(["t96", "t114", "x52"]);
+    expect(find("hv4")).toEqual(["v4"]);
+    expect(find("v4")).toEqual(["v4"]);
+  });
+  it("needs every word to match, in any order", () => {
+    expect(find("seeed nrf52")).toEqual(["x52"]);
+    expect(find("nrf52 seeed")).toEqual(["x52"]);
+    expect(find("seeed heltec")).toEqual([]);
+  });
+  it("does not match across two fields", () => {
+    // The end of the name followed by the start of the maker.
+    expect(find("t114heltec")).toEqual([]);
   });
   it("returns nothing when nothing matches", () => {
-    expect(searchBoards(BOARDS, "zzz")).toEqual([]);
+    expect(find("zzz")).toEqual([]);
     expect(searchBoards([], "x")).toEqual([]);
   });
   it("can search an extra tag", () => {
-    const tag = (b: { id: string }): string => (b.id === "x54" ? "Experimental" : "");
-    expect(ids(searchBoards(BOARDS, "experimental", tag))).toEqual(["x54"]);
-    expect(searchBoards(BOARDS, "experimental")).toEqual([]);
-  });
-  it("puts untested boards after the tested ones in each chip group, each alphabetical", () => {
-    const boards: (Searchable & { id: string })[] = [
-      { id: "u-a", name: "Alpha untested", maker: "M", chip: "nRF52840", status: "untested" },
-      { id: "t-z", name: "Zulu", maker: "M", chip: "nRF52840", status: "ok" },
-      { id: "t-b", name: "Bravo", maker: "M", chip: "nRF52840" },
-      { id: "u-c", name: "Charlie untested", maker: "M", chip: "ESP32-S3", status: "untested" },
-      { id: "t-d", name: "Delta", maker: "M", chip: "ESP32-S3", status: "ok" },
-    ];
-    expect(ids(searchBoards(boards, ""))).toEqual(["t-d", "u-c", "t-b", "t-z", "u-a"]);
-  });
-  it("finds untested boards by the word untested in their tag", () => {
-    const boards: (Searchable & { id: string })[] = [
-      { id: "a", name: "A", maker: "M", chip: "nRF52840", status: "untested" },
-      { id: "b", name: "B", maker: "M", chip: "nRF52840", status: "ok" },
-    ];
-    const tag = (b: Searchable): string => (b.status === "untested" ? "Untested" : "");
-    expect(ids(searchBoards(boards, "untested", tag))).toEqual(["a"]);
+    const tag = (b: Board): string => (b.id === "x52" ? "Experimental" : "");
+    expect(ids(searchBoards(BOARDS, "experimental", tag))).toEqual(["x52"]);
+    expect(find("experimental")).toEqual([]);
   });
   it("does not change the input", () => {
     const copy = [...BOARDS];
@@ -61,13 +63,33 @@ describe("searchBoards", () => {
   });
 });
 
-describe("groupByChip", () => {
-  it("makes one group per run of chips", () => {
-    const g = groupByChip(searchBoards(BOARDS, ""));
-    expect(g.map((x) => x.chip)).toEqual(["ESP32-S3", "nRF52840", "nRF54L15", "RP2040"]);
-    expect(ids(g[1]?.items ?? [])).toEqual(["t1", "rak", "x52"]);
+describe("flatten", () => {
+  it("keeps letters and digits only", () => {
+    expect(flatten("RAK3401 + RAK13302 1 W")).toBe("rak3401rak133021w");
+    expect(flatten("")).toBe("");
+  });
+});
+
+describe("groupByMaker", () => {
+  it("makes one group per maker", () => {
+    const g = groupByMaker(searchBoards(BOARDS, ""));
+    expect(g.map((x) => x.maker)).toEqual(["B&Q Consulting", "Heltec", "LilyGo", "Seeed"]);
+    expect(ids(g[1]?.items ?? [])).toEqual(["t96", "t114", "v4"]);
   });
   it("is empty for no hits", () => {
-    expect(groupByChip([])).toEqual([]);
+    expect(groupByMaker([])).toEqual([]);
+  });
+});
+
+describe("shortName", () => {
+  it("drops the maker in front of the name", () => {
+    expect(shortName({ name: "Heltec Mesh Node T1", maker: "Heltec" })).toBe("Mesh Node T1");
+  });
+  it("keeps a name that does not start with the maker as a word", () => {
+    expect(shortName({ name: "RAK4631 (WisBlock)", maker: "RAKwireless" })).toBe(
+      "RAK4631 (WisBlock)",
+    );
+    expect(shortName({ name: "Seeeduino", maker: "Seeed" })).toBe("Seeeduino");
+    expect(shortName({ name: "Seeed", maker: "Seeed" })).toBe("Seeed");
   });
 });
