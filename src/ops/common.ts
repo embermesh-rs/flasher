@@ -10,6 +10,7 @@ import { opsDeps } from "./deps";
 import { checkEspLabel, requireEspBoard } from "./esp-board";
 import {
   journalClear,
+  journalRead,
   journalWrite,
   type JournalEntry,
   makeBackup,
@@ -600,14 +601,33 @@ export class Run {
     journalWrite(e);
   }
 
-  /** Run `fn`; clear the journal on success; on a device error after a write, say what to do. */
+  /**
+   * Run `fn`; clear the journal on success; on a device error after a write, say what to do.
+   * A run that ends without having written leaves an earlier `unsent` entry in place: the node is
+   * as that unfinished reinstall left it.
+   */
   async exec<T>(fn: () => Promise<T>): Promise<T> {
+    // Read before the first step overwrites it.
+    const before = journalRead();
+    // A retry carries the mark from its first step, so that closing the page during the backup
+    // does not lose it. The run sets it anew when it sends the updater.
+    if (
+      before?.unsent === true &&
+      before.op === this.#op &&
+      before.board === this.#board &&
+      this.#boot === "gdfu"
+    ) {
+      this.#unsent = true;
+    }
     try {
       const out = await fn();
       journalClear();
       return out;
     } catch (e) {
-      if (!this.wrote) journalClear();
+      if (!this.wrote) {
+        if (before?.unsent === true) journalWrite(before);
+        else journalClear();
+      }
       if (this.wrote && e instanceof DeviceError) {
         // Not logged here: the thrown error is what the caller reports, once.
         const msg = `${e.message} ${advice(this.#op, e.state)}`;

@@ -204,7 +204,7 @@ export const GDFU_RISK_TEXT =
 export function noAppText(board: string, kind?: BootKind): string {
   if (kind === "otafix") return bluetoothDfuText(board);
   if (kind === "gdfu") {
-    return `With the GDFU bootloader and no app, the node waits for an update over the LoRa radio and shows no drive or port on USB until reset is double-pressed. It is not broken. ${GDFU_RISK_TEXT} Finish the update soon.`;
+    return `With the GDFU bootloader and no app, the node waits for an update over the LoRa radio and shows no drive or port on USB until you open its bootloader drive by hand. It is not broken. ${GDFU_RISK_TEXT} Finish the update soon.`;
   }
   const name = nrfBoardHints(board).bleName;
   return `With the OTAFIX or GDFU bootloader and no app, the node shows no drive or port on USB. OTAFIX waits in Bluetooth update mode${name === null ? "" : ` (it advertises as ${name})`}; GDFU waits for an update over the LoRa radio. It is not broken. ${GDFU_RISK_TEXT} With GDFU, finish the update soon.`;

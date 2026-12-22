@@ -131,6 +131,27 @@ describe("nRF52 GDFU update", () => {
     expect(newer.updates).toBe(0);
   });
 
+  /** The line a run logs once the new bootloader's drive is read. */
+  async function installedLine(r: NrfRig, o: Partial<OtafixFinishRequestNrf> = {}) {
+    const t = r.ctx();
+    await otafixUpdate(r.driver(), request(r, o), r.session, t.ctx);
+    return t.logs.find((l) => l.text.startsWith("Bootloader is now"));
+  }
+
+  it("says after an upgrade that the drive cannot confirm the band", async () => {
+    const line = await installedLine(await rig());
+    expect(line?.level).toBe("info");
+    expect(line?.text).toContain("the 915 MHz build that was sent cannot be confirmed");
+    expect(line?.text).not.toContain("Reinstall");
+  });
+
+  it("warns after a same-version reinstall and says what to do", async () => {
+    const line = await installedLine(await sameVersion(), { reinstall: true });
+    expect(line?.level).toBe("warn");
+    expect(line?.text).toContain("the 915 MHz build that was sent cannot be confirmed");
+    expect(line?.text).toContain('run "Reinstall to change the radio band" again');
+  });
+
   it("is refused with an em-web that has no GDFU rules", async () => {
     setOpsDeps({ envelope: { kdf: argon2idRaw }, em: { ...realEm, gdfu: null } });
     const r = await rig();
@@ -200,8 +221,8 @@ describe("resuming a stopped bootloader update", () => {
     expect(r.wipes).toBe(0);
   });
 
-  it("cannot finish a reinstall whose updater was not fully sent", async () => {
-    const r = await sameVersion();
+  /** A reinstall cut off while the updater was being sent. */
+  async function cutOffReinstall(r: NrfRig): Promise<void> {
     const d = r.driver();
     const install = d.install.bind(d);
     d.install = (img, ctx) =>
@@ -209,12 +230,61 @@ describe("resuming a stopped bootloader update", () => {
         ? Promise.reject(new DeviceError("DFU_FAILED", "interrupted", "cut off"))
         : install(img, ctx);
     await failure(otafixUpdate(d, request(r, { reinstall: true }), r.session, r.ctx().ctx));
+  }
+
+  it("cannot finish a reinstall whose updater was not fully sent", async () => {
+    const r = await sameVersion();
+    await cutOffReinstall(r);
     const entry = journalRead();
     expect(entry).toMatchObject({ boot: "gdfu", step: "updater", unsent: true });
     expect(otafixResumable(entry, RAK)).toBe(false);
     const e = await failure(finish(r));
     expect(e.code).toBe("E_REFUSED");
     expect(r.wipes).toBe(0);
+  });
+
+  it("keeps the unsent marker when a retry is cancelled before any write", async () => {
+    const r = await sameVersion();
+    await cutOffReinstall(r);
+    const entry = journalRead();
+    r.decline = ["Keep it on USB power"];
+    await failure(update(r, { reinstall: true }));
+    expect(journalRead()).toEqual(entry);
+    expect(otafixResumable(journalRead(), RAK)).toBe(false);
+    expect((await failure(finish(r))).code).toBe("E_REFUSED");
+    expect(r.updates).toBe(0);
+    expect(r.wipes).toBe(0);
+  });
+
+  it("carries the unsent marker while a retry takes its backup", async () => {
+    const r = await sameVersion();
+    await cutOffReinstall(r);
+    const o = request(r, { reinstall: true });
+    const save = o.save;
+    if (save === undefined) throw new Error("the request saves no backup");
+    let during: ReturnType<typeof journalRead> = null;
+    o.save = (...a: Parameters<typeof save>) => {
+      during = journalRead();
+      return save(...a);
+    };
+    await otafixUpdate(r.driver(), o, r.session, r.ctx().ctx);
+    expect(during).toMatchObject({ step: "save backup", unsent: true });
+  });
+
+  it("clears the unsent marker once a retry succeeds", async () => {
+    const r = await sameVersion();
+    await cutOffReinstall(r);
+    await update(r, { reinstall: true });
+    expect(r.updates).toBe(1);
+    expect(journal()).toBeNull();
+  });
+
+  it("still clears an entry without the marker when a run is cancelled", async () => {
+    const r = await rig();
+    journalWrite({ op: "otafix", board: RAK, step: "wipe", boot: "gdfu" });
+    r.decline = ["Keep it on USB power"];
+    await failure(update(r));
+    expect(journal()).toBeNull();
   });
 
   it("can finish a reinstall once the updater was sent", async () => {

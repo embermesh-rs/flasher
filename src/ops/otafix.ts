@@ -489,7 +489,18 @@ export async function otafixUpdate(
         `${why} The node is in its bootloader; your backup is in this tab.`,
       );
     }
-    ctx.log("info", `Bootloader is now ${d.bootInfo?.version ?? pinned.version}.`);
+    const installed = `Bootloader is now ${d.bootInfo?.version ?? pinned.version}.`;
+    if (u.kind === "gdfu") {
+      // The drive does not show the band. After a reinstall it also shows the same version as
+      // before, so nothing read here tells the new build from the old one.
+      const unconfirmed = `${installed} The drive does not show the radio band, so the ${u.pinned.band} MHz build that was sent cannot be confirmed from the drive.`;
+      if (reinstall) {
+        ctx.log(
+          "warn",
+          `${unconfirmed} If radio updates do not work, run "Reinstall to change the radio band" again.`,
+        );
+      } else ctx.log("info", unconfirmed);
+    } else ctx.log("info", installed);
 
     // 6b. The drive (and maybe the port) was picked again: before the wipe, maint must report the
     // backup's device id, or a board picked by mistake would be wiped.
