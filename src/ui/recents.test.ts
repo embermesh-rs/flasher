@@ -53,3 +53,16 @@ describe("recently chosen boards", () => {
     }
   });
 });
+
+describe("a storage that refuses the write", () => {
+  it("still lists the newest board", () => {
+    const recents = createRecents({
+      getItem: () => '["heltec-t1"]',
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+    });
+    recents.add("lilygo-techo");
+    expect(recents.get()).toEqual(["lilygo-techo", "heltec-t1"]);
+  });
+});

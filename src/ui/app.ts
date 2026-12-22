@@ -21,7 +21,7 @@ import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
 import { runAction, runTitle } from "./actions";
 import { modeFact, renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
-import { fill, h, snapshotFocus } from "./dom";
+import { fill, forgetFolds, h, snapshotFocus } from "./dom";
 import { describeError, journalNotice } from "./errors";
 import { pickLocalFirmware, readDropped } from "./files";
 import { createFlashMap } from "./flashmap";
@@ -66,6 +66,21 @@ interface Connected {
   driver: DeviceDriver;
   identity: Identity;
   stale: boolean;
+}
+
+/** How long Connect waits for the last port to close; the port chooser still needs the click. */
+const CLOSE_WAIT_MS = 2000;
+
+/** Wait for `done`, but no longer than `ms`. */
+async function settledWithin(done: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    done,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]);
+  clearTimeout(timer);
 }
 
 const QUIET_VIEW: RunView = {
@@ -258,7 +273,7 @@ function mountBroken(root: HTMLElement, why: string): void {
 
 function journalBanner(
   entry: NonNullable<ReturnType<typeof journalRead>>,
-  onFinish: (() => void) | null,
+  onFinish: (() => boolean) | null,
 ): HTMLElement {
   const text = journalNotice(entry);
   const dismiss = h(
@@ -296,8 +311,7 @@ function journalBanner(
   });
   finish?.addEventListener("click", () => {
     // The journal stays: it is what offers the finish once the node is connected.
-    banner.remove();
-    onFinish?.();
+    if (onFinish?.() === true) banner.remove();
   });
   return banner;
 }
@@ -314,6 +328,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   const demoMod = demo ? await import("./demo") : null;
   const boards: readonly UiBoard[] = catalogBoards();
   let release: Release | null = null;
+  // True from the start: the list is fetched as soon as the page is up.
+  let releaseLoading = true;
   let loadSeq = 0;
   const rel = releaseControls(
     (tag) => {
@@ -338,6 +354,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   });
   let abort: AbortController | null = null;
   let conn: Connected | null = null;
+  /** The last connection's close, until Connect has waited for it. */
+  let closing: Promise<void> | null = null;
   let connecting = false;
   let connectError: string | null = null;
   let connectNote: string | null = null;
@@ -390,15 +408,18 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   async function selectRelease(tag: string): Promise<void> {
     const seq = ++loadSeq;
     release = null;
+    releaseLoading = true;
     rel.show("loading");
     renderAll();
     try {
       const loaded = await loadRelease(tag, undefined, shippedPolicy());
       if (seq !== loadSeq) return;
       release = loaded;
+      releaseLoading = false;
       rel.show("ok", undefined, { tag: loaded.tag, created: loaded.manifest.created });
     } catch (e) {
       if (seq !== loadSeq) return;
+      releaseLoading = false;
       rel.show("error", describeError(e).text);
     }
     state.role = null;
@@ -411,6 +432,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   async function loadList(): Promise<void> {
     const seq = ++loadSeq;
     release = null;
+    releaseLoading = true;
     rel.listLoading();
     renderAll();
     let tags: string[];
@@ -419,6 +441,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     } catch (e) {
       if (seq !== loadSeq) return;
       const d = describeError(e);
+      releaseLoading = false;
       rel.listFailed(d.text);
       renderAll();
       return;
@@ -427,6 +450,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     rel.listLoaded(tags);
     const first = tags[0];
     if (first === undefined) {
+      releaseLoading = false;
       rel.show("none");
       renderAll();
     } else {
@@ -445,29 +469,31 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     conn = null;
     connectError = null;
     connectNote = null;
-    c?.driver.close().catch((e: unknown) => {
-      console.error(e);
-    });
+    if (c !== null) {
+      closing = c.driver.close().catch((e: unknown) => {
+        console.error(e);
+      });
+    }
   }
 
-  /** Forget what was chosen and read for the last node; keep what belongs to the person. */
+  /**
+   * Forget everything chosen, typed and read for the last node; only the tab stays. The next node
+   * may be another one of the same model, so its backup passphrase and last backup go too.
+   */
   function resetChoices(boardId: string | null, tab: TabId): void {
-    Object.assign(state, initialState(boardId), {
-      lastBk: state.lastBk,
-      tab,
-      pw1: state.pw1,
-      pw2: state.pw2,
-      enc: state.enc,
-    });
+    Object.assign(state, initialState(boardId), { tab });
   }
 
   const focusBoard = (): void => {
     document.getElementById("device-h")?.focus();
   };
 
-  /** Choose a board (the list, or the journal banner with the tab to open). */
-  function chooseBoard(b: UiBoard, tab?: TabId): void {
-    if (state.running || connecting) return;
+  /**
+   * Choose a board (the list, or the journal banner with the tab to open). False when a run or a
+   * connect is going on and nothing was chosen.
+   */
+  function chooseBoard(b: UiBoard, tab?: TabId): boolean {
+    if (state.running || connecting) return false;
     closeConnection();
     const want = tab ?? state.tab;
     resetChoices(b.id, b.tabs.includes(want) ? want : "install");
@@ -475,6 +501,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     recents.add(b.id);
     renderAll();
     focusBoard();
+    return true;
   }
 
   /** Back to the list of boards. */
@@ -483,6 +510,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     closeConnection();
     const left = state.boardId;
     resetChoices(null, state.tab);
+    runPanel.clear();
+    forgetFolds(actionHost);
+    forgetFolds(deviceHost);
     renderAll();
     boardList.show(left);
   }
@@ -570,7 +600,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       connection,
       releaseTag: tag,
       locked: state.running || connecting,
-      noFirmware: board.roles.length === 0 ? noFirmwareText(tag) : null,
+      noFirmware: board.roles.length === 0 ? noFirmwareText(tag, releaseLoading) : null,
       // Connected, the Bootloader tab offers the same file.
       wipe:
         connection.status === "connected" ? null : wipeUf2Field(board, tag, state.wipeNote, deps),
@@ -604,6 +634,11 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     renderDevice();
     let driver: DeviceDriver | null = null;
     try {
+      // The last port may still be closing, and opening it again would fail.
+      if (closing !== null) {
+        await settledWithin(closing, CLOSE_WAIT_MS);
+        closing = null;
+      }
       driver = await createDriver(info, { em, release: () => release });
       const ctx = makeRunCtx(QUIET_VIEW, new AbortController().signal, ui);
       // The light path where the driver has one: Connect never restarts the node.
@@ -770,6 +805,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     },
     demo,
     releaseTag: () => release?.tag ?? null,
+    releaseLoading: () => releaseLoading,
     async downloadVerified(path, name) {
       const loaded = release;
       const entry = loaded?.manifest.files.find((f) => f.path === path);
@@ -1058,11 +1094,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       ? null
       : journalBanner(
           pending,
-          finishBoard === null
-            ? null
-            : () => {
-                chooseBoard(finishBoard, "bootloader");
-              },
+          finishBoard === null ? null : () => chooseBoard(finishBoard, "bootloader"),
         );
   fill(root, header(rel, "h1", "install"), banner, note, mainEl);
   renderAll();

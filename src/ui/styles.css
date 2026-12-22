@@ -241,10 +241,7 @@ summary:focus-visible,
   color: var(--amber);
 }
 /* Outlined in the text colour (4.7:1 or better on the page ground in both themes) so a status
-   badge or pill is a shape and a word, not a colour alone. */
-.badge.outline {
-  border: 1px solid currentColor;
-}
+   pill is a shape and a word, not a colour alone. */
 .pill {
   display: inline-block;
   font-size: 12px;
@@ -512,12 +509,6 @@ main.band {
   margin: 6px 0 16px;
   font-size: 15px;
 }
-.lead.tight {
-  margin: 4px 0 0;
-}
-.mt-12 {
-  margin-top: 12px;
-}
 .mt-14 {
   margin-top: 14px;
 }
@@ -600,7 +591,7 @@ fieldset.plain {
 }
 .opts {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11em, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(11em, 100%), 1fr));
   gap: 8px;
 }
 .opt {
@@ -952,7 +943,13 @@ code.mono {
   margin: 0;
   padding: 0;
 }
+.recent ul,
+.recent li {
+  max-width: 100%;
+}
 .recent .btn {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   min-height: 44px;
   color: var(--vio2);
 }
@@ -970,8 +967,12 @@ code.mono {
   margin: 0;
   accent-color: var(--vio);
 }
-.count {
+.count,
+.enter-hint {
   margin: 0;
+}
+.enter-hint:empty {
+  display: none;
 }
 .boards {
   columns: 3 270px;
@@ -1023,13 +1024,15 @@ code.mono {
 }
 .board-name {
   flex: 1;
+  overflow-wrap: anywhere;
 }
 .board .pill {
   flex: none;
 }
 .board-chip {
   flex: none;
-  width: 68px;
+  /* In em, so the column grows with the text. */
+  min-width: 5.25em;
   text-align: right;
   font-size: 13px;
   font-weight: 400;
@@ -1064,6 +1067,7 @@ code.mono {
   gap: 6px 10px;
 }
 .board-title h2 {
+  overflow-wrap: anywhere;
   font-size: 26px;
   font-weight: 800;
 }
@@ -1172,7 +1176,10 @@ code.mono {
   margin: 0 0 8px;
 }
 .roles {
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr));
+}
+.opt span {
+  overflow-wrap: anywhere;
 }
 .opt-none:has(input:checked) {
   border-color: var(--red);

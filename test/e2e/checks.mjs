@@ -2,7 +2,7 @@
 // FAIL. Needs `vite preview` on FLASHER_URL (default :4173) and, for the dialog checks, the vite dev
 // server on HARNESS_URL (default :5174). Usage: node test/e2e/checks.mjs
 import {
-  BOARD, assert, boardRows, checker, gotoDefault, gotoDemo, launch, newPage, openTab, pickBoard, picker,
+  BASE, BOARD, assert, boardRows, checker, gotoDefault, gotoDemo, launch, newPage, openTab, pickBoard, picker,
   removeSerial, seedJournal, stubSerial,
 } from "./lib.mjs";
 
@@ -23,11 +23,11 @@ await check("picker finds boards by name, maker and chip", async () => {
   }
 });
 
-await check("RAK3112 and LR2021 are never listed or findable", async () => {
+await check("LR2021 is never listed or findable", async () => {
   const p = await fresh(); await gotoDefault(p);
   const all = (await names(p)).join("\n");
-  assert(!/rak3112|lr2021|rak ?3112/i.test(all), `listed: ${all}`);
-  for (const q of ["rak3112", "lr2021", "3112", "carrier"]) {
+  assert(!/lr2021/i.test(all), `listed: ${all}`);
+  for (const q of ["lr2021", "carrier"]) {
     await picker(p).fill(q);
     assert((await options(p).count()) === 0, `"${q}" matched something: ${(await names(p)).join(";")}`);
   }
@@ -50,7 +50,7 @@ await check("no action tabs before a node is connected", async () => {
 });
 
 await check("no Web Serial: clear Chrome/Edge message, no app", async () => {
-  const p = await fresh([removeSerial]); await p.goto("http://localhost:4173/");
+  const p = await fresh([removeSerial]); await p.goto(`${BASE}/`);
   await p.getByRole("heading", { name: /Chrome or Edge/ }).waitFor();
   assert((await p.getByRole("searchbox").count()) === 0, "board list still shown");
 });
@@ -151,12 +151,12 @@ await check("nRF52 restore: no Everything / Data only choice; says what is resto
   assert((await e.locator("[data-key=full-1]").count()) === 1, "radio missing on ESP32-S3");
 });
 
-await check("nRF52 picker: step list before the first pick, 'Step 1 of 3' in the dialog title", async () => {
+await check("nRF52 connect: says one thing will be asked, with a plain dialog title", async () => {
   const p = await fresh(); await gotoDefault(p); await pickBoard(p, BOARD.nrf52840);
-  assert(/up to 3 things/.test(await p.locator("#device").innerText()), "no step list in the panel");
+  assert(/choose 1 thing/.test(await p.locator("#device").innerText()), "no step list in the panel");
   await p.locator("[data-key=connect]").click();
   const d = p.getByRole("dialog"); await d.waitFor();
-  assert((await d.getByRole("heading").first().innerText()) === "Step 1 of 3: choose the node's port", await d.getByRole("heading").first().innerText());
+  assert((await d.getByRole("heading").first().innerText()) === "Choose the node's port", await d.getByRole("heading").first().innerText());
   assert(/Nothing is written until you confirm\./.test(await d.innerText()), "dialog lacks the orientation");
   await d.getByRole("button", { name: "Cancel" }).click();
 });

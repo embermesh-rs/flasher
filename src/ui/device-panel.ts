@@ -163,6 +163,8 @@ export function renderDevicePanel(host: HTMLElement, board: UiBoard, deps: Devic
             "h2",
             {
               id: "device-h",
+              // Focus stays here when the release arrives and the panel is rebuilt.
+              "data-key": "device-h",
               tabindex: "-1",
               "aria-describedby": untested ? UNTESTED_WARN_ID : null,
             },

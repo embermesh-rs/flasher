@@ -2,7 +2,7 @@
 // last and a switch that hides the untested ones.
 import { fill, h } from "./dom";
 import type { Recents } from "./recents";
-import { groupByMaker, searchBoards, shortName } from "./search";
+import { bestHit, flatten, groupByMaker, searchBoards, shortName } from "./search";
 import type { UiBoard } from "./state";
 
 export interface BoardList {
@@ -56,6 +56,8 @@ export function createBoardList(
   const recentHost = h("div", { class: "recent" });
   const groupHost = h("div", { class: "boards" });
   const none = h("p", { class: "none", hidden: true });
+  // Said only when Enter picks another board than the first listed.
+  const enterHint = h("p", { class: "enter-hint", role: "status" });
   const element = h(
     "section",
     { class: "picking", "aria-labelledby": "pick-h" },
@@ -71,12 +73,13 @@ export function createBoardList(
       recentHost,
       h("label", { class: "hide-untested" }, hide, "Hide untested boards"),
       count,
+      enterHint,
     ),
     groupHost,
     none,
   );
 
-  /** The hit Enter picks: the first listed, once something was typed. */
+  /** The hit Enter picks, once something was typed (see bestHit). */
   let top: UiBoard | null = null;
 
   const shown = (b: UiBoard): boolean => !hide.checked || b.status !== "untested";
@@ -132,10 +135,12 @@ export function createBoardList(
 
   function draw(): void {
     const query = input.value;
-    const searching = query.trim() !== "";
+    // Punctuation alone is no search.
+    const searching = flatten(query) !== "";
     const found = searchBoards(boards, query, boardTag);
     const hits = found.filter(shown);
-    top = searching ? (hits[0] ?? null) : null;
+    top = searching ? bestHit(hits, query) : null;
+    enterHint.textContent = top !== null && top !== hits[0] ? `Enter picks ${top.name}.` : "";
     drawRecent(searching);
     fill(
       groupHost,

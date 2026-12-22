@@ -145,17 +145,7 @@ await t("G3 second untested board not acked after first ticked (separate keys)",
   await pick(p, "LilyGo T-Echo");
   A((await p.locator("[data-key=go]").getAttribute("aria-disabled")) !== "false", "n/a");
 });
-await t("G3 local file install needs no tick (non-demo)", async () => {
-  const p = await page(); await mount(p, std);
-  await p.goto(`${BASE}/?st=${ST}`); await p.getByRole("searchbox", { name: "Search" }).waitFor();
-  await pick(p, "Seeed XIAO nRF52840");
-  await p.locator("#release").selectOption("v1.0.0.1");
-  await p.locator("[data-key=untested-ack]").waitFor({ timeout: 8000 });
-  await p.locator("[data-key=src-local]").check();
-  A((await p.locator("[data-key=untested-ack]").count()) === 0, "ack block shown for local file");
-  A((await p.locator("[data-key=go]").getAttribute("aria-disabled")) === null, "aria-disabled on local");
-  A(await p.locator("#untested-warn").isVisible(), "warn hidden");
-});
+// A file of one's own needs a connected node: src/ui/app.test.ts checks that it needs no tick.
 // G4: not reachable here. In ?demo=1 start() returns before the untestedInstall notes (app.ts ~line 836-857), and a real
 // run needs a connected device.
 
@@ -217,15 +207,14 @@ const bad = {
   "abort": (r) => r.abort(),
 };
 for (const [k, h] of Object.entries(bad)) {
-  await t(`G5 hostile releases.json (${k}): unavailable or none, no crash, local file still offered`, async () => {
+  await t(`G5 hostile releases.json (${k}): unavailable or none, no crash, board can be connected`, async () => {
     const p = await page(); await mount(p, { list: h });
     await p.goto(`${BASE}/?st=${ST}`); await p.getByRole("searchbox", { name: "Search" }).waitFor();
     await p.waitForFunction(() => /unavailable|No releases/.test(document.querySelector("#release")?.parentElement?.innerText + [...(document.querySelector("#release")?.options ?? [])].map((o) => o.textContent).join()), null, { timeout: 8000 });
     A(p.errs.length === 0, p.errs.join());
     await pick(p, "Seeed XIAO nRF52840");
-    A(await p.locator("[data-key=src-local]").isVisible(), "no local file option");
-    await p.locator("[data-key=src-local]").check();
-    A(await p.locator("[data-key=choose-local]").isVisible(), "no choose-file button");
+    // The local file option is there once connected: src/ui/app.test.ts checks it.
+    A(await p.locator("[data-key=connect]").isEnabled(), "no Connect button");
   });
 }
 await t("G5 Retry works after failure", async () => {

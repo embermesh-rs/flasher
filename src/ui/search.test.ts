@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { flatten, groupByMaker, searchBoards, shortName, type Searchable } from "./search";
+import { loadEm } from "../../test/load-em";
+import { catalogBoards } from "../catalog/boards";
+import { bestHit, flatten, groupByMaker, searchBoards, shortName, type Searchable } from "./search";
 
 type Board = Searchable & { id: string };
 const BOARDS: Board[] = [
@@ -43,6 +45,17 @@ describe("searchBoards", () => {
     expect(find("nrf52 seeed")).toEqual(["x52"]);
     expect(find("seeed heltec")).toEqual([]);
   });
+  it("reads spaced letters as one word when that matches something", () => {
+    expect(find("t 11")).toEqual(find("t11"));
+    expect(find("t 96")).toEqual(["t96"]);
+  });
+  it("gives the listed boards the same for '1 w' as '1w', and 't 1' as 't1'", () => {
+    loadEm();
+    const real = (q: string): string[] => ids(searchBoards(catalogBoards(), q));
+    expect(real("1 w")).toEqual(real("1w"));
+    expect(real("t 1")).toEqual(real("t1"));
+    expect(bestHit(searchBoards(catalogBoards(), "rak4631"), "rak4631")?.id).toBe("rak4631");
+  });
   it("does not match across two fields", () => {
     // The end of the name followed by the start of the maker.
     expect(find("t114heltec")).toEqual([]);
@@ -76,6 +89,19 @@ describe("groupByMaker", () => {
     expect(g.map((x) => x.maker)).toEqual(["B&Q Consulting", "Heltec", "LilyGo", "Seeed"]);
     expect(ids(g[1]?.items ?? [])).toEqual(["t96", "t114", "v4"]);
   });
+  it("makes one group of a maker spelled with other capitals", () => {
+    const hits = searchBoards(
+      [
+        { name: "LilyGo B", maker: "LilyGo", chip: "x" },
+        { name: "lilygo A", maker: "lilygo", chip: "x" },
+        { name: "lilygo C", maker: "lilygo", chip: "x" },
+      ],
+      "",
+    );
+    const groups = groupByMaker(hits);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.items.map((b) => shortName(b))).toEqual(["A", "B", "C"]);
+  });
   it("is empty for no hits", () => {
     expect(groupByMaker([])).toEqual([]);
   });
@@ -91,5 +117,19 @@ describe("shortName", () => {
     );
     expect(shortName({ name: "Seeeduino", maker: "Seeed" })).toBe("Seeeduino");
     expect(shortName({ name: "Seeed", maker: "Seeed" })).toBe("Seeed");
+  });
+});
+
+describe("bestHit", () => {
+  const other = { name: "Acme One", maker: "Acme", chip: "x", aliases: "zed9" };
+  const own = { name: "Beta Zed9", maker: "Beta", chip: "x" };
+
+  it("takes a board's own name before an earlier board's alias", () => {
+    expect(bestHit(searchBoards([own, other], "zed9"), "zed9")).toBe(own);
+    expect(bestHit(searchBoards([own, other], "zed 9"), "zed 9")).toBe(own);
+  });
+  it("takes the first hit when no name matches, and nothing from no hits", () => {
+    expect(bestHit([other], "zed9")).toBe(other);
+    expect(bestHit([], "zed9")).toBeNull();
   });
 });

@@ -115,6 +115,7 @@ function render(
     connected: () => true,
     hasBackup: () => false,
     demo: false,
+    releaseLoading: () => false,
     releaseTag: () => null,
     untestedAcked: () => false,
     setUntestedAck: () => undefined,
