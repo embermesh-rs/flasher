@@ -188,3 +188,26 @@ not already trust. The page's own checks (header, size, hash) only stop obvious 
   (printable ASCII, at most 40 characters, quoted). Nothing from them is ever parsed as HTML.
 - Once you pair a computer with the T-Deck, any web page you choose it for can reach the update
   service. Choose the T-Deck only on the official flasher.
+
+## The Configure page and the terminal
+
+`configure.html` sends commands to a node over Web Serial. Anyone with the node's USB cable can do the
+same, so the page is no barrier. It takes care of your secrets and of mistakes:
+
+- **What is sent.** Connecting on the Configure view only reads. Connecting on the Terminal view sends
+  nothing. A value with a line end or another control character is refused before anything is sent, so
+  it cannot start a second command. Lengths are checked in bytes, because the firmware cuts some
+  values that are too long without saying so.
+- **Passwords and keys.** They are shown as stars in the review, the terminal, its history, copied
+  text and saved logs. They are never put in the URL, `localStorage`, `sessionStorage` or the browser's
+  console. The page drops its copy after a save and when the connection ends.
+- **Passwords the node has.** To say whether a guest or read-only password is set, the page has to read
+  it. It keeps only whether there is one.
+- **The terminal's limits.** It recognises the commands and replies of EmberMesh, and private keys. It
+  cannot recognise a secret that another device prints, or one you type at another device's password
+  prompt. Look through a log before you share it. It can also hold names, positions and messages.
+- **Text from a device** is shown as text, with control characters and invisible direction marks made
+  visible. It is never read as HTML.
+- **A template** is an untrusted file. It is at most 16 KiB, every value passes the same checks as a
+  typed one, unknown keys are ignored, and loading it only fills in the form.
+- The page refuses to run in a frame, like the Bluetooth update page.

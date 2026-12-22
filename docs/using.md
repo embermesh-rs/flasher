@@ -1,7 +1,8 @@
 # Using the EmberMesh web flasher
 
 For node owners. You can install EmberMesh, back up a node, restore a backup, erase a node's data,
-and (nRF52840 boards) update the bootloader. You need desktop Chrome or Edge and a USB data cable.
+and (nRF52840 boards) update the bootloader. You can also change a node's settings and use a serial
+terminal. You need desktop Chrome or Edge and a USB data cable.
 
 Read [Before you start](#before-you-start) once. Then go to the section for what you want to do.
 
@@ -564,6 +565,66 @@ get a page that says so. It never touches a USB port.
    during the upload starts again from the beginning; nothing is installed.
 
 Add `?demo=1` to the URL (`update.html?demo=1`) for a simulated T-Deck. It cannot reach a real device.
+
+## Configure a node over USB
+
+`configure.html` ("Configure" in the header) changes the settings of a node that already runs
+EmberMesh. It has a form for two roles:
+
+- **Repeater:** name, position, owner info, region, transmit power, passwords, forwarding, adverts,
+  spam rules and LEDs.
+- **Companion:** name, time zone, region, transmit power and, on a board with WiFi, the WiFi network.
+  The phone app does the rest.
+
+A room server, sensor, observer, KISS modem or other firmware has no form here. The page says so and
+offers the terminal.
+
+1. **Connect.** Press **Connect** and choose the node. If it is not in the list, use **Show every
+   serial port**. Connecting only reads: the page asks the node for its role, board and settings, and
+   hides a setting that the node does not have.
+2. **Edit.** A changed field shows what it was. A field with a mistake says what is wrong. The page
+   does not know the highest transmit power of every board: the node refuses a value that is too high,
+   and the page then shows the limit.
+3. **Review changes.** The page lists each old and new value, says which ones need a restart, and shows
+   the exact commands, with passwords as stars. Nothing has been sent yet.
+4. **Save to the node.** The page sends the changes one by one and reads back each value that the node
+   can show. It stops at the first one that the node refuses, and lists what was saved and what was
+   not sent. What was saved stays saved.
+5. **Restart the node.** Region and WiFi changes start after a restart. The page restarts the node,
+   waits for it, and checks whether it is transmitting. If the node does not come back by itself, the
+   page asks you to choose it again.
+
+A new node does not transmit until you choose a region. Replace a repeater's default admin password
+before you put it up. The form can set or replace a guest or read-only password, but not remove one.
+
+**Templates.** On a repeater, **Save as template** saves the settings in the form as a JSON file, and
+**Load a template** fills in the form of the next repeater. Nothing is sent until you review and save.
+A template holds no passwords, name, position, owner info or transmit power, so set those on each
+node.
+
+Unsaved changes stay in the form while you use the terminal. The page warns you before you leave it.
+
+Add `?demo=1` to the URL (`configure.html?demo=1`, or `configure.html?demo=1&role=companion`) for a
+simulated node. It cannot reach a real device.
+
+## Serial terminal
+
+"Terminal" in the header (`configure.html#terminal`) shows what a serial device prints and sends what
+you type. It works with any serial device, not only EmberMesh. It shares its connection with the
+Configure page.
+
+- **Speed** is 115200 for EmberMesh and MeshCore. Another device may need another speed. Pressing
+  **Connect** here sends nothing.
+- The up and down arrows bring back earlier commands. Commands that hold a password are not kept.
+- Commands that wipe or stop the node, or show a password or key, need a second Enter.
+- Passwords and keys that you type are shown as stars. A key or password that you ask the node to show
+  appears on the screen only, until you disconnect. **Copy** and **Save log** leave it out.
+- A copy or a saved log can still hold node names, positions and messages. Look through it before you
+  share it.
+- The terminal keeps the last 2000 lines.
+
+Only one program can use a serial port at a time. Disconnect here before you use the Install page or
+another tool.
 
 ## If you closed the page in the middle of a run
 

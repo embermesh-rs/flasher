@@ -6,11 +6,13 @@ export default defineConfig({
     target: "es2022",
     outDir: "dist",
     sourcemap: false,
-    // Two pages: the flasher and "Update a T-Deck over Bluetooth" (update.html).
+    // Three pages: the flasher, "Update a T-Deck over Bluetooth" (update.html), and the settings
+    // form with the serial terminal (configure.html).
     rolldownOptions: {
       input: {
         main: resolve(import.meta.dirname, "index.html"),
         update: resolve(import.meta.dirname, "update.html"),
+        configure: resolve(import.meta.dirname, "configure.html"),
       },
     },
   },
