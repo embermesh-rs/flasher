@@ -333,12 +333,8 @@ describe("opening a backup", () => {
   });
 
   it("opens the reference fixture made by the age tool", () => {
-    const f = readFileSync(
-      new URL(
-        "../../../wt-tdeck/embermesh/em-age/tests/fixtures/age-go-logn10.age",
-        import.meta.url,
-      ),
-    );
+    // A copy of em-age/tests/fixtures/age-go-logn10.age in embermesh.
+    const f = readFileSync(new URL("./fixtures/age-go-logn10.age", import.meta.url));
     // Opens with the right passphrase (the plaintext is not a backup, so the payload check says so).
     const e = catchOf(() => openBackup(f, "EM-age fixture passphrase"));
     expect(e).toBeInstanceOf(PayloadError);
