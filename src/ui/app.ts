@@ -7,14 +7,14 @@ import { parseBackup } from "../backup/archive";
 import { hasMagic } from "../backup/envelope";
 import { catalogBoards, withRelease } from "../catalog/boards";
 import { loadRelease, type Release } from "../catalog/manifest";
-import { otafixFor } from "../catalog/policy";
+import { otafixEnabled, otafixFor } from "../catalog/policy";
 import { loadReleaseTags, shippedPolicy } from "../catalog/releases";
 import { createDriver } from "../drivers";
 import type { DeviceDriver, Identity } from "../drivers/types";
 import { isNrf } from "../ops/common";
 import { opsDeps } from "../ops/deps";
 import { espBackupReason } from "../drivers/esp-board";
-import { otafixFinishOffered, otafixResumable } from "../ops/otafix";
+import { otafixFinishOffered, otafixFinishOnDrive, otafixResumable } from "../ops/otafix";
 import { otafixVerdict } from "../ops/otafix-rules";
 import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
@@ -365,29 +365,29 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     if (info !== null && infoText !== null) {
       out.bootloader = info.version;
       // A board may have one package per bootloader Board-ID: take the one for this drive.
-      const entry = release ? otafixFor(release.manifest.files, base.id, info.boardId) : null;
+      const j = journalRead();
+      const devId = isNrf(conn.driver) ? conn.driver.deviceId : null;
+      // A stopped run can be finished even where the site offers no new update.
+      const offersUpdate = otafixEnabled(base.id);
+      const stopped = otafixResumable(j, base.id, devId);
+      const entry = release
+        ? otafixFor(release.manifest.files, base.id, info.boardId, stopped)
+        : null;
       const pin = entry?.bootloader ?? null;
       if (entry !== null && pin !== null) {
         // em-web decides (otafixCheck): E_OTAFIX_NOT_NEWER means it is already there.
         const v = otafixVerdict(base.id, infoText, pin);
         const current = !v.ok && v.current;
-        out.otafixImage = entry.path;
-        out.otafixPin = pin;
-        out.otafix = current ? "current" : "stock";
-        out.otafixBlock = v.ok || current ? null : v.why;
         // The new bootloader is in, but the update stopped before the app went back on.
-        // Evidence it stopped: no app on the node (blank, or a tool image), and no journal that
-        // names another device. A node that runs an app is never offered it.
         const fw = conn.identity.firmware;
-        const j = journalRead();
-        const devId = isNrf(conn.driver) ? conn.driver.deviceId : null;
-        const otherDevice =
-          j !== null &&
-          j.op === "otafix" &&
-          j.board === base.id &&
-          !otafixResumable(j, base.id, devId);
-        out.otafixFinish =
-          current && (fw === "blank" || fw === "wipe" || fw === "maint") && !otherDevice;
+        const finish = otafixFinishOnDrive(j, base.id, fw, current, offersUpdate, devId);
+        if (offersUpdate || finish) {
+          out.otafixImage = entry.path;
+          out.otafixPin = pin;
+          out.otafix = current ? "current" : "stock";
+          out.otafixBlock = v.ok || current ? null : v.why;
+          out.otafixFinish = finish;
+        }
       } else if (withRel.otafixPin) {
         out.otafix = "na";
         out.otafixBlock = `This release has no OTAFIX package for a bootloader with Board-ID ${info.boardId}.`;
@@ -405,7 +405,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       // Connect read no drive: the board is in its bootloader and a stopped OTAFIX run is
       // journalled for it. Finish is offered; its own identify checks the drive (the pinned
       // bootloader, no app, the same device) and refuses otherwise.
-      const entry = release ? otafixFor(release.manifest.files, base.id) : null;
+      const entry = release ? otafixFor(release.manifest.files, base.id, undefined, true) : null;
       if (entry?.bootloader !== undefined) {
         out.bootloader = "Checked when an action starts";
         out.otafixImage = entry.path;

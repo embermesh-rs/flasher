@@ -51,6 +51,9 @@ const { values: a, positionals } = parseArgs({
     role: { type: "string" }, // nRF52840 flash: role of the bench release entry (default: from the name)
     grants: { type: "string" }, // nRF52840: JSON file of Chrome port grants kept across runs
     board: { type: "string" },
+    // nRF52840: go on with a bootloader Board-ID em-web does not know (confirms that need the typed
+    // word UNKNOWN, and reads of data files). The operator vouches for the board.
+    "allow-unknown-bootloader": { type: "boolean", default: false },
     yes: { type: "string", multiple: true, default: [] },
     out: { type: "string" }, // backup: directory for the .embackup; read: dump directory
     archive: { type: "string" }, // restore: the .embackup
@@ -89,7 +92,7 @@ const op = positionals[0];
 const targets = [a.port, a.serial, a.probe].filter((x) => x !== undefined).length;
 if (!OPS.includes(op) || !a.board || targets !== 1) {
   console.error(
-    `usage: node tools/hil/run.mjs <${OPS.join("|")}> (--port <by-id path> | --serial <USB serial> | --probe <probe serial>) --board <name> [...]`,
+    `usage: node tools/hil/run.mjs <${OPS.join("|")}> (--port <by-id path> | --serial <USB serial> | --probe <probe serial>) --board <name> [--allow-unknown-bootloader] [...]`,
   );
   process.exit(2);
 }
@@ -288,6 +291,7 @@ try {
     usb: nrf54 ? serial : null,
     drive: nrf ? () => readBootDrive(a.serial, log) : null,
     stopAt: a["stop-at-instruct"],
+    allowUnknownBootloader: a["allow-unknown-bootloader"],
   }));
   const ctrl = new AbortController();
   process.on("SIGINT", () => ctrl.abort());
@@ -377,14 +381,19 @@ try {
     log(`identity: board=${id.board} device=${id.deviceId} firmware=${id.firmware} source=${id.source}`);
     for (const f of id.facts) log(`  ${f.label}: ${f.value}`);
   } else if (op === "read") {
+    const wanted = fileList("bond.bin,lfs.bin");
     if (nrf || nrf54) {
-      // read sends the maint tool with no confirm, so nobody would vouch for an unknown board.
       const { unknownBootloader } = await driver.identify(ctx);
-      if (unknownBootloader !== undefined) {
-        throw new Error(`read refused: em-web does not know the bootloader's Board-ID "${unknownBootloader}"`);
+      // A data file is read by the maint tool, sent with no confirm, so nobody would vouch for an
+      // unknown board. app.bin comes from the drive identify read: nothing is written for it.
+      const needsMaint = wanted.some((f) => f !== "app.bin");
+      if (unknownBootloader !== undefined && needsMaint && !a["allow-unknown-bootloader"]) {
+        throw new Error(
+          `read refused: em-web does not know the bootloader's Board-ID "${unknownBootloader}" (--allow-unknown-bootloader to go on)`,
+        );
       }
     }
-    const files = await driver.read(fileList("bond.bin,lfs.bin"), ctx);
+    const files = await driver.read(wanted, ctx);
     for (const [name, bytes] of files) {
       const blank = bytes.every((x) => x === 0xff);
       log(`read ${name}: ${bytes.length} bytes sha256=${sha(bytes)} allFF=${blank}`);

@@ -12,6 +12,7 @@ import { flash } from "../../src/ops/flash";
 import {
   otafixFinish,
   otafixFinishOffered,
+  otafixFinishOnDrive,
   otafixResumable,
   otafixUpdate,
   type OtafixFinishRequestNrf,
@@ -956,6 +957,40 @@ describe("nRF52 OTAFIX: safety of the update and of Finish", () => {
       expect(e.code).toBe("E_BAD_REQUEST");
     }
     expect(r.fb.touches).toBe(0);
+  });
+
+  it("a drive read offers Finish only as far as the board and the journal allow", () => {
+    const stopped = { op: "otafix", board: "rak3401-1w", step: "updater", device: "AA" } as const;
+    const early = { ...stopped, step: "backup" };
+    const on = (
+      e: Parameters<typeof otafixFinishOnDrive>[0],
+      offersUpdate: boolean,
+      o: { firmware?: string; current?: boolean; device?: string | null } = {},
+    ): boolean =>
+      otafixFinishOnDrive(
+        e,
+        "rak3401-1w",
+        o.firmware ?? "blank",
+        o.current ?? true,
+        offersUpdate,
+        o.device ?? null,
+      );
+    for (const offers of [true, false]) {
+      for (const firmware of ["blank", "wipe", "maint"]) {
+        expect(on(stopped, offers, { firmware })).toBe(true);
+      }
+      for (const firmware of ["embermesh", "foreign", "unknown"]) {
+        expect(on(stopped, offers, { firmware })).toBe(false);
+      }
+      expect(on(stopped, offers, { current: false })).toBe(false);
+      expect(on(stopped, offers, { device: "bb" })).toBe(false);
+      expect(on(early, offers)).toBe(false);
+    }
+    // Without a stopped run: only where a new update is offered too.
+    expect(on(null, true)).toBe(true);
+    expect(on(null, false)).toBe(false);
+    expect(on({ ...stopped, board: "heltec-t1" }, false)).toBe(false);
+    expect(on({ op: "flash", board: "rak3401-1w", step: "install" }, false)).toBe(false);
   });
 
   it("Connect on the bootloader port with a paused run offers Finish; the op's identify then proceeds", async () => {

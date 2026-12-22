@@ -223,6 +223,79 @@ describe("a malformed page", () => {
   });
 });
 
+describe("an ESP32-S3 whose app ports are not its usbIds", () => {
+  const jtag = { vid: 0x303a, pid: 0x1001 };
+  const other = { vid: 0x10c4, pid: 0xea60 };
+  const app = (ids: unknown): unknown => ({ ...ESP_PAGE, ports: { ...ESP_PAGE.ports, app: ids } });
+  const without: BoardInfo = { ...ESP_BOARD };
+  delete without.usbIds;
+  const BAD: [string, BoardInfo][] = [
+    ["another id", withPage(app([other]), ESP_BOARD)],
+    ["one id more", withPage(app([jtag, other]), ESP_BOARD)],
+    ["one id less", { ...ESP_BOARD, usbIds: [jtag, other] }],
+    ["any product of the vendor", withPage(app([{ vid: jtag.vid, pid: null }]), ESP_BOARD)],
+    ["no usbIds", without],
+    ["empty usbIds", { ...ESP_BOARD, usbIds: [] }],
+  ];
+  it.each(BAD)("(%s) is hidden, and only it", (_what, board) => {
+    expect(listed([board, NRF_BOARD])).toEqual([ZED]);
+    expect(boardData(ESP)).toEqual({
+      kind: "malformed",
+      why: "ports.app and usbIds are not the same ids",
+    });
+  });
+
+  it("is not one with the same ids in another order", () => {
+    const board = { ...withPage(app([other, jtag, other]), ESP_BOARD), usbIds: [jtag, other] };
+    expect(listed([board])).toEqual([ESP]);
+  });
+
+  it("is none of the ESP32-S3 boards em-web has", () => {
+    em.loadBoardData();
+    const esp = em.boards().filter((b) => b.chip === "ESP32-S3");
+    expect(esp.length).toBeGreaterThan(0);
+    for (const b of esp) expect(boardData(b.name).kind, b.name).not.toBe("malformed");
+  });
+});
+
+describe("finishing a stopped OTAFIX update", () => {
+  const entry = {
+    path: "u.zip",
+    size: 1,
+    sha256: "",
+    kind: "otafix-dfu",
+    board: ZED,
+    role: null,
+    bootloader: {
+      name: "OTAFIX",
+      version: "1",
+      boardId: "Zed",
+      softdevice: "S140",
+      upstreamUrl: "https://example.invalid/u.uf2",
+      upstreamSha256: "",
+    },
+  };
+
+  it("finds the updater of a board that is offered no new update", () => {
+    setBoardData([withPage({ ...NRF_PAGE, otafixTested: false })]);
+    expect(otafixFor([entry], ZED, "Zed")).toBeNull();
+    expect(otafixFor([entry], ZED, "Zed", true)).toBe(entry);
+    expect(otafixFor([entry], ZED, undefined, true)).toBe(entry);
+    // The Board-ID and the board still have to match.
+    expect(otafixFor([entry], ZED, "Other", true)).toBeNull();
+    expect(otafixFor([entry], "heltec-t1", "Zed", true)).toBeNull();
+  });
+
+  it("is the same with the fallback list", () => {
+    const old = { ...NRF_BOARD, name: "heltec-t114" };
+    delete old.page;
+    setBoardData([old]);
+    const f = { ...entry, board: old.name };
+    expect(otafixFor([f], old.name)).toBeNull();
+    expect(otafixFor([f], old.name, "Zed", true)).toBe(f);
+  });
+});
+
 describe("an em-web without pages", () => {
   const old = (name: string): BoardInfo => {
     const b = { ...NRF_BOARD, name };

@@ -305,7 +305,7 @@ async function otafixRequest(
   const files = release.manifest.files;
   // One package per bootloader Board-ID: take the one for the drive identify read.
   const driveId = isNrf(i.driver) ? i.driver.bootInfo?.boardId : undefined;
-  const updater = otafixFor(files, board.id, driveId);
+  const updater = otafixFor(files, board.id, driveId, board.otafixFinish === true);
   if (updater === null) {
     throw new OpError(
       "E_BAD_IMAGE",

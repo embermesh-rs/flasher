@@ -144,13 +144,17 @@ export function setOtafixEnabled(on: boolean): void {
  * The OTAFIX updater package of a board, if the manifest has one. A board can have several (one
  * per bootloader Board-ID, e.g. XIAO and XIAO Sense): with the drive's Board-ID, the one whose
  * `boardId` or `replacesBoardIds` names it; without, the first.
+ *
+ * `finishing`: for an update that stopped after the updater went on. `otafixEnabled` only decides
+ * whether a new update is offered, so it does not apply then.
  */
 export function otafixFor(
   files: readonly ManifestFile[],
   board: string,
   driveBoardId?: string,
+  finishing = false,
 ): ManifestFile | null {
-  if (!otafixEnabled(board)) return null;
+  if (!finishing && !otafixEnabled(board)) return null;
   const all = files.filter((f) => f.kind === "otafix-dfu" && f.board === board);
   if (driveBoardId === undefined) return all[0] ?? null;
   return all.find((f) => otafixAccepts(f, driveBoardId)) ?? null;

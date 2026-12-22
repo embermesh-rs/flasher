@@ -67,6 +67,43 @@ describe("a bootloader Board-ID the page does not know", () => {
     expect(r.fb.dfus).toEqual([]);
   });
 
+  it("says the data may be incomplete when a restore was cut short, maint still running", async () => {
+    const r = await rig();
+    const d = r.driver();
+    const archive = await r.backup(d);
+    r.fb.regions.get(1)?.fill(0x11, 0, 8192);
+    r.fb.regions.get(2)?.fill(0x11, 0, 8192);
+    const request = {
+      archive,
+      passphrase: PASS,
+      mode: "data-only",
+      app: "keep",
+      cloneIdentity: false,
+    } as const;
+    const stop = new AbortController();
+    const t = r.ctx(stop.signal).ctx;
+    const ctx = {
+      ...t,
+      progress: (p: Parameters<typeof t.progress>[0]) => {
+        if (p.step === "Writing bond.bin" && p.done >= 1) stop.abort();
+      },
+    };
+    await expect(restore(d, request, r.session, ctx)).rejects.toThrow("finish the restore");
+    expect(d.mode).toBe("maint");
+
+    // The same connection again, and a new one (the page was reloaded).
+    for (const again of [d, r.driver()]) {
+      r.confirms.length = 0;
+      r.bodies.length = 0;
+      r.decline = ["Restore a backup"];
+      expect(await code(restore(again, request, r.session, r.ctx().ctx))).toBe("E_CANCELLED");
+      expect(r.confirms).toEqual([{ title: "Restore a backup", typed: "UNKNOWN" }]);
+      expect(r.bodies[0]).toContain("this run has written nothing yet");
+      expect(r.bodies[0]).toContain("may be incomplete until a restore finishes");
+      expect(r.bodies[0]).not.toContain("nothing has been written");
+    }
+  });
+
   it("needs a typed word before a backup", async () => {
     const r = await rig();
     r.decline = ["Back up"];

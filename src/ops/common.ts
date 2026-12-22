@@ -157,16 +157,18 @@ export async function ask(
  * says so and needs a typed word.
  */
 export async function askFirst(
-  board: string,
+  d: DeviceDriver,
   id: Identity,
   ctx: RunCtx,
   r: { title: string; body: string },
 ): Promise<void> {
   const unknown = id.unknownBootloader;
   if (unknown === undefined) return ask(ctx, r);
+  // The driver's mode too: while maint still runs, identify answers with what it read earlier.
+  const maint = id.firmware === "maint" || (isNrf(d) && d.mode === "maint");
   await ask(ctx, {
     title: r.title,
-    body: `${r.body}\n\n${unknownBootloaderText(board, unknown)}`,
+    body: `${r.body}\n\n${unknownBootloaderText(d.board.name, unknown, maint)}`,
     typed: "UNKNOWN",
   });
 }
@@ -211,7 +213,7 @@ export async function begin(
 ): Promise<Identity> {
   const id = await identifyBoard(d, ctx);
   check(d, id);
-  await askFirst(d.board.name, id, ctx, { title, body: `${intro}\n\n${factsText(id)}` });
+  await askFirst(d, id, ctx, { title, body: `${intro}\n\n${factsText(id)}` });
   checkAbort(ctx);
   return id;
 }
