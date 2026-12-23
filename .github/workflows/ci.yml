@@ -1,12 +1,16 @@
 name: ci
+# A push to main runs this through docker.yml, so there is no push trigger here.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch: # em-web-update starts it on its bot branch (GITHUB_TOKEN PRs start nothing)
   workflow_call: # reused by docker.yml as the gate before publishing
 permissions:
   contents: read
+# Cancel superseded runs of the same pull request. Every other run (docker.yml's gate, a manual or
+# em-web-update dispatch) has a group of its own, so nothing cancels it.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 jobs:
   check:
     runs-on: ubuntu-24.04
