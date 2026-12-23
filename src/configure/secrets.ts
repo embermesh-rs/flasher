@@ -6,8 +6,9 @@
 
 export const MASK = "********";
 
-const KEYS =
-  "(?:(?:guest\\.|ro\\.|admin\\.)?password|prv\\.key|wifi\\.(?:pwd|psk)|(?:uplink\\.)?mqtt\\d*\\.password|uplink\\.wifi\\.psk|bridge\\.secret|pin)";
+/** The dot in the name of a setting, or the space that some people type for it. */
+const DOT = "(?:\\.|\\s+)";
+const KEYS = `(?:(?:(?:guest|ro|admin)${DOT})?password|prv${DOT}key|wifi${DOT}(?:pwd|psk)|(?:uplink${DOT})?mqtt\\d*${DOT}password|uplink${DOT}wifi${DOT}psk|bridge${DOT}secret|pin)`;
 /**
  * Spaces, prompt signs and a request tag (`a7|`) that may stand before a command. The firmware
  * counts the tag in bytes, so one accented letter fills it (`take_tag` in src/cli/roles.rs).
@@ -48,7 +49,8 @@ function maskWord(text: string, word: string): string {
 export function maskText(text: string, known: Iterable<string> = []): string {
   let out = text;
   for (const p of PATTERNS) out = out.replace(p, `$1${MASK}`);
-  for (const s of known) {
+  // The longest first: a shorter one inside it would leave the rest of it readable.
+  for (const s of [...known].sort((a, b) => b.length - a.length)) {
     if (s.length >= MIN_KNOWN) out = out.replaceAll(s, MASK);
     else if (s.trim() !== "") out = maskWord(out, s);
   }
@@ -59,24 +61,31 @@ const LEAD_RE = new RegExp(LEAD, "s");
 /** Words that look like the name of a secret, also when it is misspelt. */
 const LOOKS_SECRET = /pas+|pw|psk|prv|priv|secret|pin$/i;
 
+/** The first part of a setting's name, when a space was typed for the dot: `set guest password`. */
+const NAME_START = /^(?:(?:guest|ro|admin|wifi|mqtt\d*|uplink|bridge|prv)(?:\.|$))+$/i;
+
 /** What stands after a word that looks like a password setting: `set gest.pasword abc`. */
 function looseSecret(command: string): string | null {
-  const start = LEAD_RE.exec(command)?.[0].length ?? 0;
-  const words = /^(\S+)(\s*)(\S*)/.exec(command.slice(start));
-  const [, first = "", gap = "", second = ""] = words ?? [];
-  // Asking for a setting holds no secret.
-  if (/^get$/i.test(first)) return null;
-  let at = start;
-  for (const word of [first, second]) {
+  let at = LEAD_RE.exec(command)?.[0].length ?? 0;
+  let isSet = false;
+  for (let i = 0; ; i++) {
+    const [, word = "", gap = ""] = /^(\S*)(\s*)/.exec(command.slice(at)) ?? [];
+    if (word === "") return null;
+    if (i === 0) {
+      // Asking for a setting holds no secret.
+      if (/^get$/i.test(word)) return null;
+      isSet = /^set$/i.test(word);
+    }
     const found = LOOKS_SECRET.exec(word.replace(/[=:].*$/s, ""));
     if (found !== null) {
       const sign = word.search(/[=:]/);
       const rest = command.slice(at + (sign === -1 ? word.length : sign + 1)).trimStart();
       return rest === "" ? null : rest;
     }
+    // From the third word on this is a value, unless the name of the setting still goes on.
+    if (i > 0 && !(isSet && NAME_START.test(word))) return null;
     at += word.length + gap.length;
   }
-  return null;
 }
 
 /** The secret typed in a command, up to its end, or null. A misspelt command counts too. */

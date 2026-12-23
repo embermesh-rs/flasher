@@ -26,8 +26,13 @@ export class FormModel {
   #restart = new Set<FieldId>();
   /** When the last of those was saved, as `Date.now()`. */
   #restartSince = 0;
-  /** The node was new: it had no region of its own, so it was not on the air. */
-  #fresh = false;
+  /**
+   * What the node was when this page first saw it. `new`: it had no region of its own, so it was
+   * not on the air. `unknown`: it had one that waits for a restart, so it may be new or not.
+   */
+  #start: "new" | "unknown" | "on air" | null = null;
+  /** The node was seen transmitting. */
+  #heard = false;
   /** An admin password was saved in this session. The node never says whether it is the default. */
   #passSet = false;
   txMax: number | null = null;
@@ -35,7 +40,16 @@ export class FormModel {
   constructor(role: FormRole, settings: Settings) {
     this.role = role;
     this.#settings = settings;
-    this.#fresh = settings.transmit === "not configured";
+    this.#look(settings.transmit);
+  }
+
+  #look(transmit: Settings["transmit"]): void {
+    if (transmit === "not configured") this.#start = "new";
+    else if (transmit === "pending reboot") this.#start ??= "unknown";
+    else if (transmit === "open") {
+      this.#start ??= "on air";
+      this.#heard = true;
+    }
   }
 
   get transmit(): Settings["transmit"] {
@@ -53,6 +67,10 @@ export class FormModel {
   get radioWaits(): boolean {
     return this.#restart.has("radio");
   }
+  /** The node has been on the air since this page knows it. */
+  get heard(): boolean {
+    return this.#heard;
+  }
   get unread(): ReadonlySet<FieldId> {
     return this.#settings.unread;
   }
@@ -60,7 +78,7 @@ export class FormModel {
   /** Settings read again. Changes that the node has by now are no changes any more. */
   update(settings: Settings): void {
     this.#settings = settings;
-    if (settings.transmit === "not configured") this.#fresh = true;
+    this.#look(settings.transmit);
     // The node says "pending reboot" itself while its radio runs older settings than it has saved.
     if (settings.transmit === "open") this.#restart.delete("radio");
     for (const [id, v] of this.#edits) this.put(id, v);
@@ -68,6 +86,7 @@ export class FormModel {
 
   restarted(transmit: Settings["transmit"]): void {
     this.#settings.transmit = transmit;
+    this.#look(transmit);
     this.#restart.clear();
   }
 
@@ -137,24 +156,33 @@ export class FormModel {
   }
 
   /**
-   * What to know before a new repeater goes on the air. `changes`: what is about to be saved.
-   * Empty for a node that was on the air already.
+   * What to know about who can log in to a repeater that is new, or may be. `changes`: what is
+   * about to be saved. Empty for a node that was on the air already when this page first saw it.
    */
   airWarnings(changes: readonly Change[] = []): string[] {
-    if (this.role !== "repeater" || !this.#fresh) return [];
+    if (this.role !== "repeater" || this.#start === null || this.#start === "on air") return [];
     const coming = (id: FieldId): boolean => changes.some((c) => c.id === id);
     const out: string[] = [];
-    if (!this.#passSet && !coming("pass"))
+    if (!this.#passSet && !coming("pass")) {
+      const first =
+        this.#start === "new"
+          ? "No admin password was set here. A new repeater has a public default password."
+          : "This page cannot read the admin password, and none was set here since you connected, so it may still be the public default.";
       out.push(
-        "No admin password was set here. A new repeater has a public default password, and once it is on the air anyone in range can log in with it and take over.",
+        `${first} ${this.#heard ? "Anyone" : "Once the repeater is on the air, anyone"} in range can log in with the default password and take over.`,
       );
+    }
     if (this.#settings.values.get("guest") === "" && !coming("guest"))
       out.push("Guest access is open: no guest password is set, so anyone can log in as a guest.");
     return out;
   }
 
-  /** Take over what a save did. */
-  saved(changes: readonly Change[], r: Pick<SaveResult, "saved" | "unconfirmed">): void {
+  /** Take over what a save did. `at`: when the last of it was saved, as `Date.now()`. */
+  saved(
+    changes: readonly Change[],
+    r: Pick<SaveResult, "saved" | "unconfirmed">,
+    at = Date.now(),
+  ): void {
     for (const { id, value } of changes) {
       if (!r.saved.includes(id)) continue;
       const f = field(id);
@@ -164,7 +192,7 @@ export class FormModel {
       if (id === "pass") this.#passSet = true;
       if (this.waits(id)) {
         this.#restart.add(id);
-        this.#restartSince = Date.now();
+        this.#restartSince = at;
       }
     }
   }

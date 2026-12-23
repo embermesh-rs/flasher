@@ -32,6 +32,7 @@ beforeEach(() => {
 afterEach(() => {
   windowListeners.get("pagehide")?.();
   for (const f of frames) clearTimeout(f);
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -158,6 +159,142 @@ describe("unplugged during a save", () => {
   });
 });
 
+/** Let time go by at once: the page gives a silent node almost a minute. */
+async function skip(until: string | RegExp): Promise<void> {
+  for (let i = 0; i < 400; i++) {
+    if (typeof until === "string" ? text().includes(until) : until.test(text())) return;
+    await vi.advanceTimersByTimeAsync(500);
+  }
+  throw new Error(`never shown: ${String(until)} in: ${text()}`);
+}
+
+describe("the connection came back, but the settings could not be read", () => {
+  it("writes nothing to a silent node that turns out to be another one", async () => {
+    await connected();
+    vi.useFakeTimers();
+    type("lat", "10");
+    const other = new SimNode("repeater", "cd".repeat(32));
+    const silent = vi.spyOn(other, "run").mockReturnValue(null);
+    port.unplug();
+    port = plug(other);
+    await skip("The node does not answer.");
+    silent.mockRestore();
+    press("Review changes");
+    press("Save to the node");
+    await skip("This is another node than before.");
+    expect(writes(other)).toEqual([]);
+  });
+
+  it("still tells about the interrupted save later, and only once", async () => {
+    await connected();
+    vi.useFakeTimers();
+    type("name", "Hilltop");
+    type("lat", "10");
+    press("Review changes");
+    unplugAt("set lat", false);
+    press("Save to the node");
+    await skip("The save was interrupted.");
+    vi.restoreAllMocks();
+    const silent = vi.spyOn(node, "run").mockReturnValue(null);
+    port.plugIn();
+    await skip("The node does not answer.");
+    expect(text()).toContain("The save was interrupted. Saved: Name.");
+    silent.mockRestore();
+    press("Review changes");
+    press("Save to the node");
+    await skip("Saved: Name. Not saved: Latitude.");
+    expect(writes()).toEqual(["set name Hilltop"]);
+    press("Review changes");
+    press("Save to the node");
+    await skip("The node accepted every change");
+    press("Done");
+    port.unplug();
+    await skip("The connection was lost");
+    port.plugIn();
+    await skip("Connected again.");
+    expect(text()).not.toContain("interrupted");
+  });
+
+  it("does not lose the warning about a node without a key on the way to the review", async () => {
+    await connected();
+    type("lat", "10");
+    press("Review changes");
+    const run = node.run.bind(node);
+    vi.spyOn(node, "run").mockImplementation((l) =>
+      l.endsWith("get public.key") ? `${l.slice(0, 3)}??: public.key` : run(l),
+    );
+    goTo("terminal");
+    press("Open the terminal");
+    await vi.waitFor(() => {
+      enter("set name Valley");
+    });
+    await vi.waitFor(() => {
+      expect(node.prefs.get("name")).toBe("Valley");
+    });
+    goTo("configure");
+    await shows("cannot tell whether it is the same node");
+  });
+
+  it("checks the node before a save when the port failed while it was read", async () => {
+    await connected();
+    vi.useFakeTimers();
+    type("lat", "10");
+    port.unplug();
+    await skip("The connection was lost");
+    const run = node.run.bind(node);
+    const open = port.open.bind(port);
+    let slow = true;
+    vi.spyOn(node, "run").mockImplementation((l) => {
+      if (!slow || !l.endsWith("get lat")) return run(l);
+      slow = false;
+      // The browser takes long to open the port again, so the next command finds no connection.
+      vi.spyOn(port, "open").mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 5000));
+        await open();
+      });
+      port.lineError();
+      return null;
+    });
+    port.plugIn();
+    await skip("The connection to the node was lost.");
+    await vi.advanceTimersByTimeAsync(6000);
+    const other = "cd".repeat(32);
+    vi.spyOn(node, "run").mockImplementation((l) =>
+      l.endsWith("get public.key") ? `${l.slice(0, 3)}> ${other}` : run(l),
+    );
+    press("Review changes");
+    press("Save to the node");
+    await skip("This is another node than before.");
+    expect(writes()).toEqual([]);
+  });
+});
+
+describe("unplugged while the node takes a setting that waits for a restart", () => {
+  async function cutAt(role: string, id: string, value: string, command: string, boots: boolean) {
+    await connected(role, (n) => (n.configured = true));
+    type(id, value);
+    press("Review changes");
+    unplugAt(command, true);
+    press("Save to the node");
+    await shows("The save was interrupted.");
+    if (boots) node.boot();
+    port.plugIn();
+    await shows(/The save was interrupted\. Saved: (Region|Transmit)/);
+  }
+  const RADIO = ["repeater", "radio", "6", "set radio"] as const;
+  const TX = ["companion", "tx", "10", "set tx"] as const;
+
+  it.each([RADIO, TX])("a %s that started with the new %s needs no restart", async (...c) => {
+    await cutAt(...c, true);
+    expect(text()).not.toContain("The node needs a restart.");
+  });
+
+  it.each([RADIO, TX])("a %s that kept running needs one for %s", async (...c) => {
+    await cutAt(...c, false);
+    expect(text()).toContain("The node needs a restart.");
+  });
+});
+
 describe("another node comes back", () => {
   it("drops the edits, says so, and writes nothing to it", async () => {
     await connected();
@@ -232,6 +369,29 @@ describe("a new repeater", () => {
     ]);
   });
 
+  it("is not told about going on the air once it transmits", async () => {
+    await connected();
+    chooseCanada();
+    await saveAll();
+    press("Restart the node");
+    await shows("Restarted and checked.");
+    type("name", "Hilltop");
+    press("Review changes");
+    expect(text()).toContain("Who can log in to this repeater:");
+    expect(text()).toContain("No admin password was set here.");
+    expect(text()).not.toMatch(/before this repeater goes on the air|once the repeater is on/i);
+  });
+
+  it("is warned about when it waits for a restart and its password is not known", async () => {
+    await connected("repeater", (n) => {
+      n.configured = true;
+      n.prefs.set("radio", CANADA);
+    });
+    expect(text()).toContain("The node needs a restart.");
+    expect(text()).toContain("This page cannot read the admin password");
+    expect(text()).toContain("Guest access is open");
+  });
+
   it("does not warn for a repeater that was on the air already", async () => {
     await connected("repeater", (n) => (n.configured = true));
     type("name", "Hilltop");
@@ -299,6 +459,30 @@ describe("the terminal beside the form", () => {
     });
     goTo("configure");
     await shows("Valley to Hilltop");
+  });
+
+  it("has the settings read again after a command that came in the middle of a read", async () => {
+    await connected();
+    goTo("terminal");
+    const run = node.run.bind(node);
+    let sent = false;
+    // The name was read before this one.
+    vi.spyOn(node, "run").mockImplementation((l) => {
+      if (l.endsWith("get flood.max") && !sent) {
+        sent = true;
+        enter("set name Valley");
+      }
+      return run(l);
+    });
+    port.unplug();
+    await shows("The connection was lost");
+    port.plugIn();
+    await shows("Connected again.");
+    expect(element("f-name").value).toBe("Repeater");
+    goTo("configure");
+    await vi.waitFor(() => {
+      expect(element("f-name").value).toBe("Valley");
+    });
   });
 
   it("drops a command that waits for its second Enter when the connection goes", async () => {

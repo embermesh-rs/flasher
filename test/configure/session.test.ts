@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { checkBack, identify, startedAfter } from "../../src/configure/node";
-import type { SessionError } from "../../src/configure/session";
+import { SessionError } from "../../src/configure/session";
 import { SimNode, SimPort } from "../../src/configure/sim";
 import { bench, opened, type Bench } from "./helpers";
 
 let b: Bench;
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   await b.session.close();
 });
@@ -278,6 +279,22 @@ describe("identify", () => {
     });
   });
 
+  it("takes the late reply to a tagged ver, and passes over that of another command", async () => {
+    b = await opened("repeater", {}, { replyMs: 40 });
+    const run = b.node.run.bind(b.node);
+    let untagged = "";
+    vi.spyOn(b.node, "run").mockImplementation((l) => {
+      if (/^..[|]ver$/.test(l)) return null;
+      return l === "ver" ? untagged : run(l);
+    });
+    untagged = `a7|${b.node.version}`;
+    await expect(identify(b.session, 5)).resolves.toMatchObject({ kind: "node" });
+    for (untagged of ["> repeater", "a7|> Hilltop", "??: role"])
+      await expect(identify(b.session, 5)).resolves.toEqual({ kind: "silent" });
+    untagged = "v1.9.0 (Build: 1 Jan 2026)";
+    await expect(identify(b.session, 5)).resolves.toMatchObject({ kind: "foreign" });
+  });
+
   it("copes with a node that needs twice the usual time for every reply", async () => {
     b = await opened("repeater", { replyMs: 100 }, { replyMs: 50 });
     await expect(identify(b.session, 5)).resolves.toMatchObject({ kind: "node", key: b.node.key });
@@ -289,5 +306,43 @@ describe("identify", () => {
     b = await opened("repeater", {}, { replyMs: 15 });
     vi.spyOn(b.node, "run").mockReturnValue(null);
     await expect(identify(b.session, 5)).resolves.toEqual({ kind: "silent" });
+  });
+});
+
+describe("whether the node started since", () => {
+  /** A node that takes `tookMs` to say `reply`. */
+  const slow = (reply: string, tookMs: number) => ({
+    ask: async () => {
+      await vi.advanceTimersByTimeAsync(tookMs);
+      return reply;
+    },
+  });
+  const up = (s: number) => `{"battery_mv":4012,"uptime_secs":${String(s)},"errors":0}`;
+
+  it("is answered only when it is the same for the question and the answer", async () => {
+    b = bench();
+    vi.useFakeTimers({ now: 1_000_000 });
+    const ago = (s: number) => Date.now() - s * 1000;
+    await expect(startedAfter(slow(up(3), 100), ago(10))).resolves.toBe(true);
+    await expect(startedAfter(slow(up(60), 100), ago(10))).resolves.toBe(false);
+    // It ran for 12 s by the end of a wait of 8 s: that began before or after, nobody knows.
+    await expect(startedAfter(slow(up(12), 8000), ago(10))).resolves.toBeNull();
+    await expect(startedAfter(slow("not available", 1), ago(10))).resolves.toBeNull();
+  });
+
+  it("counts the time of the try that was answered", async () => {
+    b = bench();
+    vi.useFakeTimers({ now: 1_000_000 });
+    const since = Date.now() - 1000;
+    let tries = 0;
+    const s = {
+      ask: async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+        if (++tries === 1) throw new SessionError("TIMEOUT", "");
+        return up(3);
+      },
+    };
+    // It started 7 s after `since`, and 3 s after it was first asked.
+    await expect(startedAfter(s, since)).resolves.toBe(true);
   });
 });

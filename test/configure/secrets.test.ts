@@ -35,6 +35,9 @@ describe("maskText", () => {
     `set admin.password ${PW}`,
     `set pin ${PW}`,
     `unknown config: admin.password ${PW}`,
+    `unknown config: guest password ${PW}`,
+    `unknown config: wifi psk ${PW}`,
+    `set guest password ${PW}`,
     `x set pin ${PW} set guest.password ${PW}`,
     `(WPA2 key ${PW}) (WPA2 key ${PW})`,
   ])("hides the secret in %j", (line) => {
@@ -56,6 +59,14 @@ describe("maskText", () => {
     expect(maskText("-> abc, abcd", ["abc"])).toBe(`-> ${MASK}, abcd`);
   });
 
+  it("hides the longest known secret first", () => {
+    for (const known of [
+      ["river", "river2026"],
+      ["river2026", "river"],
+    ])
+      expect(maskText("-> river2026 river", known)).toBe(`-> ${MASK} ${MASK}`);
+  });
+
   it("hides what follows a misspelt command, and nothing in an ordinary one", () => {
     for (const c of [
       `set gest.pasword ${PW}`,
@@ -64,11 +75,30 @@ describe("maskText", () => {
       `password=${PW}`,
       `set wifi.pw: ${PW}`,
       `set guest.password  ${PW}`,
+      `set guest password ${PW}`,
+      `a7|set ro passwrd ${PW}`,
+      `set admin password ${PW}`,
+      `set wifi psk ${PW}`,
+      `set wifi pasword ${PW}`,
+      `set mqtt2 password ${PW}`,
+      `set uplink mqtt password ${PW}`,
+      `set uplink.wifi psk ${PW}`,
+      `set bridge secret ${PW}`,
+      `set prv key ${PW}`,
     ]) {
       expect(secretIn(c), c).toBe(PW);
       expect(maskCommand(c), c).not.toContain(PW);
     }
-    for (const c of ["get guest.password", "set name password box", "ver", "password", "ping 5"])
+    for (const c of [
+      "get guest.password",
+      "set name password box",
+      "ver",
+      "password",
+      "ping 5",
+      "set wifi ssid passnet",
+      "set guest password",
+      "log guest password box",
+    ])
       expect(secretIn(c), c).toBeNull();
   });
 
@@ -204,13 +234,57 @@ describe("Scrollback", () => {
     expect(s.rows.at(-1)?.safe).toBe(`  -> ${MASK}`);
   });
 
-  it("shows a reply to the form in full while a key is awaited", () => {
+  it("shows a reply to the form while a key is awaited, but does not copy it", () => {
     const s = new Scrollback();
     s.sent("get prv.key");
     s.line({ text: "  -> a7|> Hilltop", secret: false, asked: true });
-    expect(s.rows.at(-1)?.safe).toBe("  -> a7|> Hilltop");
+    expect(s.rows.at(-1)?.shown).toBe("  -> a7|> Hilltop");
+    expect(s.rows.at(-1)?.safe).toBe(`  -> ${MASK}`);
     s.line(line(`  -> > ${PW}`));
     expect(s.text(true)).not.toContain(PW);
+  });
+
+  it("keeps a secret reply out of a copy however late it comes, and then ends", () => {
+    let t = 0;
+    const s = new Scrollback(() => new Date(t));
+    s.sent("clock");
+    s.sent("get guest.password");
+    t = 90_000;
+    // The late reply to the command before it does not start the time.
+    s.line(line("  -> 22:34:10"));
+    t = 180_000;
+    s.setTail(`  -> > ${PW}`);
+    expect(s.tail).toBe("");
+    s.line(line(`  -> > ${PW}`));
+    expect(s.text(true)).not.toContain(PW);
+    t = 209_000;
+    s.line(line("  -> one"));
+    expect(s.rows.at(-1)?.safe).toBe(`  -> ${MASK}`);
+    t = 211_000;
+    s.line(line("  -> two"));
+    expect(s.rows.at(-1)?.safe).toBe("  -> two");
+  });
+
+  it("stops waiting for a secret reply when the connection ends", () => {
+    const s = new Scrollback();
+    s.sent("get guest.password");
+    s.forget();
+    s.line(line("  -> ordinary"));
+    expect(s.rows.at(-1)?.safe).toBe("  -> ordinary");
+  });
+
+  it("keeps a typed secret hidden until 30 seconds after the reply, however late", () => {
+    let t = 0;
+    const s = new Scrollback(() => new Date(t));
+    s.sent(`set guest.password ${PW}`);
+    t = 120_000;
+    s.line(line(`  -> Error, ${PW} is taken`));
+    t = 149_000;
+    s.line(line(`late ${PW}`));
+    expect(JSON.stringify(s.rows)).not.toContain(PW);
+    t = 151_000;
+    s.line(line(`word ${PW}`));
+    expect(s.rows.at(-1)?.safe).toBe(`word ${PW}`);
   });
 
   it("hides the form's own secrets while it sends them, and for late replies after", () => {
