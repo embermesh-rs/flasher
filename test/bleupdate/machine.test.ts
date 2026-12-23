@@ -1194,6 +1194,44 @@ describe("reconnecting: races and a kept file", () => {
     }
   });
 
+  it("a chooser that fails after the link came back does not undo it", async () => {
+    const a = new SimDevice();
+    const t = await chooserOpenThenDrop(a);
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS); // the recovery finishes
+    await tick();
+    expect(t.m.snapshot.phase).toBe("connected");
+    t.fail(new TransportError("failed", "chooser"));
+    await t.second;
+    expect(t.m.snapshot).toMatchObject({ phase: "connected", note: null });
+  });
+
+  it("picking the same T-Deck while the recovery's connect is in flight keeps the new link", async () => {
+    const a = new SimDevice({ name: "T-Deck A" });
+    const t = await chooserOpenThenDrop(a);
+    const real = a.connect.bind(a);
+    let release = (): void => undefined;
+    let stale: Awaited<ReturnType<typeof real>> | null = null;
+    vi.spyOn(a, "connect").mockImplementationOnce(async () => {
+      stale = await real();
+      await new Promise<void>((res) => {
+        release = res;
+      });
+      return stale;
+    });
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS); // the recovery's connect is pending
+    t.answer(a); // the user picks the same T-Deck
+    await t.second;
+    await tick();
+    expect(t.m.snapshot.phase).toBe("connected");
+    const fresh = a.link;
+    release(); // the stale connect settles last
+    await tick();
+    // The stale link and the new one share one GATT server: closing the stale one kills the new.
+    expect((stale as { closed?: boolean } | null)?.closed).toBe(false);
+    expect(fresh?.closed).toBe(false);
+    expect(t.m.snapshot.phase).toBe("connected");
+  });
+
   it("a drop while the file is being read leaves no file, and the late read changes nothing", async () => {
     const r = rig();
     await connect(r);
@@ -1219,7 +1257,7 @@ describe("reconnecting: races and a kept file", () => {
     expect(r.m.snapshot).toMatchObject({ phase: "connected", file: { kind: "none" } });
   });
 
-  it("a drop while the file is being checked leaves no file", async () => {
+  it("a drop while the file is being checked keeps the selection and checks it again", async () => {
     const r = rig();
     await connect(r);
     const p = r.m.chooseFile(file(1000));
@@ -1227,13 +1265,130 @@ describe("reconnecting: races and a kept file", () => {
     expect(r.m.snapshot.file.kind).toBe("checking");
     r.dev.drop();
     await tick();
+    await p; // the abandoned CHECK is settled at once, not left to time out
     await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
     await tick();
-    await vi.advanceTimersByTimeAsync(CHECK_TIMEOUT_MS); // the abandoned CHECK gives up
-    await p;
+    expect(r.m.snapshot).toMatchObject({ phase: "connected", file: { kind: "checking" } });
+    await answerCheck(r);
+    expect(r.m.snapshot.file.kind).toBe("ready");
+  });
+
+  it("a drop while the kept file is checked again on the new link still keeps it", async () => {
+    const r = rig();
+    await connect(r);
+    await checked(r);
+    r.dev.drop();
+    await tick();
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    expect(r.m.snapshot.file.kind).toBe("checking");
+    r.dev.drop(); // the new link drops during the re-check
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "connecting", reconnecting: { attempt: 2 } });
+    expect(r.m.snapshot.file.kind).not.toBe("none"); // the file input is not cleared
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    await answerCheck(r);
+    expect(r.m.snapshot).toMatchObject({ phase: "connected", file: { kind: "ready" } });
+  });
+
+  it("the selection is let go when the attempts run out", async () => {
+    const r = rig();
+    await dropWithFile(r);
+    r.dev.connectError = new TransportError("failed", "gone");
+    for (let i = 0; i < RECONNECT_ATTEMPTS; i++) {
+      await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+      await tick();
+    }
+    expect(r.m.snapshot).toMatchObject({ phase: "idle", file: { kind: "none" } });
+    r.dev.connectError = null;
+    await r.m.connectAgain();
+    await tick();
     expect(r.m.snapshot).toMatchObject({ phase: "connected", file: { kind: "none" } });
     await r.m.upload();
     expect(r.dev.ops.map((o) => o.op)).not.toContain("begin");
+  });
+
+  it("the file view stays through the reconnect: never 'none' between the drop and the re-check", async () => {
+    const r = rig();
+    await dropWithFile(r);
+    r.snaps.length = 0;
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    expect(r.snaps.length).toBeGreaterThan(0);
+    expect(r.snaps.map((x) => x.file.kind)).not.toContain("none");
+  });
+
+  it("a staged session that is reconnected keeps the file's version and hash for the owner", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.dev.push({
+      state: "await_decision",
+      mine: true,
+      custom: true,
+      session: 1,
+      acked: 1000,
+      total: 1000,
+      left: 60,
+    });
+    await tick();
+    r.dev.drop();
+    await tick();
+    expect(r.m.snapshot.phase).toBe("interrupted");
+    await r.m.reconnect();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "await_decision",
+      file: { kind: "ready", local: { sha256: SHA, version: "v1.20.0.0" } },
+    });
+    // The bytes are not kept: nothing can be uploaded from here.
+    const written = r.dev.ops.length;
+    await r.m.upload();
+    expect(r.dev.ops).toHaveLength(written);
+  });
+
+  it("'Upload again' stops at the checked file when the fresh verdict newly needs confirmation", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 20_000);
+    r.dev.drop();
+    await tick();
+    const begins = (): number => r.dev.ops.filter((o) => o.op === "begin").length;
+    const before = begins();
+    const back = r.m.reconnect();
+    await tick();
+    await answerCheck(r, { trust: 2 }); // it was signed; now not signed by this T-Deck's key
+    await back;
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "connected",
+      file: { kind: "ready", needsConfirm: true },
+    });
+    expect(begins()).toBe(before);
+  });
+
+  it("an abandoned CHECK's timeout does not take the waiter of a newer CHECK", async () => {
+    const r = rig();
+    await connect(r);
+    const p1 = r.m.chooseFile(file(1000));
+    await tick();
+    await vi.advanceTimersByTimeAsync(CHECK_GAP_MS);
+    r.dev.drop(); // CHECK 1 is out and its ten seconds are running
+    await tick();
+    await p1;
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    await answerCheck(r); // the kept file's own re-check settles
+    expect(r.m.snapshot.file.kind).toBe("ready");
+    await r.m.chooseFile(null);
+    const p2 = r.m.chooseFile(file(1000));
+    await tick();
+    await vi.advanceTimersByTimeAsync(CHECK_GAP_MS);
+    await vi.advanceTimersByTimeAsync(CHECK_TIMEOUT_MS - RECONNECT_PAUSE_MS - 2 * CHECK_GAP_MS);
+    r.dev.pushCheck({ version: "v1.20.0.0" });
+    await p2;
+    expect(r.m.snapshot.file.kind).toBe("ready");
   });
 
   async function dropWithFile(r: Rig): Promise<void> {

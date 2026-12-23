@@ -557,7 +557,8 @@ get a page that says so. It never touches a USB port.
    123456, or was paired while it did, the page tells you how to fix it (Settings, Bluetooth, PIN on the
    T-Deck, then restart it and pair again).
    If the Bluetooth link drops while you are choosing the file (some computers do this), the page opens
-   it again by itself, up to three times, and keeps a file it has already checked. If it cannot, it says
+   it again by itself, up to three times, and keeps the file you chose (it is checked again on the new
+   link). If it cannot, it says
    so and offers **Connect again**, which needs no list. A link that drops during an upload is not
    reopened by itself (see step 4).
 2. **Choose the file.** The page checks the file on your computer (it loads the same checking code as
@@ -567,7 +568,9 @@ get a page that says so. It never touches a USB port.
 3. **Upload.** Cancel is offered while the file is sent. Once the T-Deck is waiting for you, there is
    no Cancel on the page: choose Discard on the T-Deck.
 4. **Status.** After a signed, newer image the T-Deck offers Restart now or Later. A lost connection
-   during the upload starts again from the beginning; nothing is installed.
+   during the upload starts again from the beginning; nothing is installed. After **Upload again**, if the T-Deck now
+   says the file is older or needs your confirmation when it did not before, the page stops at the checked
+   file and waits for you to press Upload.
 
 Add `?demo=1` to the URL (`update.html?demo=1`) for a simulated T-Deck. It cannot reach a real device.
 

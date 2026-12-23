@@ -50,6 +50,11 @@ export interface UpdateDevice {
   /** The advertised name. Untrusted text. */
   readonly name: string;
   connect(): Promise<Link>;
+  /**
+   * Whether `other` is the same physical device (a chooser hands out a new object each time).
+   * Two links to one device share one GATT server, so closing one closes the other.
+   */
+  isSame?(other: UpdateDevice): boolean;
 }
 
 export interface Transport {
@@ -160,6 +165,10 @@ class WebDevice implements UpdateDevice {
 
   get name(): string {
     return this.device.name ?? "";
+  }
+
+  isSame(other: UpdateDevice): boolean {
+    return other instanceof WebDevice && other.device === this.device;
   }
 
   async connect(): Promise<Link> {

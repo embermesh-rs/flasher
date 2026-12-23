@@ -251,7 +251,10 @@ export class UpdateMachine {
   #connectedAt = 0;
   #stopPump = false;
 
-  #checkWaiter: ((c: CheckStatus) => void) | null = null;
+  /** The CHECK being waited for. Each owns its timer; only the owner clears it. */
+  #check: { resolve(c: CheckStatus): void; reject(e: Error): void } | null = null;
+  /** Bring-ups in progress (a superseded one is still counted until its connect settles). */
+  #bringUps = 0;
   #lastCheckAt = 0;
   #announced30 = false;
   #announced10 = false;
@@ -290,12 +293,13 @@ export class UpdateMachine {
     const transport = this.#transport;
     if (transport === null || this.#choosing || !this.#canChoose()) return;
     this.#choosing = true;
+    const epoch = this.#epoch;
     let device: UpdateDevice | null;
     try {
       device = await transport.request();
     } catch (e) {
-      // A chooser that fails while the page is reopening the link must not undo that.
-      if (this.#recovery !== null) return;
+      // A chooser that fails after the link dropped (and maybe came back) must not undo that.
+      if (epoch !== this.#epoch) return;
       const blocked = e instanceof TransportError && e.kind === "blocked";
       this.#set({ phase: "idle", note: blocked ? "blocked" : "connect_failed" });
       return;
@@ -390,8 +394,13 @@ export class UpdateMachine {
    */
   async #checkPackage(pkg: Uint8Array, info: Info, link: Link, epoch: number): Promise<void> {
     const bad = (problem: FileProblem): void => {
-      if (epoch === this.#epoch) this.#set({ file: { kind: "bad", problem } });
+      if (epoch !== this.#epoch) return;
+      this.#pkg = null;
+      this.#set({ file: { kind: "bad", problem } });
     };
+    // The selection is held from here, apart from its verdict, so a link that drops during the
+    // check does not lose it (a recovery checks it again). Every refusal below lets it go.
+    this.#pkg = pkg;
     if (this.#ready !== undefined) {
       try {
         await this.#ready();
@@ -430,11 +439,18 @@ export class UpdateMachine {
       await link.writeCtrl(encodeCheck(pkg.length));
       return answer;
     };
+    const sendOnce = async (): Promise<CheckStatus> => {
+      try {
+        return await send();
+      } catch (e) {
+        this.#abandonCheck(); // a failed write leaves no waiter behind
+        throw e;
+      }
+    };
     let verdict: CheckStatus;
     try {
-      verdict = await send();
+      verdict = await sendOnce();
     } catch (e) {
-      this.#checkWaiter = null;
       if (epoch !== this.#epoch) return;
       // A dropped link is reported by its own handler.
       if (e instanceof TransportError && e.kind === "disconnected") return;
@@ -449,6 +465,7 @@ export class UpdateMachine {
         if (epoch !== this.#epoch) return;
         const blocker = blockerFor(fresh);
         if (blocker !== null) {
+          this.#pkg = null;
           this.#set({
             ...FRESH,
             phase: "blocked",
@@ -458,9 +475,8 @@ export class UpdateMachine {
           });
           return;
         }
-        verdict = await send();
+        verdict = await sendOnce();
       } catch {
-        this.#checkWaiter = null;
         if (epoch === this.#epoch) bad("no_answer");
         return;
       }
@@ -468,6 +484,7 @@ export class UpdateMachine {
     if (epoch !== this.#epoch) return;
     const reason = reasonName(verdict.reason);
     if (reason !== null) {
+      this.#pkg = null;
       if (isBlockReason(reason))
         this.#set({ phase: "blocked", blocked: reason, file: { kind: "none" } });
       else this.#set({ file: { kind: "refused", reason } });
@@ -564,7 +581,20 @@ export class UpdateMachine {
       this.#set({ ...before, reconnectFailed: true });
       return;
     }
-    if (r.ok === true && resumeUpload) await this.upload();
+    if (r.ok === true && resumeUpload && this.#fresherVerdictIsNoWorse(before.file)) {
+      await this.upload();
+    }
+  }
+
+  /**
+   * "Upload again" starts the upload by itself only when the new CHECK says no more than the old
+   * one did. A verdict that newly says downgrade, or needs the owner's confirmation, stops at the
+   * checked file, so the person sees it and presses Upload.
+   */
+  #fresherVerdictIsNoWorse(was: FileView): boolean {
+    const now = this.#snap.file;
+    if (was.kind !== "ready" || now.kind !== "ready") return false;
+    return (!now.downgrade || was.downgrade) && (!now.needsConfirm || was.needsConfirm);
   }
 
   /** Tear down: timers, listeners and the link. */
@@ -573,7 +603,7 @@ export class UpdateMachine {
     this.#endRecovery();
     for (const t of this.#timers.values()) clearTimeout(t);
     this.#timers.clear();
-    this.#checkWaiter = null;
+    this.#abandonCheck();
     this.#dropLink();
     this.#listeners.clear();
   }
@@ -598,16 +628,46 @@ export class UpdateMachine {
     keepFile: boolean,
     reconnecting: Snapshot["reconnecting"] = null,
   ): Promise<BringUp> {
+    this.#bringUps++;
+    try {
+      return await this.#bringUpInner(device, keepFile, reconnecting);
+    } finally {
+      this.#bringUps--;
+    }
+  }
+
+  /** Whether a link to `device` would share its GATT server with the one the machine now wants. */
+  #wantsSameDevice(device: UpdateDevice): boolean {
+    const mine = this.#device;
+    if (mine === null) return false;
+    return mine === device || (mine.isSame?.(device) ?? false);
+  }
+
+  async #bringUpInner(
+    device: UpdateDevice,
+    keepFile: boolean,
+    reconnecting: Snapshot["reconnecting"],
+  ): Promise<BringUp> {
     const epoch = ++this.#epoch;
     this.#clearTimers();
+    this.#abandonCheck();
     this.#dropLink();
     this.#awaitingBegin = false;
     this.#session = null;
     const name = cleanName(device.name);
     const file = this.#snap.file;
-    const keep = keepFile && this.#pkg !== null && file.kind === "ready" ? file : null;
-    if (keep === null) this.#pkg = null;
-    this.#set({ ...FRESH, phase: "connecting", deviceName: name, reconnecting });
+    // A held selection (its bytes) is kept through the reconnect, and its view with it, so the
+    // page does not clear the file input; the verdict is asked for again below.
+    const held = keepFile && this.#pkg !== null;
+    const keptReady = held && file.kind === "ready" ? file : null;
+    if (!held) this.#pkg = null;
+    this.#set({
+      ...FRESH,
+      phase: "connecting",
+      deviceName: name,
+      reconnecting,
+      file: held ? file : { kind: "none" },
+    });
 
     let link: Link;
     try {
@@ -615,6 +675,7 @@ export class UpdateMachine {
     } catch (e) {
       if (epoch !== this.#epoch) return { ok: "stopped" };
       if (e instanceof TransportError && e.kind === "no_service") {
+        this.#pkg = null;
         this.#set({
           ...FRESH,
           phase: "wrong_device",
@@ -626,7 +687,11 @@ export class UpdateMachine {
       return { ok: false, note: "connect_failed" };
     }
     if (epoch !== this.#epoch) {
-      link.close();
+      // Two links to one physical device share one GATT server: closing the stale one would drop
+      // a newer link to the same device. Close it only when nothing newer wants this device.
+      const newerOwnsIt =
+        this.#wantsSameDevice(device) && (this.#link !== null || this.#bringUps > 1);
+      if (!newerOwnsIt) link.close();
       return { ok: "stopped" };
     }
     this.#link = link;
@@ -675,27 +740,29 @@ export class UpdateMachine {
     if (epoch !== this.#epoch) return { ok: "stopped" };
     this.#lastSession = baseline?.mine === true ? baseline.session : null;
     this.#connectedAt = Date.now();
-    this.#applyInfo(info);
+    const pkg = this.#pkg;
+    this.#applyInfo(info, held ? { kind: "reading" } : null);
     // A page that reconnects sees its own staged image and countdown.
     if (baseline?.mine === true && this.#snap.phase === "connected") {
       if (baseline.state === "await_decision" || baseline.state === "verifying") {
         this.#session = baseline.session;
         this.#total = baseline.total;
         this.#applyDecisionState(baseline);
+        // The owner compares the version and hash on the T-Deck with what this page shows: keep
+        // them for the staged session. The bytes are not kept, so no upload can start from it.
+        if (keptReady !== null) this.#set({ file: keptReady });
       }
     }
     if (this.#snap.phase !== "connected") {
       this.#pkg = null;
-    } else if (keep !== null && this.#pkg !== null) {
+    } else if (pkg !== null && held) {
       // The file was checked against the old link. Check it again against this one: the size
       // against this T-Deck's slot, the board and role from this INFO, and a fresh CHECK, so the
       // verdict and the confirm text are never from the old state.
-      const pkg = this.#pkg;
-      this.#pkg = null;
       if (pkg.length > info.slotMax) {
+        this.#pkg = null;
         this.#set({ file: { kind: "bad", problem: "too_large" } });
       } else {
-        this.#set({ file: { kind: "reading" } });
         await this.#checkPackage(pkg, info, link, epoch);
         if (epoch !== this.#epoch) return { ok: "stopped" };
       }
@@ -709,6 +776,7 @@ export class UpdateMachine {
   }
 
   #wrong(name: string, kind: WrongDeviceKind, detail: string): BringUp {
+    this.#pkg = null;
     this.#set({
       ...FRESH,
       phase: "wrong_device",
@@ -723,7 +791,7 @@ export class UpdateMachine {
     return "pair_failed";
   }
 
-  #applyInfo(info: Info, keep: Extract<FileView, { kind: "ready" }> | null = null): void {
+  #applyInfo(info: Info, keep: FileView | null = null): void {
     const reason = blockerFor(info);
     if (reason !== null) {
       this.#set({
@@ -752,7 +820,7 @@ export class UpdateMachine {
     this.#link = null;
     this.#stopPump = true;
     this.#awaitingBegin = false;
-    this.#checkWaiter = null;
+    this.#abandonCheck();
     this.#clearTimers();
     const s = this.#snap;
     switch (s.phase) {
@@ -824,8 +892,8 @@ export class UpdateMachine {
     if (device === null) return false;
     if (Date.now() - this.#connectedAt >= RECONNECT_STABLE_MS) this.#reconnectsUsed = 0;
     if (this.#reconnectsUsed >= RECONNECT_ATTEMPTS) return false;
-    // Only a file that was checked is worth keeping; its bytes are still held in `#pkg`.
-    const kept = was.file.kind === "ready" && this.#pkg !== null ? was.file : null;
+    // A held selection (its bytes are in `#pkg`) survives the drop, whatever its verdict was.
+    const kept = this.#pkg !== null ? was.file : null;
     const token = {};
     this.#endRecovery();
     this.#recovery = token;
@@ -846,7 +914,7 @@ export class UpdateMachine {
     token: object,
     device: UpdateDevice,
     deviceName: string,
-    kept: Extract<FileView, { kind: "ready" }> | null,
+    kept: FileView | null,
   ): Promise<void> {
     while (this.#recovery === token && this.#reconnectsUsed < RECONNECT_ATTEMPTS) {
       const attempt = ++this.#reconnectsUsed;
@@ -893,7 +961,7 @@ export class UpdateMachine {
       return;
     }
     if (st.kind === "check") {
-      this.#checkWaiter?.(st);
+      this.#check?.resolve(st);
       return;
     }
     this.#onState(st);
@@ -1167,16 +1235,33 @@ export class UpdateMachine {
 
   #expectCheck(ms: number): Promise<CheckStatus> {
     return new Promise<CheckStatus>((resolve, reject) => {
-      const t = setTimeout(() => {
-        this.#checkWaiter = null;
-        reject(new Error("no answer to CHECK"));
-      }, ms);
-      this.#checkWaiter = (c) => {
-        clearTimeout(t);
-        this.#checkWaiter = null;
-        resolve(c);
+      const slot = {
+        resolve: (c: CheckStatus): void => {
+          settle();
+          resolve(c);
+        },
+        reject: (e: Error): void => {
+          settle();
+          reject(e);
+        },
       };
+      // Only this CHECK's own timer and answer clear its slot; a newer CHECK's slot stays.
+      const settle = (): void => {
+        clearTimeout(t);
+        if (this.#check === slot) this.#check = null;
+      };
+      const t = setTimeout(() => {
+        slot.reject(new Error("no answer to CHECK"));
+      }, ms);
+      this.#check = slot;
     });
+  }
+
+  /** Settle the CHECK being waited for (the link it was sent on is gone, or the write failed). */
+  #abandonCheck(): void {
+    const c = this.#check;
+    this.#check = null;
+    c?.reject(new TransportError("disconnected", "the link closed during CHECK"));
   }
 
   #timer(name: string, ms: number, fn: () => void): void {
