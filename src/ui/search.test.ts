@@ -128,6 +128,11 @@ describe("bestHit", () => {
     expect(bestHit(searchBoards([own, other], "zed9"), "zed9")).toBe(own);
     expect(bestHit(searchBoards([own, other], "zed 9"), "zed 9")).toBe(own);
   });
+  it("picks the same board however the query is spaced", () => {
+    const partial = { ...other, name: "Acme Zed19" };
+    for (const q of ["zed9", "zed 9"])
+      expect(bestHit(searchBoards([own, partial], q), q)).toBe(own);
+  });
   it("takes the first hit when no name matches, and nothing from no hits", () => {
     expect(bestHit([other], "zed9")).toBe(other);
     expect(bestHit([], "zed9")).toBeNull();

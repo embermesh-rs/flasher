@@ -50,11 +50,15 @@ export function searchBoards<T extends Searchable>(
  * over for one that is listed earlier and only has the query as an alias.
  */
 export function bestHit<T extends Searchable>(hits: readonly T[], query: string): T | null {
+  const whole = flatten(query);
   const words = query.split(/\s+/).map(flatten).filter(Boolean);
-  const named = hits.find((b) => {
-    const name = flatten(b.name);
-    return name.includes(flatten(query)) || words.every((w) => name.includes(w));
-  });
+  // The whole query first, so spaces in it do not change which board is picked.
+  const named =
+    hits.find((b) => flatten(b.name).includes(whole)) ??
+    hits.find((b) => {
+      const name = flatten(b.name);
+      return words.every((w) => name.includes(w));
+    });
   return named ?? hits[0] ?? null;
 }
 
