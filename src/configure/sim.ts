@@ -325,6 +325,12 @@ export class SimPort extends EventTarget {
     this.dispatchEvent(new Event("disconnect"));
   }
 
+  /** A line error: the browser ends the stream, but the port stays and can be opened again. */
+  lineError(): void {
+    this.#out?.error(new DOMException("A break was received.", "BreakError"));
+    this.#out = null;
+  }
+
   plugIn(): void {
     this.present = true;
     this.#started = Date.now();

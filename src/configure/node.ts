@@ -74,6 +74,22 @@ async function readRole(s: Asker, tries: number, quietMs: number): Promise<RoleR
   return { role: null, answered };
 }
 
+/**
+ * Ask for the version without a tag, for a firmware that does not know tags. Any line counts as the
+ * reply then, also a late one to an earlier command: such a one is passed over and asked again.
+ */
+async function readUntaggedVersion(s: Asker): Promise<string | null> {
+  for (let i = 0; i < 2; i++) {
+    const o = { untagged: true, slowEnter: true, patience: PATIENT };
+    // The late reply to a try that had a tag still carries it.
+    const reply = (await askOrNull(s, "ver", o))?.replace(/^[0-9a-z]{2}\|/, "") ?? null;
+    if (reply === null) return null;
+    // `> value` and `??: name` answer a `get`, and an observer gives its role without the sign.
+    if (!/^(?:>|\?\?:)/.test(reply) && parseRole(reply) === null) return reply;
+  }
+  return null;
+}
+
 /** Find out what is at the other end. Only reads. */
 export async function identify(s: Asker, quietMs = QUIET_MS): Promise<Found> {
   const { role, answered } = await readRole(s, 3, quietMs);
@@ -81,8 +97,7 @@ export async function identify(s: Asker, quietMs = QUIET_MS): Promise<Found> {
   // Once without a tag too, for a firmware that does not know tags. A port that said nothing so
   // far is asked only once more.
   const reply = answered
-    ? ((await askTwice(s, "ver")) ??
-      (await askOrNull(s, "ver", { untagged: true, slowEnter: true, patience: PATIENT })))
+    ? ((await askTwice(s, "ver")) ?? (await readUntaggedVersion(s)))
     : await askOrNull(s, "ver");
   // Silence says nothing about which firmware it is.
   if (reply === null) return { kind: "silent" };
@@ -102,13 +117,24 @@ async function readKey(s: Asker): Promise<string> {
 
 /**
  * Whether the node started after `since` (as `Date.now()`), by its own count of seconds. Null when
- * it does not say. A port that went away and came back is no proof: behind a USB bridge, or with a
+ * it does not say, or when it answered so slowly that both are possible: it read its clock at some
+ * moment between the question and the answer. A port that went away and came back is no proof: behind a USB bridge, or with a
  * battery, the node may have kept running.
  */
 export async function startedAfter(s: Asker, since: number): Promise<boolean | null> {
-  const asked = Date.now();
-  const m = /"uptime_secs":(\d{1,10})\b/.exec((await askTwice(s, "stats-core")) ?? "");
-  return m === null ? null : Number(m[1]) < (asked - since) / 1000;
+  for (const patience of [1, PATIENT]) {
+    const asked = Date.now();
+    const reply = await askOrNull(s, "stats-core", { patience });
+    if (reply === null) continue;
+    const answered = Date.now();
+    const m = /"uptime_secs":(\d{1,10})\b/.exec(reply);
+    if (m === null) return null;
+    const upMs = Number(m[1]) * 1000;
+    const byAsked = upMs < asked - since;
+    const byAnswered = upMs < answered - since;
+    return byAsked === byAnswered ? byAsked : null;
+  }
+  return null;
 }
 
 export async function readTransmit(s: Asker): Promise<Transmit> {
@@ -229,6 +255,34 @@ export async function save(
     progress(out.saved);
   }
   return out;
+}
+
+/** A save that the connection did not survive. */
+export interface CutSave {
+  /** The node confirmed these. */
+  saved: FieldId[];
+  /**
+   * On its way when the connection was lost: the node may have it or not. The value is null for a
+   * password, which is not kept.
+   */
+  doubt: { id: FieldId; value: string | null } | null;
+  unsent: FieldId[];
+  /** When the one in doubt was sent, as `Date.now()`. */
+  at: number;
+}
+
+/** What to remember of a save of `changes` that was cut off after `saved`. */
+export function cutOff(changes: readonly Change[], saved: readonly FieldId[], at: number): CutSave {
+  const next = changes[saved.length];
+  return {
+    saved: [...saved],
+    doubt:
+      next === undefined
+        ? null
+        : { id: next.id, value: field(next.id).secret === true ? null : next.value },
+    unsent: changes.slice(saved.length + 1).map((c) => c.id),
+    at,
+  };
 }
 
 /** The commands of a save as the person sees them, without the values of secrets. */

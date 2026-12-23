@@ -3,6 +3,7 @@ import { fieldsOf, type FieldId } from "../../src/configure/fields";
 import { FormModel } from "../../src/configure/model";
 import {
   commandsShown,
+  cutOff,
   readSettings,
   save,
   txMaxFrom,
@@ -164,6 +165,23 @@ describe("saving", () => {
     expect(saved).toEqual(["name"]);
   });
 
+  it("remembers an interrupted save without the value of a password", () => {
+    const changes: Change[] = [
+      { id: "name", value: "Hilltop" },
+      { id: "guest", value: "marshmallow" },
+      { id: "pass", value: "campfire42" },
+    ];
+    const cut = cutOff(changes, ["name"], 5);
+    expect(cut).toEqual({
+      saved: ["name"],
+      doubt: { id: "guest", value: null },
+      unsent: ["pass"],
+      at: 5,
+    });
+    expect(cutOff(changes, [], 5).doubt).toEqual({ id: "name", value: "Hilltop" });
+    expect(cutOff(changes, ["name", "guest", "pass"], 5).doubt).toBeNull();
+  });
+
   it("shows the commands without secrets", () => {
     expect(
       commandsShown(
@@ -231,6 +249,31 @@ describe("the form's contents", () => {
     expect(m.airWarnings(m.changes())).toEqual([]);
     m.saved(m.changes(), { saved: ["pass", "guest", "radio"], unconfirmed: [] });
     expect(m.airWarnings()).toEqual([]);
+  });
+
+  it("words the warnings by whether the node was heard on the air", async () => {
+    const m = await model();
+    expect(m.airWarnings()[0]).toMatch(/Once the repeater is on the air/);
+    m.restarted("open");
+    expect(m.heard).toBe(true);
+    expect(m.airWarnings()).toHaveLength(2);
+    expect(m.airWarnings().join(" ")).not.toMatch(/on the air/);
+    expect(m.airWarnings()[0]).toMatch(/Anyone in range can log in/);
+  });
+
+  it("warns when a node waits for its restart, as the password cannot be read", async () => {
+    b = await opened();
+    const read = await readSettings(b.session, "repeater");
+    const m = new FormModel("repeater", { ...read, transmit: "pending reboot" });
+    expect(m.airWarnings()).toHaveLength(2);
+    expect(m.airWarnings()[0]).toMatch(/^This page cannot read the admin password/);
+    m.put("pass", "campfire42");
+    m.saved(m.changes(), { saved: ["pass"], unconfirmed: [] });
+    expect(m.airWarnings()).toHaveLength(1);
+    // One that was heard before it was changed here is not a new one.
+    const old = new FormModel("repeater", { ...read, transmit: "open" });
+    old.update({ ...read, transmit: "pending reboot" });
+    expect(old.airWarnings()).toEqual([]);
   });
 
   it("says which settings of a template this node lacks", async () => {

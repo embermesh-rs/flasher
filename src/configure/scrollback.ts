@@ -5,7 +5,10 @@ import type { DeviceLine } from "./session";
 
 export const MAX_ROWS = 2000;
 
-/** How long a typed secret, or the wish to see one, is remembered for the lines that follow. */
+/**
+ * How long a typed secret, or the wish to see one, is remembered after the reply to its command.
+ * Until that reply it is remembered without end, as a reply can come very late.
+ */
 const WINDOW_MS = 30_000;
 
 export interface Row {
@@ -27,10 +30,16 @@ interface Pending {
   echoed: boolean;
 }
 
-/** A secret that is hidden wherever it turns up. */
-interface Known {
-  readonly text: string;
+/** Something to remember until a while after the reply to its command. */
+interface Span {
   until: number;
+  /** The commands before it that had no reply yet: the next replies can be theirs. */
+  ahead: number;
+}
+
+/** A secret that is hidden wherever it turns up. */
+interface Known extends Span {
+  readonly text: string;
 }
 
 function clock(d: Date): string {
@@ -49,7 +58,8 @@ export class Scrollback {
   #pending: Pending[] = [];
   /** Each with its own end: a command sent later does not shorten it. */
   #known: Known[] = [];
-  #revealUntil = 0;
+  /** While one of these lasts, a reply can be the secret that the person asked to see. */
+  #reveals: Span[] = [];
   #epoch = 0;
   onChange: () => void = () => undefined;
 
@@ -71,12 +81,13 @@ export class Scrollback {
 
   /** A command from the terminal is being written to the device now. */
   sent(command: string): void {
-    const until = this.#now().getTime() + WINDOW_MS;
+    const until = this.#expire() + WINDOW_MS;
+    const span = (): Span => ({ until: Number.POSITIVE_INFINITY, ahead: this.#pending.length });
     const secret = secretIn(command);
-    if (secret !== null) this.#known.push({ text: secret, until });
+    if (secret !== null) this.#known.push({ text: secret, ...span() });
     // Replies can come late and out of step, so every reply counts as the secret one until the
     // time is up.
-    if (weightOf(command)?.reveals === true) this.#revealUntil = until;
+    if (weightOf(command)?.reveals === true) this.#reveals.push(span());
     const masked = maskCommand(command);
     if (command !== "") this.#pending.push({ masked, until, echoed: false });
     this.#add("sent", visible(masked));
@@ -87,9 +98,10 @@ export class Scrollback {
    * ends that, after a while in which a late reply can still come.
    */
   hold(secrets: readonly string[]): () => void {
+    // The replies to what was typed here do not end it: the function below does.
     const held = secrets
       .filter((s) => s !== "")
-      .map((text): Known => ({ text, until: Number.POSITIVE_INFINITY }));
+      .map((text): Known => ({ text, until: Number.POSITIVE_INFINITY, ahead: Infinity }));
     this.#known.push(...held);
     return () => {
       const until = this.#now().getTime() + WINDOW_MS;
@@ -103,6 +115,7 @@ export class Scrollback {
     this.#rawTail = "";
     const now = this.#expire();
     const masked = this.#mask(l.text);
+    const revealed = this.#reveals.length > 0;
     const own = l.asked !== true;
     const echo = this.#pending.find((p) => !p.echoed);
     if (own && echo !== undefined && masked === echo.masked) {
@@ -117,8 +130,11 @@ export class Scrollback {
       return this.#add("in", hide ? MASK : visible(masked));
     }
     // A reply to the form's own command says nothing about what was typed here.
-    if (own) this.#pending.shift();
-    const revealed = own && now < this.#revealUntil;
+    if (own) {
+      this.#pending.shift();
+      this.#replied(now);
+    }
+    // In a copy that holds for the form's replies too: a tag is no proof of what is in a line.
     if (!l.secret && !revealed) return this.#add("in", visible(masked));
     const hidden = visible(this.#mask(reply[1] ?? "") + MASK);
     return this.#add("in", l.secret ? hidden : visible(l.text), hidden);
@@ -127,12 +143,12 @@ export class Scrollback {
   setTail(text: string): void {
     if (text === this.#rawTail) return;
     this.#rawTail = text;
-    const now = this.#expire();
+    this.#expire();
     const masked = this.#mask(text);
     const echo = this.#pending.find((p) => !p.echoed);
     // The echo as it comes in, and a reply that is a secret, wait until the line is whole.
     const wait =
-      (now < this.#revealUntil && text.includes("->")) ||
+      (this.#reveals.length > 0 && text.includes("->")) ||
       (echo !== undefined &&
         text !== "" &&
         (echo.masked.startsWith(masked) || this.#known.length > 0));
@@ -158,7 +174,7 @@ export class Scrollback {
   forget(): void {
     this.#pending = [];
     this.#known = [];
-    this.#revealUntil = 0;
+    this.#reveals = [];
     this.#tail = "";
     this.#rawTail = "";
     for (const r of this.#rows) r.shown = r.safe;
@@ -173,11 +189,19 @@ export class Scrollback {
       .join("");
   }
 
+  /** A reply to a command from the terminal came: what waited for it lasts only a while more. */
+  #replied(now: number): void {
+    for (const s of [...this.#known, ...this.#reveals]) {
+      if (s.ahead > 0) s.ahead--;
+      else if (s.until === Number.POSITIVE_INFINITY) s.until = now + WINDOW_MS;
+    }
+  }
+
   /** Drop what is over. Gives the time. */
   #expire(): number {
     const now = this.#now().getTime();
-    if (this.#known.some((k) => k.until < now))
-      this.#known = this.#known.filter((k) => k.until >= now);
+    this.#known = this.#known.filter((k) => k.until >= now);
+    this.#reveals = this.#reveals.filter((s) => s.until >= now);
     while (this.#pending[0] !== undefined && this.#pending[0].until < now) this.#pending.shift();
     return now;
   }
