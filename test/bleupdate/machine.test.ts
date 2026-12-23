@@ -14,7 +14,14 @@ import {
   type FileLike,
   type Snapshot,
 } from "../../src/bleupdate/machine";
-import { F, SimDevice, simTransport, type SimInfo, type SimOptions } from "../../src/bleupdate/sim";
+import {
+  F,
+  SimDevice,
+  checkFrame,
+  simTransport,
+  type SimInfo,
+  type SimOptions,
+} from "../../src/bleupdate/sim";
 import { TransportError } from "../../src/bleupdate/transport";
 import type { InspectOta } from "../../src/wasm/ota-inspect";
 
@@ -1346,6 +1353,118 @@ describe("reconnecting: races and a kept file", () => {
     const written = r.dev.ops.length;
     await r.m.upload();
     expect(r.dev.ops).toHaveLength(written);
+  });
+
+  it("a staged image of another length shows no file data", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000);
+    r.dev.drop();
+    await tick();
+    r.dev.push({
+      state: "await_decision",
+      mine: true,
+      custom: true,
+      session: 1,
+      acked: 900,
+      total: 900, // not the file this page checked (1000 bytes)
+      left: 60,
+    });
+    await r.m.reconnect();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "await_decision", file: { kind: "none" } });
+  });
+
+  it("a staged session found after a drop with no checked file shows none, not 'reading'", async () => {
+    const r = rig();
+    await connect(r);
+    const p = r.m.chooseFile(file(1000));
+    await tick();
+    expect(r.m.snapshot.file.kind).toBe("checking");
+    r.dev.push({ state: "await_decision", mine: true, session: 3, acked: 1000, total: 1000 });
+    r.dev.drop();
+    await tick();
+    await p;
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "await_decision", file: { kind: "none" } });
+  });
+
+  it("a stale link kept open for a newer bring-up is closed when that one fails", async () => {
+    const a = new SimDevice({ name: "T-Deck A" });
+    const t = await chooserOpenThenDrop(a);
+    const real = a.connect.bind(a);
+    const releases: (() => void)[] = [];
+    const rejects: ((e: Error) => void)[] = [];
+    let stale: Awaited<ReturnType<typeof real>> | null = null;
+    let calls = 0;
+    vi.spyOn(a, "connect").mockImplementation(async () => {
+      if (++calls === 1) {
+        stale = await real();
+        await new Promise<void>((res) => releases.push(res));
+        return stale;
+      }
+      return new Promise((_, rej) => rejects.push(rej));
+    });
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS); // the recovery's connect is pending
+    t.answer(a); // the same T-Deck again: its connect is pending too
+    await tick();
+    releases[0]?.(); // the stale one settles first, while the newer still runs
+    await tick();
+    expect((stale as { closed?: boolean } | null)?.closed).toBe(false);
+    rejects[0]?.(new TransportError("failed", "gone")); // the newer bring-up fails
+    await t.second;
+    await tick();
+    expect((stale as { closed?: boolean } | null)?.closed).toBe(true);
+  });
+
+  it("dispose closes a stale link that was kept open", async () => {
+    const a = new SimDevice({ name: "T-Deck A" });
+    const t = await chooserOpenThenDrop(a);
+    const real = a.connect.bind(a);
+    const releases: (() => void)[] = [];
+    let stale: Awaited<ReturnType<typeof real>> | null = null;
+    let calls = 0;
+    vi.spyOn(a, "connect").mockImplementation(async () => {
+      if (++calls === 1) {
+        stale = await real();
+        await new Promise<void>((res) => releases.push(res));
+        return stale;
+      }
+      return new Promise(() => undefined);
+    });
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    t.answer(a);
+    await tick();
+    releases[0]?.();
+    await tick();
+    expect((stale as { closed?: boolean } | null)?.closed).toBe(false);
+    t.m.dispose();
+    expect((stale as { closed?: boolean } | null)?.closed).toBe(true);
+  });
+
+  it("a late reply to a timed-out CHECK cannot answer the next file's CHECK", async () => {
+    const r = rig();
+    await connect(r);
+    const first = r.m.chooseFile(file(1000));
+    await tick();
+    await vi.advanceTimersByTimeAsync(CHECK_GAP_MS);
+    const old = r.dev.link;
+    await vi.advanceTimersByTimeAsync(CHECK_TIMEOUT_MS);
+    await first;
+    expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "no_answer" });
+    const second = r.m.chooseFile(file(1000)); // a fresh link is opened for it
+    await tick();
+    await vi.advanceTimersByTimeAsync(CHECK_GAP_MS);
+    await tick();
+    expect(r.dev.connects).toBe(2);
+    // The first file's reply arrives late, on the old link, with the same version.
+    old?.notify(checkFrame({ version: "v1.20.0.0", trust: 2 }));
+    await tick();
+    expect(r.m.snapshot.file.kind).toBe("checking");
+    r.dev.pushCheck({ version: "v1.20.0.0", trust: 0 });
+    await second;
+    expect(r.m.snapshot.file).toMatchObject({ kind: "ready", verdict: { trust: "signed" } });
   });
 
   it("'Upload again' stops at the checked file when the fresh verdict newly needs confirmation", async () => {

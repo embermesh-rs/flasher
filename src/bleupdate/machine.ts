@@ -253,6 +253,10 @@ export class UpdateMachine {
 
   /** The CHECK being waited for. Each owns its timer; only the owner clears it. */
   #check: { resolve(c: CheckStatus): void; reject(e: Error): void } | null = null;
+  /** Links left open because a newer bring-up shares their device; closed when none holds it. */
+  #orphans: Link[] = [];
+  /** A CHECK timed out on this link: a late reply could be taken for the next file's answer. */
+  #checkTimedOut = false;
   /** Bring-ups in progress (a superseded one is still counted until its connect settles). */
   #bringUps = 0;
   #lastCheckAt = 0;
@@ -353,11 +357,22 @@ export class UpdateMachine {
 
   /** The user picked a file (or cleared the choice with null). */
   async chooseFile(file: FileLike | null): Promise<void> {
-    const info = this.#snap.info;
-    const link = this.#link;
-    if (this.#snap.phase !== "connected" || info === null || link === null) return;
+    if (this.#snap.phase !== "connected" || this.#snap.info === null || this.#link === null) return;
     const busy = this.#snap.file.kind;
     if (busy === "reading" || busy === "checking") return;
+    const device = this.#device;
+    if (file !== null && this.#checkTimedOut && device !== null) {
+      // The T-Deck never answered the last CHECK on this link, and a CHECK has no number: its
+      // late reply could be taken for the answer to this file's. Use a fresh link.
+      const r = await this.#bringUp(device, false);
+      if (r.ok === false) this.#set({ phase: "idle", note: r.note, canConnectAgain: true });
+      if (r.ok !== true) return;
+    }
+    // Read through a method: the bring-up above changed all of this, which TypeScript cannot see.
+    const now = this.#current();
+    const info = now.info;
+    const link = this.#linkNow();
+    if (now.phase !== "connected" || info === null || link === null) return;
     this.#pkg = null;
     if (file === null) {
       this.#set({ file: { kind: "none" } });
@@ -455,6 +470,7 @@ export class UpdateMachine {
       // A dropped link is reported by its own handler.
       if (e instanceof TransportError && e.kind === "disconnected") return;
       if (!(e instanceof TransportError)) {
+        this.#checkTimedOut = true;
         bad("no_answer");
         return;
       }
@@ -477,6 +493,7 @@ export class UpdateMachine {
         }
         verdict = await sendOnce();
       } catch {
+        this.#checkTimedOut = true;
         if (epoch === this.#epoch) bad("no_answer");
         return;
       }
@@ -604,7 +621,7 @@ export class UpdateMachine {
     for (const t of this.#timers.values()) clearTimeout(t);
     this.#timers.clear();
     this.#abandonCheck();
-    this.#dropLink();
+    this.#dropLink(); // closes the stale links left open as well
     this.#listeners.clear();
   }
 
@@ -633,6 +650,8 @@ export class UpdateMachine {
       return await this.#bringUpInner(device, keepFile, reconnecting);
     } finally {
       this.#bringUps--;
+      // The newer bring-up that was to own a stale link has ended without a link.
+      if (this.#bringUps === 0 && this.#link === null) this.#closeOrphans();
     }
   }
 
@@ -649,6 +668,7 @@ export class UpdateMachine {
     reconnecting: Snapshot["reconnecting"],
   ): Promise<BringUp> {
     const epoch = ++this.#epoch;
+    this.#checkTimedOut = false;
     this.#clearTimers();
     this.#abandonCheck();
     this.#dropLink();
@@ -691,7 +711,8 @@ export class UpdateMachine {
       // a newer link to the same device. Close it only when nothing newer wants this device.
       const newerOwnsIt =
         this.#wantsSameDevice(device) && (this.#link !== null || this.#bringUps > 1);
-      if (!newerOwnsIt) link.close();
+      if (newerOwnsIt) this.#orphans.push(link);
+      else link.close();
       return { ok: "stopped" };
     }
     this.#link = link;
@@ -750,7 +771,12 @@ export class UpdateMachine {
         this.#applyDecisionState(baseline);
         // The owner compares the version and hash on the T-Deck with what this page shows: keep
         // them for the staged session. The bytes are not kept, so no upload can start from it.
-        if (keptReady !== null) this.#set({ file: keptReady });
+        // Only for the image the T-Deck says it holds (its length is the file's size); anything
+        // else, or a file that had no verdict, shows no file data.
+        this.#set({
+          file:
+            keptReady !== null && baseline.total === keptReady.size ? keptReady : { kind: "none" },
+        });
       }
     }
     if (this.#snap.phase !== "connected") {
@@ -768,6 +794,14 @@ export class UpdateMachine {
       }
     }
     return { ok: true };
+  }
+
+  #current(): Snapshot {
+    return this.#snap;
+  }
+
+  #linkNow(): Link | null {
+    return this.#link;
   }
 
   /** Read through a method: TypeScript cannot see that STATUS handlers flip this during an await. */
@@ -1290,6 +1324,13 @@ export class UpdateMachine {
     const link = this.#link;
     this.#link = null;
     link?.close();
+    this.#closeOrphans();
+  }
+
+  #closeOrphans(): void {
+    const stale = this.#orphans;
+    this.#orphans = [];
+    for (const l of stale) l.close();
   }
 
   #set(patch: Partial<Snapshot>): void {
