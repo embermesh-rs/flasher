@@ -1467,6 +1467,25 @@ a:focus-visible {
 .cfg h1 {
   font-size: 26px;
 }
+/* A node's name can be one long word. */
+.cfg h1,
+.cfg h2,
+.cfg .board-state,
+.term-head p {
+  overflow-wrap: anywhere;
+}
+.cfg .board-id,
+.term-head .grow {
+  min-width: 0;
+}
+/* Text from a device: its letters must not reorder the text around it. */
+.from-node {
+  unicode-bidi: isolate;
+}
+/* Room for the bar that sticks to the bottom, so it never covers what has the focus. */
+html:has(.cfg-bar) {
+  scroll-padding-block: 20px 11rem;
+}
 .cfg h1:focus,
 .cfg h2:focus {
   outline: none;
@@ -1660,8 +1679,6 @@ a:focus-visible {
   background: var(--bg);
   border: 1px solid var(--mute);
   border-radius: 9px;
-  /* Room for the bar that sticks to the bottom of the window. */
-  scroll-margin-block: 20px 150px;
 }
 .cfg-field input:disabled,
 .cfg-field select:disabled {
@@ -1921,6 +1938,15 @@ a:focus-visible {
 .term-foot .btn.mono {
   font-size: 14px;
   color: var(--vio2);
+}
+/* In a low window the bar would take most of the room. */
+@media (max-height: 480px) {
+  .cfg-bar {
+    position: static;
+  }
+  html:has(.cfg-bar) {
+    scroll-padding-block: 20px;
+  }
 }
 @media (max-width: 480px) {
   .term-out {

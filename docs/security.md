@@ -198,16 +198,30 @@ same, so the page is no barrier. It takes care of your secrets and of mistakes:
   nothing. A value with a line end or another control character is refused before anything is sent, so
   it cannot start a second command. Lengths are checked in bytes, because the firmware cuts some
   values that are too long without saying so.
-- **Passwords and keys.** They are shown as stars in the review, the terminal, its history, copied
-  text and saved logs. They are never put in the URL, `localStorage`, `sessionStorage` or the browser's
-  console. The page drops its copy after a save and when the connection ends.
+- **Passwords and keys.** They are shown as stars in the review, the terminal, copied text and saved
+  logs, and are left out of the terminal's history. This also covers misspelt commands that look like
+  they set a password. A key or password that you ask the node to show is on the screen only: for 30
+  seconds after that command, every reply is left out of copied text and saved logs. The passwords the
+  form sends are hidden wherever they turn up during the save and for 30 seconds after it. None of them
+  is ever put in the URL, `localStorage`, `sessionStorage` or the browser's console. The page drops its
+  copy after a save and when the connection ends, so after an interrupted save you type them again.
+- **A new repeater** has a public default admin password. The page sends passwords before the region,
+  and warns in the review and before the restart when none was set, or when guest access is open. It
+  does not stop you.
+- **Which node it is.** After the connection was lost, the page compares the node's public key. Another
+  node never gets the changes that were meant for the first one. When a node gives no key, the page
+  says that it cannot tell. A terminal command that waits for a second Enter is dropped when the
+  connection ends.
+- **The app link over WiFi** of a companion has no authentication. The form says so.
 - **Passwords the node has.** To say whether a guest or read-only password is set, the page has to read
   it. It keeps only whether there is one.
-- **The terminal's limits.** It recognises the commands and replies of EmberMesh, and private keys. It
-  cannot recognise a secret that another device prints, or one you type at another device's password
-  prompt. Look through a log before you share it. It can also hold names, positions and messages.
-- **Text from a device** is shown as text, with control characters and invisible direction marks made
-  visible. It is never read as HTML.
+- **The terminal's limits.** It recognises the commands and replies of EmberMesh, and private keys, by
+  their words. It cannot recognise a secret that another device prints, or one you type at another
+  device's password prompt. Look through a log before you share it. It can also hold names, positions
+  and messages.
+- **Text from a device** is shown as text, in the form too. Terminal colours are left out, other control
+  characters and invisible direction marks are made visible, and right-to-left text cannot reorder the
+  words around it. It is never read as HTML.
 - **A template** is an untrusted file. It is at most 16 KiB, every value passes the same checks as a
   typed one, unknown keys are ignored, and loading it only fills in the form.
 - The page refuses to run in a frame, like the Bluetooth update page.

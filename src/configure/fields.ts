@@ -3,7 +3,7 @@
 // Every command, range and reply was taken from the firmware (embermesh src/cli/common.rs and
 // src/cli/roles.rs). The node's own refusal always has the last word: a check here only saves a
 // round trip.
-import { byteLength, lineProblem } from "./lines";
+import { byteLength, lineProblem, visible } from "./lines";
 
 export type FormRole = "repeater" | "companion";
 
@@ -43,7 +43,8 @@ export interface Field {
   accepted(reply: string, value: string): boolean;
   options?: readonly (readonly [value: string, text: string])[];
   secret?: boolean;
-  restart?: boolean;
+  /** The roles that only use a new value after a restart. */
+  restart?: readonly FormRole[];
   /** Not kept in a template: personal, or tied to one board. */
   local?: boolean;
   /** Takes the whole row. */
@@ -97,7 +98,13 @@ const trim = (s: string): string => s.trim();
 const same = (s: string): string => s;
 
 function number(text: string): number | null {
-  return /^-?\d{1,6}(?:\.\d{1,12})?$/.test(text) ? Number(text) : null;
+  return /^-?\d{1,6}(?:\.\d+)?$/.test(text) ? Number(text) : null;
+}
+
+/** Degrees as the node keeps and prints them: 6 decimals, about 10 cm. */
+function degreesText(text: string): string {
+  const n = number(text.trim());
+  return n === null ? text.trim() : String(Number(n.toFixed(6)) + 0);
 }
 
 /** A number without the zeros a reply pads it with: `39.739200` is 39.7392. */
@@ -143,18 +150,29 @@ const BANDWIDTHS = [
   7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 203, 250, 406, 500, 812, 1000,
 ] as const;
 
-/** `910.525,62.5,7,5` in the form the node prints it, or null when it is not four numbers. */
+/**
+ * More decimals in a frequency than the node shows (`radio_get` in common.rs prints 3). It would
+ * transmit on a slightly different frequency than the one this page can read back.
+ */
+function tooFine(radio: string): boolean {
+  const decimals = /^\s*\d{1,4}\.(\d+)\s*,/.exec(radio)?.[1] ?? "";
+  return /[1-9]/.test(decimals.slice(3));
+}
+
+/** `910.525,62.5,7,5` in the form the node prints it, or null when it is not four such numbers. */
 export function cleanRadio(text: string): string | null {
   const m =
-    /^\s*(\d{1,4}(?:\.\d{1,6})?)\s*,\s*(\d{1,4}(?:\.\d{1,3})?)\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*$/.exec(
+    /^\s*(\d{1,4}(?:\.\d+)?)\s*,\s*(\d{1,4}(?:\.\d{1,3})?)\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*$/.exec(
       text,
     );
-  if (m === null) return null;
+  if (m === null || tooFine(text)) return null;
   return `${Number(m[1]).toFixed(3)},${String(Number(m[2]))},${String(Number(m[3]))},${String(Number(m[4]))}`;
 }
 
 function checkRadio(v: string): string {
   if (v === "") return "Choose a region, or fill in the settings.";
+  if (tooFine(v))
+    return "The frequency can have at most 3 decimals, because the node shows no more.";
   const radio = cleanRadio(v);
   if (radio === null) return "Four values with commas, for example 910.525,62.5,7,5.";
   const [f = 0, bw = 0, sf = 0, cr = 0] = radio.split(",").map(Number);
@@ -222,8 +240,8 @@ const list: readonly Field[] = [
     note: "Degrees, for example 39.7392",
     roles: REPEATER,
     local: true,
-    parse: (r) => value(r) && plainNumber(value(r) ?? ""),
-    clean: plainNumber,
+    parse: (r) => value(r) && degreesText(value(r) ?? ""),
+    clean: degreesText,
     check: degrees(90),
   }),
   setting("lon", {
@@ -232,8 +250,8 @@ const list: readonly Field[] = [
     note: "Degrees, for example -104.9903",
     roles: REPEATER,
     local: true,
-    parse: (r) => value(r) && plainNumber(value(r) ?? ""),
-    clean: plainNumber,
+    parse: (r) => value(r) && degreesText(value(r) ?? ""),
+    clean: degreesText,
     check: degrees(180),
   }),
   setting("owner.info", {
@@ -261,40 +279,8 @@ const list: readonly Field[] = [
         : "Use -12 to 14 in steps of a quarter hour, for example -7 or 5.75.";
     },
   }),
-  setting("radio", {
-    id: "radio",
-    label: "Region",
-    note: "Ask your local mesh if you are not sure.",
-    roles: BOTH,
-    restart: true,
-    parse: (r) => cleanRadio(value(r) ?? ""),
-    clean: (v) => cleanRadio(v) ?? v.trim(),
-    check: checkRadio,
-  }),
-  setting("tx", {
-    id: "tx",
-    label: "Transmit power (dBm)",
-    note: "From -9 up to this board's limit, which the node checks. Stay within your local limit.",
-    roles: BOTH,
-    local: true,
-    clean: plainNumber,
-    // 30 is the firmware's own cap for a board that names none; the node knows the real one.
-    check: (v, c) => {
-      const max = c.txMax ?? 30;
-      return whole(-9, max, `Use a whole number from -9 to ${String(max)}.`)(v);
-    },
-  }),
-  setting("path.hash.mode", {
-    id: "hash",
-    label: "Path hash size",
-    note: "Match your mesh. 2 bytes is the default.",
-    roles: REPEATER,
-    options: [
-      ["0", "1 byte"],
-      ["1", "2 bytes"],
-      ["2", "3 bytes"],
-    ],
-  }),
+  // The passwords are sent before the radio, so a save that stops halfway does not leave a node that
+  // goes on air with the public default password.
   setting("guest.password", {
     id: "guest",
     label: "Guest password",
@@ -325,6 +311,43 @@ const list: readonly Field[] = [
     check: checkPassword("pass"),
     // The reply repeats the password, cut to what the node stored.
     accepted: (r, v) => r === `password now: ${v}`,
+  }),
+  setting("radio", {
+    id: "radio",
+    label: "Region",
+    note: "Ask your local mesh if you are not sure.",
+    roles: BOTH,
+    restart: BOTH,
+    parse: (r) => cleanRadio(value(r) ?? ""),
+    clean: (v) => cleanRadio(v) ?? v.trim(),
+    check: checkRadio,
+  }),
+  setting("tx", {
+    id: "tx",
+    label: "Transmit power (dBm)",
+    note: "The radio chip's setting, from -9 up to the board's limit, which the node checks. A board with an amplifier puts out more than this says. Stay within your local limit.",
+    roles: BOTH,
+    // A repeater uses it at once (embermesh src/roles/companion/mod.rs, `run_cli`: "none of these
+    // live").
+    restart: COMPANION,
+    local: true,
+    clean: plainNumber,
+    // 30 is the firmware's own cap for a board that names none; the node knows the real one.
+    check: (v, c) => {
+      const max = c.txMax ?? 30;
+      return whole(-9, max, `Use a whole number from -9 to ${String(max)}.`)(v);
+    },
+  }),
+  setting("path.hash.mode", {
+    id: "hash",
+    label: "Path hash size",
+    note: "Match your mesh. 2 bytes is the default.",
+    roles: REPEATER,
+    options: [
+      ["0", "1 byte"],
+      ["1", "2 bytes"],
+      ["2", "3 bytes"],
+    ],
   }),
   setting("repeat", {
     id: "repeat",
@@ -442,7 +465,7 @@ const list: readonly Field[] = [
     label: "WiFi",
     note: "It is switched off on this node.",
     roles: COMPANION,
-    restart: true,
+    restart: COMPANION,
     parse: (r) => ({ "0": "off", "1": "on" })[value(r) ?? ""] ?? null,
     set: (v) => `set wifi.enabled ${v === "on" ? "1" : "0"}`,
     accepted: (r) => r.startsWith("> wifi.enabled is now "),
@@ -453,7 +476,7 @@ const list: readonly Field[] = [
     label: "WiFi network",
     note: "Optional. Lets the app connect over WiFi (2.4 GHz only).",
     roles: COMPANION,
-    restart: true,
+    restart: COMPANION,
     clean: same,
     parse: (r) => (value(r) === "(not set)" ? "" : value(r)),
     // 33 bytes with the end mark (prefs `wifi_ssid`).
@@ -466,7 +489,7 @@ const list: readonly Field[] = [
     note: "Leave empty to keep the current one.",
     roles: COMPANION,
     secret: true,
-    restart: true,
+    restart: COMPANION,
     get: null,
     clean: same,
     check: (v, c) =>
@@ -482,6 +505,11 @@ export function field(id: FieldId): Field {
   const f = FIELDS.get(id);
   if (f === undefined) throw new Error(`No setting called ${id}`);
   return f;
+}
+
+/** Whether a node of this role only uses a new value after a restart. */
+export function needsRestart(id: FieldId, role: FormRole): boolean {
+  return field(id).restart?.includes(role) === true;
 }
 
 /** Every setting of a role, in the order they are sent. */
@@ -506,7 +534,7 @@ export function problem(f: Field, v: string, c: CheckContext): string {
 /** A value for people. */
 export function display(f: Field, v: string): string {
   if (v === "") return "empty";
-  return f.options?.find(([o]) => o === v)?.[1] ?? v;
+  return f.options?.find(([o]) => o === v)?.[1] ?? visible(v);
 }
 
 export interface Section {
@@ -574,10 +602,15 @@ export const FORMS: Readonly<
       {
         id: "wifi",
         name: "WiFi",
-        text: "This board has WiFi. Bluetooth and USB keep working without it.",
+        text: "This board has WiFi. Bluetooth and USB keep working without it. The app link over WiFi has no password, so anyone who can reach the node on that network can use it as the app does.",
         fields: ["wifiOn", "ssid", "wifiPw"],
       },
     ],
     more: [],
   },
 };
+
+/** The settings of a role in the order the form shows them. */
+export function formOrder(role: FormRole): readonly FieldId[] {
+  return [...FORMS[role].sections, ...FORMS[role].more].flatMap((s) => s.fields);
+}

@@ -1,5 +1,6 @@
 // Small pieces the views of the configure page share.
 import { h, type Child } from "../ui/dom";
+import { visible } from "./lines";
 
 export interface ButtonOptions {
   key: string;
@@ -30,6 +31,7 @@ export function askPerson(title: string, text: string, yes: string, no: string):
     const done = (v: boolean): void => {
       dialog.close();
       dialog.remove();
+      // Nothing to go back to when the page changed under the dialog: the caller sees to it.
       if (before instanceof HTMLElement && before.isConnected) before.focus();
       resolve(v);
     };
@@ -63,6 +65,11 @@ export function askPerson(title: string, text: string, yes: string, no: string):
 /** A heading that takes the focus when its part of the page appears. */
 export function heading(tag: "h1" | "h2", text: string): HTMLHeadingElement {
   return h(tag, { tabindex: "-1", "data-focus": true }, text);
+}
+
+/** Text from a device. It is set apart, so that right-to-left letters do not reorder what is around it. */
+export function shown(text: string): HTMLElement {
+  return h("span", { class: "from-node" }, visible(text));
 }
 
 export function actions(...children: Child[]): HTMLElement {

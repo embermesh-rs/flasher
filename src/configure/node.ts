@@ -34,43 +34,85 @@ async function askOrNull(s: Asker, command: string, o?: AskOptions): Promise<str
   }
 }
 
+/** A second try waits longer than a slow node needs (about 5 s for one reply). */
+const PATIENT = 2.4;
+
+/** Ask, and ask once more when no answer came. One lost line must not decide anything. */
+async function askTwice(s: Asker, command: string, o: AskOptions = {}): Promise<string | null> {
+  return (
+    (await askOrNull(s, command, o)) ?? (await askOrNull(s, command, { patience: PATIENT, ...o }))
+  );
+}
+
 const pause = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-/** The role, or null when nothing gave a role. A node that just started gets time to answer. */
-async function readRole(s: Asker, tries: number, quietMs: number): Promise<string | null> {
+interface RoleReply {
+  /** Null when nothing gave a role. */
+  role: string | null;
+  /** Something answered, whatever it said. */
+  answered: boolean;
+}
+
+/**
+ * Ask for the role. A node that just started gets time to answer, and a slow one gets a longer wait
+ * every other time. Any reply counts, so the late one to the first try is taken in the second.
+ */
+async function readRole(s: Asker, tries: number, quietMs: number): Promise<RoleReply> {
+  let answered = false;
   for (let i = 0; i < tries; i++) {
     if (i > 0) await pause(quietMs);
-    const reply = await askOrNull(s, "get role", { untagged: true, slowEnter: true });
+    const reply = await askOrNull(s, "get role", {
+      untagged: true,
+      slowEnter: true,
+      patience: i % 2 === 1 ? PATIENT : 1,
+    });
+    if (reply !== null) answered = true;
     // An unknown reply is possible when a half-typed line stood in front: ask again.
     const role = reply === null ? null : parseRole(reply);
-    if (role !== null) return role;
+    if (role !== null) return { role, answered };
   }
-  return null;
+  return { role: null, answered };
 }
 
 /** Find out what is at the other end. Only reads. */
 export async function identify(s: Asker, quietMs = QUIET_MS): Promise<Found> {
-  const role = await readRole(s, 3, quietMs);
+  const { role, answered } = await readRole(s, 3, quietMs);
   if (role === "observer" || role === "kiss") return { kind: "no-form", role };
-  const reply = await askOrNull(s, "ver");
-  const v = reply === null ? null : parseVersionText(reply);
-  if (v?.product !== "EmberMesh")
-    return reply === null && role === null
-      ? { kind: "silent" }
-      : { kind: "foreign", version: (reply === null ? null : cleanText(reply)) ?? "" };
-  if (!isFormRole(role)) return { kind: "no-form", role: role ?? "" };
-  const board = cleanText((await askOrNull(s, "board")) ?? "") ?? "Unknown board";
+  // Once without a tag too, for a firmware that does not know tags. A port that said nothing so
+  // far is asked only once more.
+  const reply = answered
+    ? ((await askTwice(s, "ver")) ??
+      (await askOrNull(s, "ver", { untagged: true, slowEnter: true, patience: PATIENT })))
+    : await askOrNull(s, "ver");
+  // Silence says nothing about which firmware it is.
+  if (reply === null) return { kind: "silent" };
+  const v = parseVersionText(reply);
+  if (v?.product !== "EmberMesh") return { kind: "foreign", version: cleanText(reply) ?? "" };
+  if (!isFormRole(role))
+    return role === null && !answered ? { kind: "silent" } : { kind: "no-form", role: role ?? "" };
+  const board = cleanText((await askTwice(s, "board")) ?? "") ?? "Unknown board";
   return { kind: "node", role, board, version: v.version ?? "", key: await readKey(s) };
 }
 
 /** The public key, which tells whether the same node is still there. "" when it gave none. */
-export async function readKey(s: Asker): Promise<string> {
-  const m = /^> ([0-9a-fA-F]{64})$/.exec((await askOrNull(s, "get public.key")) ?? "");
+async function readKey(s: Asker): Promise<string> {
+  const m = /^> ([0-9a-fA-F]{64})$/.exec((await askTwice(s, "get public.key")) ?? "");
   return m?.[1] ?? "";
 }
 
+/**
+ * Whether the node started after `since` (as `Date.now()`), by its own count of seconds. Null when
+ * it does not say. A port that went away and came back is no proof: behind a USB bridge, or with a
+ * battery, the node may have kept running.
+ */
+export async function startedAfter(s: Asker, since: number): Promise<boolean | null> {
+  const asked = Date.now();
+  const m = /"uptime_secs":(\d{1,10})\b/.exec((await askTwice(s, "stats-core")) ?? "");
+  return m === null ? null : Number(m[1]) < (asked - since) / 1000;
+}
+
 export async function readTransmit(s: Asker): Promise<Transmit> {
-  const reply = (await askOrNull(s, "get radio.active")) ?? "";
+  const reply = (await askTwice(s, "get radio.active")) ?? "";
   const label = /tx_enabled=[01] \(([a-z ]+)\)/.exec(reply)?.[1];
   switch (label) {
     case "open":
@@ -113,7 +155,7 @@ export async function readSettings(
   for (const f of fields) {
     if (f.get !== null) {
       const o = f.secret === true ? { secretReply: true } : {};
-      const reply = (await askOrNull(s, f.get, o)) ?? (await askOrNull(s, f.get, o));
+      const reply = await askTwice(s, f.get, o);
       const v = reply === null ? null : f.parse(reply);
       if (reply === null) out.unread.add(f.id);
       else if (v === null || LACKS.test(reply)) out.missing.add(f.id);
@@ -204,13 +246,20 @@ export function txMaxFrom(reply: string | null): number | null {
   return m === null ? null : Number(m[1]);
 }
 
-/** After a restart: wait until the node answers, and see that it is the same one. */
-export async function checkBack(
-  s: Asker,
-  key: string,
-  quietMs = QUIET_MS,
-): Promise<{ kind: "ok"; transmit: Transmit } | { kind: "silent" } | { kind: "other" }> {
-  if ((await readRole(s, 8, quietMs)) === null) return { kind: "silent" };
-  if ((await readKey(s)) !== key) return { kind: "other" };
-  return { kind: "ok", transmit: await readTransmit(s) };
+export type Back =
+  /** `key` is given when it was not known before, `unsure` when the node did not give one now. */
+  | { kind: "ok"; transmit: Transmit; key?: string; unsure?: true }
+  | { kind: "silent" }
+  | { kind: "other" };
+
+/** After the port was away: wait until the node answers, and see that it is the same one. */
+export async function checkBack(s: Asker, key: string, quietMs = QUIET_MS): Promise<Back> {
+  if ((await readRole(s, 8, quietMs)).role === null) return { kind: "silent" };
+  const now = await readKey(s);
+  // Only two keys that differ make it another node; no answer does not.
+  if (now !== "" && key !== "" && now !== key) return { kind: "other" };
+  const transmit = await readTransmit(s);
+  if (now === "" || key === "")
+    return { kind: "ok", transmit, unsure: true, ...(now === "" ? {} : { key: now }) };
+  return { kind: "ok", transmit };
 }

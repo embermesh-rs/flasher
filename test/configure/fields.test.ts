@@ -59,7 +59,9 @@ describe("checking what was typed", () => {
     ["name", "é".repeat(15)],
     ["lat", " 39.739200 "],
     ["lat", "-90"],
+    ["lat", "39.73915230123456789"],
     ["lon", "180"],
+    ["radio", "910.525000,62.5,7,5"],
     ["radio", "910.525, 62.5, 7, 5"],
     ["tx", "-9"],
     ["tx", "22"],
@@ -108,6 +110,15 @@ describe("checking what was typed", () => {
     ["owner", "a".repeat(120)],
   ])("refuses %s %j", (id, v) => {
     expect(check(id, v)).not.toBe("");
+  });
+
+  it("rounds a coordinate to what the node keeps, and never a frequency", () => {
+    expect(field("lat").clean("39.73915230123456789")).toBe("39.739152");
+    expect(field("lon").clean("-0.0000001")).toBe("0");
+    expect(field("lon").clean("0.0000014")).toBe("0.000001");
+    const fine = field("radio").clean(" 869.4325,62.5,7,5");
+    expect(fine).toContain("869.4325");
+    expect(check("radio", fine)).toMatch(/at most 3 decimals/);
   });
 
   it("refuses a line end or control character in every setting", () => {
@@ -172,6 +183,25 @@ describe("LineReader", () => {
   it("shows broken UTF-8 as a replacement character and carries on", () => {
     const r = new LineReader();
     expect(r.push(Uint8Array.of(0xff, 0x41, 0x0a))).toEqual(["\ufffdA"]);
+  });
+
+  it("takes terminal colours out, also when one is split over two chunks", () => {
+    const r = new LineReader();
+    expect(r.push(enc.encode("\u001b[1;32mgreen\u001b[0m and \u001b[3"))).toEqual([]);
+    expect(r.tail).toBe("green and ");
+    expect(r.push(enc.encode("1mred\u001b]0;title\u0007\r\n"))).toEqual(["green and red"]);
+  });
+
+  it.each([
+    "[00:00:12.345,678] <inf> main: started",
+    "\u001b[0m[00:00:12.345,678] \u001b[1;33m<wrn> lora_sx126x: busy",
+    "[012.345] \u001b[32mINFO em_radio: rx",
+  ])("lifts the log line %j out of a reply", (log) => {
+    const r = new LineReader();
+    const out = r.push(enc.encode(`  -> a7|> Hill${log}\u001b[0m\r\ntop\r\n`));
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatch(/^\[/);
+    expect(out[1]).toBe("  -> a7|> Hilltop");
   });
 
   it("cuts a line that never ends", () => {

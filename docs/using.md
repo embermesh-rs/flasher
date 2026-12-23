@@ -589,13 +589,29 @@ offers the terminal.
    the exact commands, with passwords as stars. Nothing has been sent yet.
 4. **Save to the node.** The page sends the changes one by one and reads back each value that the node
    can show. It stops at the first one that the node refuses, and lists what was saved and what was
-   not sent. What was saved stays saved.
-5. **Restart the node.** Region and WiFi changes start after a restart. The page restarts the node,
-   waits for it, and checks whether it is transmitting. If the node does not come back by itself, the
-   page asks you to choose it again.
+   not sent. What was saved stays saved. If the cable comes out during a save, plug the node in again:
+   the page reads the settings and says what was saved and what was not. It does not keep passwords,
+   so it lists the ones to type again.
+5. **Restart the node.** Region and WiFi changes start after a restart. So does the transmit power of a
+   companion; a repeater uses a new transmit power at once. The page restarts the node, waits for it,
+   and checks whether it is transmitting. If the node does not come back by itself, the page asks you
+   to choose it again. The page asks the node how long it has been running, so it also notices a
+   restart that you did yourself.
 
 A new node does not transmit until you choose a region. Replace a repeater's default admin password
-before you put it up. The form can set or replace a guest or read-only password, but not remove one.
+before you put it up: the default is public. The page sends passwords before the region, and warns you
+in the review and before the restart when you set no admin password or when guest access is open. It
+does not stop you. The form can set or replace a guest or read-only password, but not remove one.
+
+**Transmit power** is the setting of the radio chip. A board with an amplifier puts out more than the
+number says. **Coordinates** are rounded to 6 decimals, as the node keeps them. A **frequency** can have
+at most 3 decimals, because the node shows no more.
+
+The app link over WiFi has no password. Anyone who can reach the node on that network can use it as the
+app does.
+
+If another node comes back after the connection was lost, the page says so, reads that node, and
+discards the changes you had not saved.
 
 **Templates.** On a repeater, **Save as template** saves the settings in the form as a JSON file, and
 **Load a template** fills in the form of the next repeater. Nothing is sent until you review and save.
@@ -603,6 +619,8 @@ A template holds no passwords, name, position, owner info or transmit power, so 
 node.
 
 Unsaved changes stay in the form while you use the terminal. The page warns you before you leave it.
+After a terminal command that can change a setting, the page reads the settings again before it shows
+the form or a review.
 
 Add `?demo=1` to the URL (`configure.html?demo=1`, or `configure.html?demo=1&role=companion`) for a
 simulated node. It cannot reach a real device.
@@ -616,9 +634,13 @@ Configure page.
 - **Speed** is 115200 for EmberMesh and MeshCore. Another device may need another speed. Pressing
   **Connect** here sends nothing.
 - The up and down arrows bring back earlier commands. Commands that hold a password are not kept.
-- Commands that wipe or stop the node, or show a password or key, need a second Enter.
+- Commands that wipe or stop the node, remove something, open an access, or show a password or key need
+  a second Enter. A second Enter or click within half a second does not count. When the connection
+  ends, the command line is cleared.
 - Passwords and keys that you type are shown as stars. A key or password that you ask the node to show
-  appears on the screen only, until you disconnect. **Copy** and **Save log** leave it out.
+  appears on the screen only, until you disconnect. **Copy** and **Save log** leave it out. For 30
+  seconds after such a command they leave out every reply, because a reply can come late.
+- Terminal colours are left out.
 - A copy or a saved log can still hold node names, positions and messages. Look through it before you
   share it.
 - The terminal keeps the last 2000 lines.

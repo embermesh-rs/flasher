@@ -1,6 +1,6 @@
 // What the terminal shows: a bounded list of lines, with secrets already taken out. No DOM here.
 import { visible } from "./lines";
-import { maskText, secretIn, weightOf } from "./secrets";
+import { MASK, maskCommand, maskText, secretIn, weightOf } from "./secrets";
 import type { DeviceLine } from "./session";
 
 export const MAX_ROWS = 2000;
@@ -19,6 +19,20 @@ export interface Row {
   readonly safe: string;
 }
 
+/** A command sent from the terminal whose echo and reply can still come. */
+interface Pending {
+  /** The command as it is shown. The device repeats it, and that copy is left out. */
+  readonly masked: string;
+  readonly until: number;
+  echoed: boolean;
+}
+
+/** A secret that is hidden wherever it turns up. */
+interface Known {
+  readonly text: string;
+  until: number;
+}
+
 function clock(d: Date): string {
   return [d.getHours(), d.getMinutes(), d.getSeconds()]
     .map((n) => String(n).padStart(2, "0"))
@@ -29,10 +43,12 @@ export class Scrollback {
   readonly #now: () => Date;
   #rows: Row[] = [];
   #tail = "";
+  /** The unfinished line as it came in, so that an unchanged one is not looked at again. */
+  #rawTail = "";
   #nextId = 1;
-  /** The device repeats what it is sent; the page shows its own copy, so that one is left out. */
-  #echo: { masked: string; until: number } | null = null;
-  #secret: { text: string; until: number } | null = null;
+  #pending: Pending[] = [];
+  /** Each with its own end: a command sent later does not shorten it. */
+  #known: Known[] = [];
   #revealUntil = 0;
   #epoch = 0;
   onChange: () => void = () => undefined;
@@ -53,51 +69,73 @@ export class Scrollback {
     return this.#tail;
   }
 
-  /** A command the person sent from the terminal. */
+  /** A command from the terminal is being written to the device now. */
   sent(command: string): void {
     const until = this.#now().getTime() + WINDOW_MS;
     const secret = secretIn(command);
-    this.#secret = secret === null ? null : { text: secret, until };
-    this.#revealUntil = weightOf(command)?.reveals === true ? until : 0;
-    this.#echo = command === "" ? null : { masked: maskText(command), until };
-    this.#add("sent", visible(maskText(command)));
+    if (secret !== null) this.#known.push({ text: secret, until });
+    // Replies can come late and out of step, so every reply counts as the secret one until the
+    // time is up.
+    if (weightOf(command)?.reveals === true) this.#revealUntil = until;
+    const masked = maskCommand(command);
+    if (command !== "") this.#pending.push({ masked, until, echoed: false });
+    this.#add("sent", visible(masked));
+  }
+
+  /**
+   * Hide these texts wherever they turn up, as while the form sends them. The function it returns
+   * ends that, after a while in which a late reply can still come.
+   */
+  hold(secrets: readonly string[]): () => void {
+    const held = secrets
+      .filter((s) => s !== "")
+      .map((text): Known => ({ text, until: Number.POSITIVE_INFINITY }));
+    this.#known.push(...held);
+    return () => {
+      const until = this.#now().getTime() + WINDOW_MS;
+      for (const k of held) k.until = until;
+    };
   }
 
   /** Returns the row, or null for an echo that is not shown twice. */
   line(l: DeviceLine): Row | null {
     this.#tail = "";
-    const now = this.#now().getTime();
-    const masked = this.#mask(l.text, now);
-    if (this.#echo !== null) {
-      const echo = this.#echo;
-      if (now > echo.until) this.#echo = null;
-      else if (masked === echo.masked) {
-        this.#echo = null;
-        this.onChange();
-        return null;
-      }
+    this.#rawTail = "";
+    const now = this.#expire();
+    const masked = this.#mask(l.text);
+    const own = l.asked !== true;
+    const echo = this.#pending.find((p) => !p.echoed);
+    if (own && echo !== undefined && masked === echo.masked) {
+      echo.echoed = true;
+      this.onChange();
+      return null;
     }
-    const reply = /^(.*?-> ?)(.+)$/.exec(l.text);
-    if (reply !== null) {
-      // The answer is here, so nothing more of what was typed can follow.
-      this.#echo = null;
-      this.#secret = null;
+    const reply = /^(.*?-> ?)(.+)$/s.exec(l.text);
+    if (reply === null) {
+      // Known to hold a secret, but not where: the whole line is hidden.
+      const hide = l.secret && !masked.includes(MASK);
+      return this.#add("in", hide ? MASK : visible(masked));
     }
-    if (reply !== null && (l.secret || now < this.#revealUntil)) {
-      const hidden = visible(`${reply[1] ?? ""}********`);
-      return this.#add("in", l.secret ? hidden : visible(l.text), hidden);
-    }
-    return this.#add("in", visible(masked));
+    // A reply to the form's own command says nothing about what was typed here.
+    if (own) this.#pending.shift();
+    const revealed = own && now < this.#revealUntil;
+    if (!l.secret && !revealed) return this.#add("in", visible(masked));
+    const hidden = visible(this.#mask(reply[1] ?? "") + MASK);
+    return this.#add("in", l.secret ? hidden : visible(l.text), hidden);
   }
 
   setTail(text: string): void {
-    const now = this.#now().getTime();
-    const masked = this.#mask(text, now);
+    if (text === this.#rawTail) return;
+    this.#rawTail = text;
+    const now = this.#expire();
+    const masked = this.#mask(text);
+    const echo = this.#pending.find((p) => !p.echoed);
     // The echo as it comes in, and a reply that is a secret, wait until the line is whole.
     const wait =
       (now < this.#revealUntil && text.includes("->")) ||
-      (this.#echo !== null && text !== "" && this.#echo.masked.startsWith(masked)) ||
-      (this.#echo !== null && this.#secret !== null);
+      (echo !== undefined &&
+        text !== "" &&
+        (echo.masked.startsWith(masked) || this.#known.length > 0));
     const next = wait ? "" : visible(masked);
     if (next === this.#tail) return;
     this.#tail = next;
@@ -111,16 +149,18 @@ export class Scrollback {
   clear(): void {
     this.#rows = [];
     this.#tail = "";
+    this.#rawTail = "";
     this.#epoch++;
     this.onChange();
   }
 
   /** The connection ended: forget every secret, also those the person had put on the screen. */
   forget(): void {
-    this.#echo = null;
-    this.#secret = null;
+    this.#pending = [];
+    this.#known = [];
     this.#revealUntil = 0;
     this.#tail = "";
+    this.#rawTail = "";
     for (const r of this.#rows) r.shown = r.safe;
     this.#epoch++;
     this.onChange();
@@ -133,9 +173,20 @@ export class Scrollback {
       .join("");
   }
 
-  #mask(text: string, now: number): string {
-    if (this.#secret !== null && now > this.#secret.until) this.#secret = null;
-    return maskText(text, this.#secret === null ? [] : [this.#secret.text]);
+  /** Drop what is over. Gives the time. */
+  #expire(): number {
+    const now = this.#now().getTime();
+    if (this.#known.some((k) => k.until < now))
+      this.#known = this.#known.filter((k) => k.until >= now);
+    while (this.#pending[0] !== undefined && this.#pending[0].until < now) this.#pending.shift();
+    return now;
+  }
+
+  #mask(text: string): string {
+    return maskText(
+      text,
+      this.#known.map((k) => k.text),
+    );
   }
 
   #add(kind: Row["kind"], shown: string, safe = shown): Row {

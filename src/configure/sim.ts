@@ -2,7 +2,6 @@
 // port below is an object in this page. It answers in the words of the firmware
 // (embermesh src/cli/common.rs and src/cli/roles.rs), so the page runs its real code against it.
 import type { FormRole } from "./fields";
-import { secretIn } from "./secrets";
 import type { Ports } from "./session";
 
 export interface SimOptions {
@@ -13,6 +12,19 @@ export interface SimOptions {
   awayMs?: number;
   /** A log line every so often. 0: none. */
   logMs?: number;
+  /** The port is a USB bridge of its own: it stays while the node behind it restarts. */
+  bridge?: boolean;
+}
+
+/**
+ * Whether the next character is echoed as a star. The firmware's own rule and list, which is
+ * stricter than this page's (embermesh src/cli_console.rs, `is_secret_entry`).
+ */
+function isSecretEntry(line: string): boolean {
+  const s = line.trimStart();
+  return /^(?:password |set (?:wifi\.(?:psk|pwd)|mqtt\d*\.password|uplink\.(?:wifi\.psk|mqtt\.password)|(?:guest|ro)\.password|prv\.key) )/.test(
+    s.length > 4 && s[2] === "|" ? s.slice(3) : s,
+  );
 }
 
 type Reply = string | null;
@@ -27,7 +39,11 @@ export class SimNode {
   password = "password";
   /** A preset was set on purpose; before that the node does not transmit. */
   configured = false;
+  /** What the radio runs. A companion takes a new power only when it starts, a repeater at once. */
   active = FACTORY_RADIO;
+  activeTx = "22";
+  /** Null: this firmware does not tell how long it has been running. */
+  startedAt: number | null = Date.now() - 318_000;
   txMax = 22;
   version = "EmberMesh v1.19.0.1 (Build: 07 Dec 2026)";
   readonly key: string;
@@ -73,6 +89,13 @@ export class SimNode {
     for (const [k, v] of more) this.prefs.set(k, v);
   }
 
+  /** Start again with what was saved. */
+  boot(): void {
+    this.active = this.prefs.get("radio") ?? this.active;
+    this.activeTx = this.prefs.get("tx") ?? this.activeTx;
+    if (this.startedAt !== null) this.startedAt = Date.now();
+  }
+
   pending(): boolean {
     return this.configured && this.active !== this.prefs.get("radio");
   }
@@ -92,10 +115,7 @@ export class SimNode {
     if (this.role === "observer") return "ERR unknown command (type 'help')";
     if (c === "ver") return this.version;
     if (c === "board") return this.role === "companion" ? "Seeed XIAO ESP32-S3" : "RAK 4631";
-    if (c === "reboot") {
-      this.active = on("radio");
-      return "OK - rebooting";
-    }
+    if (c === "reboot") return "OK - rebooting";
     if (c === "clock") return "22:34:10 - 22/12/2026 UTC";
     if (c === "get public.key") return `> ${this.key}`;
     if (c === "get prv.key") return `> ${"5a17c0de".repeat(16)}`;
@@ -106,9 +126,13 @@ export class SimNode {
         : this.pending()
           ? "pending reboot"
           : "open";
-      return `> ${this.active} tx=${on("tx")} tx_enabled=${label === "open" ? "1" : "0"} (${label}) tx_blocked=0 pkt_status_retries=0 rssi_zero=0 dc:forced-off`;
+      return `> ${this.active} tx=${this.activeTx} tx_enabled=${label === "open" ? "1" : "0"} (${label}) tx_blocked=0 pkt_status_retries=0 rssi_zero=0 dc:forced-off`;
     }
-    if (c === "stats-core") return '{"battery_mv":4012,"uptime_secs":318,"errors":0,"queue_len":0}';
+    if (c === "stats-core") {
+      if (this.startedAt === null) return "not available";
+      const uptime = Math.floor((Date.now() - this.startedAt) / 1000);
+      return `{"battery_mv":4012,"uptime_secs":${String(uptime)},"errors":0,"queue_len":0}`;
+    }
     if (this.role === "repeater") {
       if (c === "neighbors") return "3e2fc4a1:42:9.50\n22670b91:318:-3.25";
       if (c === "advert")
@@ -161,6 +185,7 @@ export class SimNode {
         if (!(n >= -9 && n <= this.txMax))
           return `Error: range -9 to ${String(this.txMax)} dBm, or default`;
         this.prefs.set(k, String(n));
+        if (this.role !== "companion") this.activeTx = String(n);
         return `OK - tx power=${String(n)} dBm`;
       case "radio": {
         const [f = 0, bw, sf, cr] = v.split(",").map(Number);
@@ -222,11 +247,13 @@ export class SimPort extends EventTarget {
   #line = "";
   #log: ReturnType<typeof setInterval> | undefined;
   #started = Date.now();
+  /** The node is restarting behind a bridge and hears nothing. */
+  #deaf = false;
 
   constructor(node: SimNode, o: SimOptions = {}) {
     super();
     this.node = node;
-    this.#o = { replyMs: 12, rebootMs: 600, awayMs: 1200, logMs: 9000, ...o };
+    this.#o = { replyMs: 12, rebootMs: 600, awayMs: 1200, logMs: 9000, bridge: false, ...o };
   }
 
   getInfo(): SerialPortInfo {
@@ -308,14 +335,14 @@ export class SimPort extends EventTarget {
     for (const c of text) {
       if (c === "\n") continue;
       if (c !== "\r") {
-        const next = this.#line + c;
-        this.emit(secretIn(next) === null ? c : "*");
-        this.#line = next;
+        if (!this.#deaf) this.emit(isSecretEntry(this.#line) ? "*" : c);
+        this.#line += c;
         continue;
       }
       const line = this.#line;
       this.#line = "";
       setTimeout(() => {
+        if (this.#deaf) return;
         const reply = this.node.run(line);
         this.emit(`\r\n${reply === null ? "" : `  -> ${reply}\r\n`}`);
         if (reply?.endsWith("rebooting") === true) this.#reboot();
@@ -325,9 +352,12 @@ export class SimPort extends EventTarget {
 
   #reboot(): void {
     setTimeout(() => {
-      this.unplug();
+      if (this.#o.bridge) this.#deaf = true;
+      else this.unplug();
       setTimeout(() => {
-        this.plugIn();
+        this.node.boot();
+        this.#deaf = false;
+        if (!this.#o.bridge) this.plugIn();
       }, this.#o.awayMs);
     }, this.#o.rebootMs);
   }

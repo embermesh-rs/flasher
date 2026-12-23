@@ -1,4 +1,4 @@
-// Just enough of a DOM for ui/userport.ts and ui/dom.ts: elements with attributes, children,
+// Just enough of a DOM for ui/userport.ts, ui/dom.ts and the configure page: elements with attributes, children,
 // text, click listeners, focus and <dialog>. No HTML parsing, so nothing here can run markup.
 import { vi } from "vitest";
 
@@ -36,8 +36,13 @@ export class FakeElement {
     );
   }
   set textContent(v: string) {
+    this.#empty();
     this.#text = v;
+  }
+  #empty(): void {
+    for (const c of this.children) if (typeof c !== "string") c.parent = null;
     this.children.length = 0;
+    this.#text = null;
   }
   setAttribute(name: string, value: string): void {
     this.attrs.set(name, value);
@@ -56,9 +61,18 @@ export class FakeElement {
     }
   }
   replaceChildren(...nodes: (FakeElement | string)[]): void {
-    this.children.length = 0;
-    this.#text = null;
+    this.#empty();
     this.append(...nodes);
+  }
+  replaceWith(node: FakeElement): void {
+    const p = this.parent;
+    if (p === null) return;
+    p.children[p.children.indexOf(this)] = node;
+    node.parent = p;
+    this.parent = null;
+  }
+  closest(): null {
+    return null;
   }
   remove(): void {
     const p = this.parent;
@@ -95,11 +109,15 @@ export class FakeElement {
   all(): FakeElement[] {
     return this.children.flatMap((c) => (typeof c === "string" ? [] : [c, ...c.all()]));
   }
-  /** Only the forms `[data-x]` and `[data-x="y"]`, which is all the panels use. */
+  /** Only the forms `.x`, `[data-x]` and `[data-x="y"]`, which is all the panels use. */
   querySelector(selector: string): FakeElement | null {
     return this.querySelectorAll(selector)[0] ?? null;
   }
   querySelectorAll(selector: string): FakeElement[] {
+    if (/^\.[a-z-]+$/.test(selector))
+      return this.all().filter((e) =>
+        (e.attrs.get("class") ?? "").split(" ").includes(selector.slice(1)),
+      );
     const m = /^\[(data-[a-z-]+)(?:="([^"]*)")?\]$/.exec(selector);
     const name = m?.[1];
     if (name === undefined) return [];
@@ -114,7 +132,21 @@ export class FakeElement {
 }
 
 export class FakeDocument {
-  activeElement: FakeElement | null = null;
+  title = "";
+  #active: FakeElement | null = null;
+  #wasConnected = false;
+  /**
+   * As in a browser, the focus falls to the body when its element goes away. An element that was
+   * never on the page keeps it: some tests look at a panel on its own.
+   */
+  get activeElement(): FakeElement | null {
+    const a = this.#active;
+    return this.#wasConnected && a?.isConnected === false ? this.body : a;
+  }
+  set activeElement(e: FakeElement | null) {
+    this.#active = e;
+    this.#wasConnected = e?.isConnected === true;
+  }
   readonly body = new FakeElement("BODY", this);
   contains(e: FakeElement | null): boolean {
     return this.body.contains(e);

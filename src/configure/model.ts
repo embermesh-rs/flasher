@@ -2,6 +2,8 @@
 import {
   field,
   fieldsOf,
+  formOrder,
+  needsRestart,
   problem,
   display,
   type CheckContext,
@@ -20,12 +22,20 @@ export class FormModel {
   readonly role: FormRole;
   #settings: Settings;
   #edits = new Map<FieldId, string>();
+  /** Saved, and only used after a restart. */
   #restart = new Set<FieldId>();
+  /** When the last of those was saved, as `Date.now()`. */
+  #restartSince = 0;
+  /** The node was new: it had no region of its own, so it was not on the air. */
+  #fresh = false;
+  /** An admin password was saved in this session. The node never says whether it is the default. */
+  #passSet = false;
   txMax: number | null = null;
 
   constructor(role: FormRole, settings: Settings) {
     this.role = role;
     this.#settings = settings;
+    this.#fresh = settings.transmit === "not configured";
   }
 
   get transmit(): Settings["transmit"] {
@@ -35,6 +45,14 @@ export class FormModel {
   get restartNeeded(): boolean {
     return this.#restart.size > 0 || this.#settings.transmit === "pending reboot";
   }
+  /** Since when a restart is due, or null when nothing that was saved here waits for one. */
+  get restartSince(): number | null {
+    return this.#restart.size > 0 ? this.#restartSince : null;
+  }
+  /** New radio settings were saved and wait for a restart. */
+  get radioWaits(): boolean {
+    return this.#restart.has("radio");
+  }
   get unread(): ReadonlySet<FieldId> {
     return this.#settings.unread;
   }
@@ -42,6 +60,9 @@ export class FormModel {
   /** Settings read again. Changes that the node has by now are no changes any more. */
   update(settings: Settings): void {
     this.#settings = settings;
+    if (settings.transmit === "not configured") this.#fresh = true;
+    // The node says "pending reboot" itself while its radio runs older settings than it has saved.
+    if (settings.transmit === "open") this.#restart.delete("radio");
     for (const [id, v] of this.#edits) this.put(id, v);
   }
 
@@ -106,14 +127,30 @@ export class FormModel {
 
   /** The fields that need fixing, in the order of the form. */
   problems(): FieldId[] {
-    return this.changes()
-      .map((c) => c.id)
-      .filter((id) => this.problemOf(id) !== "");
+    const changed = new Set(this.changes().map((c) => c.id));
+    return formOrder(this.role).filter((id) => changed.has(id) && this.problemOf(id) !== "");
   }
 
-  /** Whether any of the changes only starts after a restart. */
-  needsRestart(changes: readonly Change[]): boolean {
-    return changes.some((c) => field(c.id).restart === true);
+  /** Whether a change of this setting only starts after a restart. */
+  waits(id: FieldId): boolean {
+    return needsRestart(id, this.role);
+  }
+
+  /**
+   * What to know before a new repeater goes on the air. `changes`: what is about to be saved.
+   * Empty for a node that was on the air already.
+   */
+  airWarnings(changes: readonly Change[] = []): string[] {
+    if (this.role !== "repeater" || !this.#fresh) return [];
+    const coming = (id: FieldId): boolean => changes.some((c) => c.id === id);
+    const out: string[] = [];
+    if (!this.#passSet && !coming("pass"))
+      out.push(
+        "No admin password was set here. A new repeater has a public default password, and once it is on the air anyone in range can log in with it and take over.",
+      );
+    if (this.#settings.values.get("guest") === "" && !coming("guest"))
+      out.push("Guest access is open: no guest password is set, so anyone can log in as a guest.");
+    return out;
   }
 
   /** Take over what a save did. */
@@ -124,7 +161,11 @@ export class FormModel {
       const now = r.unconfirmed.find((u) => u.id === id)?.now;
       this.#settings.values.set(id, f.secret === true ? "set" : (now ?? value));
       this.#edits.delete(id);
-      if (f.restart === true) this.#restart.add(id);
+      if (id === "pass") this.#passSet = true;
+      if (this.waits(id)) {
+        this.#restart.add(id);
+        this.#restartSince = Date.now();
+      }
     }
   }
 
@@ -133,15 +174,21 @@ export class FormModel {
     return new Map(this.fields().map((f) => [f.id, this.value(f.id)]));
   }
 
-  /** Fill in a template's values as unsaved changes. Gives how many fields it changed. */
-  apply(values: ReadonlyMap<FieldId, string>): number {
-    let n = 0;
+  /**
+   * Fill in a template's values as unsaved changes. Gives how many fields it changed, and which
+   * ones this node does not have or did not answer for.
+   */
+  apply(values: ReadonlyMap<FieldId, string>): { changed: number; absent: FieldId[] } {
+    let changed = 0;
+    const absent: FieldId[] = [];
     for (const [id, v] of values) {
-      if (!this.has(id) || this.unread.has(id) || this.value(id) === v) continue;
-      this.put(id, v);
-      n++;
+      if (!this.has(id) || this.unread.has(id)) absent.push(id);
+      else if (this.value(id) !== v) {
+        this.put(id, v);
+        changed++;
+      }
     }
-    return n;
+    return { changed, absent };
   }
 
   /** A value in words; `old` is the node's own. */
@@ -170,7 +217,7 @@ export class FormModel {
       out.push(
         {
           text: "Replace the default admin password",
-          done: this.changed("pass") || this.base("pass") === "set",
+          done: this.changed("pass") || this.#passSet,
         },
         {
           text: "Set its position (optional)",

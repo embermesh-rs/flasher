@@ -120,6 +120,27 @@ describe("saving", () => {
     expect(r.unconfirmed).toEqual([{ id: "name", now: "Hill" }]);
   });
 
+  // QA: coordinates with more decimals than the node keeps.
+  it("does not report a coordinate with too many decimals as a value the node did not take", async () => {
+    b = await opened();
+    const m = new FormModel("repeater", {
+      values: new Map([["lat", "0"]]),
+      missing: new Set(),
+      unread: new Set(),
+      transmit: "open",
+    });
+    m.put("lat", "39.7392358");
+    expect(m.problemOf("lat")).toBe("");
+    await expect(save(b.session, m.changes())).resolves.toMatchObject({ unconfirmed: [] });
+    expect(b.node.prefs.get("lat")).toBe("39.739236");
+  });
+
+  it("sends the passwords before the radio", () => {
+    const ids = fieldsOf("repeater").map((f) => f.id);
+    for (const id of ["pass", "guest", "ro"] as const)
+      expect(ids.indexOf(id)).toBeLessThan(ids.indexOf("radio"));
+  });
+
   it("rejects when the node is unplugged, with what was saved so far", async () => {
     b = await opened();
     const { node, port } = b;
@@ -185,6 +206,48 @@ describe("the form's contents", () => {
     expect(m.changes()).toEqual([]);
   });
 
+  it("needs a restart for transmit power on a companion only", () => {
+    const settings = () => ({
+      values: new Map<FieldId, string>([["tx", "22"]]),
+      missing: new Set<FieldId>(),
+      unread: new Set<FieldId>(),
+      transmit: "open" as const,
+    });
+    for (const role of ["repeater", "companion"] as const) {
+      const m = new FormModel(role, settings());
+      m.put("tx", "10");
+      m.saved(m.changes(), { saved: ["tx"], unconfirmed: [] });
+      expect(m.restartNeeded, role).toBe(role === "companion");
+    }
+  });
+
+  it("warns about the default password and open guest access until they are set", async () => {
+    const m = await model();
+    m.put("radio", "910.525,62.5,7,5");
+    expect(m.airWarnings(m.changes())).toHaveLength(2);
+    m.put("pass", "campfire42");
+    m.put("guest", "marshmallow");
+    expect(m.airWarnings()).toHaveLength(2);
+    expect(m.airWarnings(m.changes())).toEqual([]);
+    m.saved(m.changes(), { saved: ["pass", "guest", "radio"], unconfirmed: [] });
+    expect(m.airWarnings()).toEqual([]);
+  });
+
+  it("says which settings of a template this node lacks", async () => {
+    const m = await model();
+    b?.node.prefs.delete("leds");
+    if (b !== null) m.update(await readSettings(b.session, "repeater"));
+    expect(
+      m.apply(
+        new Map<FieldId, string>([
+          ["leds", "off"],
+          ["floodMax", "8"],
+          ["loop", "moderate"],
+        ]),
+      ),
+    ).toEqual({ changed: 1, absent: ["leds"] });
+  });
+
   it("lists the settings to fix in the order of the form", async () => {
     const m = await model();
     m.put("tx", "99");
@@ -229,6 +292,12 @@ describe("templates", () => {
     );
     expect([...r.values]).toEqual([["loop", "strict"]]);
     expect(r.refused.sort()).toEqual(["Advert gap (minutes)", "Most hops for a flood", "Region"]);
+  });
+
+  it("say whether a file is newer or just not known", () => {
+    expect(() => readTemplate(file({}, { version: 2 }))).toThrow(/newer/);
+    expect(() => readTemplate(file({}, { version: 0 }))).toThrow(/does not know/);
+    expect(() => readTemplate(file({}, { version: "2" }))).toThrow(/does not know/);
   });
 
   it.each([
