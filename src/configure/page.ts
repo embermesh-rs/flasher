@@ -879,7 +879,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
         }
         throw e;
       }
-      m.saved(changes, r);
+      m.saved(changes, r, at);
       if (model === m) cutSave = null;
       const max = txMaxFrom(r.failed?.reply ?? null);
       if (r.failed?.id === "tx" && max !== null) m.txMax = max;
