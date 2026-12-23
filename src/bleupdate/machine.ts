@@ -245,6 +245,8 @@ export class UpdateMachine {
   #pumping = false;
   /** Held while the page reopens a dropped link; dispose and a new choice drop it. */
   #recovery: object | null = null;
+  /** Ends the recovery's pause early; set only while the pause runs. */
+  #wakeRecovery: (() => void) | null = null;
   #reconnectsUsed = 0;
   #connectedAt = 0;
   #stopPump = false;
@@ -292,6 +294,8 @@ export class UpdateMachine {
     try {
       device = await transport.request();
     } catch (e) {
+      // A chooser that fails while the page is reopening the link must not undo that.
+      if (this.#recovery !== null) return;
       const blocked = e instanceof TransportError && e.kind === "blocked";
       this.#set({ phase: "idle", note: blocked ? "blocked" : "connect_failed" });
       return;
@@ -300,6 +304,9 @@ export class UpdateMachine {
     }
     // Closing the chooser is not an error: stay where we were.
     if (device === null) return;
+    // The user's choice wins over a recovery of the earlier device that began while the chooser
+    // was open.
+    this.#endRecovery();
     this.#pkg = null;
     this.#device = device;
     this.#reconnectsUsed = 0;
@@ -312,6 +319,7 @@ export class UpdateMachine {
     const device = this.#device;
     if (device === null || this.#choosing || !this.#snap.canConnectAgain) return;
     if (this.#snap.phase !== "idle") return;
+    this.#endRecovery();
     this.#reconnectsUsed = 0;
     const r = await this.#bringUp(device, false);
     if (r.ok === false) this.#set({ phase: "idle", note: r.note, canConnectAgain: true });
@@ -372,6 +380,18 @@ export class UpdateMachine {
       return;
     }
     if (epoch !== this.#epoch) return;
+    await this.#checkPackage(pkg, info, link, epoch);
+  }
+
+  /**
+   * Inspect the package locally and ask the T-Deck about its header (CHECK). Used for a file the
+   * user just chose, and again for a kept file on a new link: the board, the role, the verdict
+   * and the owner-confirm text always come from the INFO and CHECK of the link in hand.
+   */
+  async #checkPackage(pkg: Uint8Array, info: Info, link: Link, epoch: number): Promise<void> {
+    const bad = (problem: FileProblem): void => {
+      if (epoch === this.#epoch) this.#set({ file: { kind: "bad", problem } });
+    };
     if (this.#ready !== undefined) {
       try {
         await this.#ready();
@@ -538,6 +558,7 @@ export class UpdateMachine {
       return;
     }
     const resumeUpload = before.phase === "interrupted" && before.interruptedUpload;
+    this.#endRecovery();
     const r = await this.#bringUp(device, true);
     if (r.ok === false) {
       this.#set({ ...before, reconnectFailed: true });
@@ -549,7 +570,7 @@ export class UpdateMachine {
   /** Tear down: timers, listeners and the link. */
   dispose(): void {
     this.#epoch++;
-    this.#recovery = null;
+    this.#endRecovery();
     for (const t of this.#timers.values()) clearTimeout(t);
     this.#timers.clear();
     this.#checkWaiter = null;
@@ -627,6 +648,8 @@ export class UpdateMachine {
       if (e instanceof ProtocolError) return this.#wrong(name, "bad_info", "");
       return { ok: false, note: this.#pairNote() };
     }
+    // A newer bring-up (or a drop) may have taken over while INFO was read.
+    if (epoch !== this.#epoch) return { ok: "stopped" };
     if (info.board !== TDECK_BOARD) {
       this.#dropLink();
       return this.#wrong(name, "board", info.board);
@@ -652,13 +675,29 @@ export class UpdateMachine {
     if (epoch !== this.#epoch) return { ok: "stopped" };
     this.#lastSession = baseline?.mine === true ? baseline.session : null;
     this.#connectedAt = Date.now();
-    this.#applyInfo(info, keep);
+    this.#applyInfo(info);
     // A page that reconnects sees its own staged image and countdown.
     if (baseline?.mine === true && this.#snap.phase === "connected") {
       if (baseline.state === "await_decision" || baseline.state === "verifying") {
         this.#session = baseline.session;
         this.#total = baseline.total;
         this.#applyDecisionState(baseline);
+      }
+    }
+    if (this.#snap.phase !== "connected") {
+      this.#pkg = null;
+    } else if (keep !== null && this.#pkg !== null) {
+      // The file was checked against the old link. Check it again against this one: the size
+      // against this T-Deck's slot, the board and role from this INFO, and a fresh CHECK, so the
+      // verdict and the confirm text are never from the old state.
+      const pkg = this.#pkg;
+      this.#pkg = null;
+      if (pkg.length > info.slotMax) {
+        this.#set({ file: { kind: "bad", problem: "too_large" } });
+      } else {
+        this.#set({ file: { kind: "reading" } });
+        await this.#checkPackage(pkg, info, link, epoch);
+        if (epoch !== this.#epoch) return { ok: "stopped" };
       }
     }
     return { ok: true };
@@ -748,29 +787,32 @@ export class UpdateMachine {
         return;
       case "connected":
         if (this.#startRecovery(s)) return;
-        this.#pkg = null;
-        this.#set({
-          ...FRESH,
-          deviceName: s.deviceName,
-          note: "link_lost",
-          canConnectAgain: this.#device !== null,
-        });
+        this.#linkLost(s.deviceName);
         return;
       case "pairing":
       case "connecting":
         // While the page is reopening the link, the attempt in `#bringUp` ends and the recovery
         // loop counts it.
         if (this.#recovery !== null) return;
-        this.#pkg = null;
-        this.#set({ ...FRESH, deviceName: s.deviceName, note: "link_lost" });
+        this.#linkLost(s.deviceName);
         return;
       case "blocked":
-        this.#pkg = null;
-        this.#set({ ...FRESH, deviceName: s.deviceName, note: "link_lost" });
+        this.#linkLost(s.deviceName);
         return;
       default:
         return;
     }
+  }
+
+  /** Back to the start with the "closed" note; the same T-Deck can be connected again without the chooser. */
+  #linkLost(deviceName: string): void {
+    this.#pkg = null;
+    this.#set({
+      ...FRESH,
+      deviceName,
+      note: "link_lost",
+      canConnectAgain: this.#device !== null,
+    });
   }
 
   /**
@@ -785,9 +827,19 @@ export class UpdateMachine {
     // Only a file that was checked is worth keeping; its bytes are still held in `#pkg`.
     const kept = was.file.kind === "ready" && this.#pkg !== null ? was.file : null;
     const token = {};
+    this.#endRecovery();
     this.#recovery = token;
     void this.#recover(token, device, was.deviceName, kept);
     return true;
+  }
+
+  /** Stop a running recovery: its pause ends now and its loop sees that it is no longer wanted. */
+  #endRecovery(): void {
+    this.#recovery = null;
+    this.#clearTimer("reconnect");
+    const wake = this.#wakeRecovery;
+    this.#wakeRecovery = null;
+    wake?.();
   }
 
   async #recover(
@@ -807,8 +859,10 @@ export class UpdateMachine {
         reconnecting,
       });
       await new Promise<void>((resolve) => {
+        this.#wakeRecovery = resolve;
         this.#timer("reconnect", RECONNECT_PAUSE_MS, resolve);
       });
+      this.#wakeRecovery = null;
       if (this.#recovery !== token) return;
       const r = await this.#bringUp(device, kept !== null, reconnecting);
       if (this.#recovery !== token) return;

@@ -105,7 +105,7 @@ await check("keyboard order: skip link, page links, Choose T-Deck; focus is visi
   await p.goto(demo());
   await btn(p, "Choose T-Deck").waitFor();
   const seen = [];
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 7; i++) {
     await p.keyboard.press("Tab");
     seen.push(await p.evaluate(() => {
       const e = document.activeElement;
@@ -115,10 +115,12 @@ await check("keyboard order: skip link, page links, Choose T-Deck; focus is visi
   }
   assert(seen[0].startsWith("Skip to the update page"), seen.join(" ; "));
   assert(seen[1].startsWith("Install"), seen.join(" ; "));
-  assert(seen[2].startsWith("Update over Bluetooth"), seen.join(" ; "));
-  assert(seen[3].startsWith("Open a T-Deck backup"), seen.join(" ; "));
-  assert(seen[4].startsWith("Choose T-Deck"), seen.join(" ; "));
-  assert(!seen[4].endsWith("|none"), "no focus outline: " + seen[4]);
+  assert(seen[2].startsWith("Configure"), seen.join(" ; "));
+  assert(seen[3].startsWith("Terminal"), seen.join(" ; "));
+  assert(seen[4].startsWith("Update over Bluetooth"), seen.join(" ; "));
+  assert(seen[5].startsWith("Open a T-Deck backup"), seen.join(" ; "));
+  assert(seen[6].startsWith("Choose T-Deck"), seen.join(" ; "));
+  assert(!seen[6].endsWith("|none"), "no focus outline: " + seen[6]);
   // The gated file input and Upload do not take part before a T-Deck is connected.
   await p.keyboard.press("Tab");
   const next = await p.evaluate(() => document.activeElement.id || document.activeElement.textContent);

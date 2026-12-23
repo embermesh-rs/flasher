@@ -95,6 +95,18 @@ describe("update page boot, real wasm", () => {
     });
   });
 
+  it("accepts a package marked signed (any key): the signature is the T-Deck's to check", async () => {
+    const dev = new SimDevice();
+    const m = await bootConnected(dev);
+    const pkg = otaPackage({ unsigned: false });
+    pkg.fill(0xa5, 96, 160); // a signature, by whatever key
+    const p = m.chooseFile(fileOf(pkg));
+    await tick();
+    dev.pushCheck({ version: "v1.20.0.0", trust: 1 });
+    await p;
+    expect(m.snapshot.file).toMatchObject({ kind: "ready", local: { unsigned: false } });
+  });
+
   it("refuses a plain .bin as not an EmberMesh file, and writes nothing", async () => {
     const dev = new SimDevice();
     const m = await bootConnected(dev);

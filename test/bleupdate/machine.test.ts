@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BEGIN_TIMEOUT_MS,
+  CHECK_GAP_MS,
   CHECK_TIMEOUT_MS,
   RECONNECT_ATTEMPTS,
   RECONNECT_PAUSE_MS,
@@ -69,6 +70,14 @@ async function checked(
   await tick();
   r.dev.pushCheck({ version: "v1.20.0.0", ...check });
   await p;
+}
+
+/** Answer a CHECK the machine is about to send (it spaces them by CHECK_GAP_MS). */
+async function answerCheck(r: Rig, check: { trust?: number; reason?: number } = {}): Promise<void> {
+  await vi.advanceTimersByTimeAsync(CHECK_GAP_MS);
+  await tick();
+  r.dev.pushCheck({ version: "v1.20.0.0", ...check });
+  await tick();
 }
 
 async function begun(r: Rig, size = 1000, session = 1): Promise<void> {
@@ -894,7 +903,10 @@ describe("disconnect mid-upload", () => {
     r.dev.statusFrame = Uint8Array.from([
       1, 6, 17, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0,
     ]); // failed link_lost, session 1
-    await r.m.reconnect();
+    const back = r.m.reconnect();
+    await tick();
+    await answerCheck(r); // the kept file is checked again on the new link
+    await back;
     await tick();
     expect(r.dev.connects).toBe(2);
     expect(r.dev.ops[0]).toMatchObject({ op: "header_put", offset: 0 });
@@ -944,13 +956,16 @@ describe("disconnect mid-upload", () => {
     await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
     await tick();
     expect(r.dev.connects).toBe(2);
+    // The kept file is checked again: not ready until the new link's CHECK answer is in.
     expect(r.m.snapshot).toMatchObject({
       phase: "connected",
       reconnecting: null,
-      file: { kind: "ready" },
+      file: { kind: "checking" },
     });
-    // Nothing was written before INFO and STATUS, and the upload still sends the header again.
-    expect(r.dev.ops).toHaveLength(written);
+    await r.m.upload();
+    expect(r.dev.ops.slice(written).map((o) => o.op)).not.toContain("begin");
+    await answerCheck(r);
+    expect(r.m.snapshot.file.kind).toBe("ready");
     await r.m.upload();
     await tick();
     expect(r.dev.ops.map((o) => o.op)).toContain("begin");
@@ -1076,6 +1091,228 @@ describe("disconnect mid-upload", () => {
     await tick();
     await vi.advanceTimersByTimeAsync(10 * RECONNECT_PAUSE_MS);
     expect(r.m.snapshot.phase).toBe("interrupted");
+    expect(r.dev.connects).toBe(1);
+  });
+});
+
+describe("reconnecting: races and a kept file", () => {
+  /** A chooser the test answers itself. */
+  function manual(first: SimDevice) {
+    const waiting: ((d: SimDevice | null) => void)[] = [];
+    const failing: ((e: unknown) => void)[] = [];
+    let n = 0;
+    const transport = {
+      availability: () => Promise.resolve(true),
+      request: () => {
+        if (n++ === 0) return Promise.resolve(first);
+        return new Promise<SimDevice | null>((res, rej) => {
+          waiting.push(res);
+          failing.push(rej);
+        });
+      },
+    };
+    const m = new UpdateMachine({ transport, inspect });
+    return {
+      m,
+      answer: (d: SimDevice | null) => waiting.shift()?.(d),
+      fail: (e: unknown) => failing.shift()?.(e),
+    };
+  }
+
+  async function chooserOpenThenDrop(a: SimDevice) {
+    const t = manual(a);
+    await t.m.start();
+    await t.m.choose();
+    await tick();
+    const second = t.m.choose(); // the chooser is open
+    await tick();
+    a.drop(); // the link drops under it: recovery of A starts
+    await tick();
+    expect(t.m.snapshot).toMatchObject({ phase: "connecting", reconnecting: { attempt: 1 } });
+    return { ...t, second };
+  }
+
+  it("a device picked while the recovery waits ends it, and a later drop of the new one is handled", async () => {
+    const a = new SimDevice({ name: "T-Deck A" });
+    const b = new SimDevice({ name: "T-Deck B" });
+    const t = await chooserOpenThenDrop(a);
+    t.answer(b);
+    await t.second;
+    await tick();
+    expect(t.m.snapshot).toMatchObject({ phase: "connected", deviceName: "T-Deck B" });
+    await vi.advanceTimersByTimeAsync(10 * RECONNECT_PAUSE_MS);
+    expect(a.connects).toBe(1);
+    // Not swallowed: B's drop is recovered like any other.
+    b.drop();
+    await tick();
+    expect(t.m.snapshot).toMatchObject({ phase: "connecting", reconnecting: { attempt: 1 } });
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    expect(t.m.snapshot).toMatchObject({ phase: "connected", deviceName: "T-Deck B" });
+    expect(b.connects).toBe(2);
+  });
+
+  it("a device picked while the recovery's connection is being made wins", async () => {
+    const a = new SimDevice({ name: "T-Deck A" });
+    const b = new SimDevice({ name: "T-Deck B" });
+    const t = await chooserOpenThenDrop(a);
+    const real = a.connect.bind(a);
+    let release = (): void => undefined;
+    let held: Promise<Awaited<ReturnType<typeof real>>> | null = null;
+    vi.spyOn(a, "connect").mockImplementation(() => {
+      held = new Promise((res) => {
+        release = () => {
+          res(real());
+        };
+      });
+      return held;
+    });
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS); // A's attempt is now in flight
+    t.answer(b);
+    await t.second;
+    await tick();
+    release();
+    await tick();
+    await vi.advanceTimersByTimeAsync(10 * RECONNECT_PAUSE_MS);
+    expect(t.m.snapshot).toMatchObject({ phase: "connected", deviceName: "T-Deck B" });
+    expect(b.link?.dropped).toBe(false);
+    expect(b.connects).toBe(1);
+  });
+
+  it("a chooser closed or failed during a recovery leaves the recovery running", async () => {
+    for (const how of ["closed", "failed"] as const) {
+      const a = new SimDevice();
+      const t = await chooserOpenThenDrop(a);
+      if (how === "closed") t.answer(null);
+      else t.fail(new TransportError("failed", "chooser"));
+      await t.second;
+      expect(t.m.snapshot.phase).toBe("connecting");
+      await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+      await tick();
+      expect(t.m.snapshot.phase).toBe("connected");
+      expect(a.connects).toBe(2);
+    }
+  });
+
+  it("a drop while the file is being read leaves no file, and the late read changes nothing", async () => {
+    const r = rig();
+    await connect(r);
+    let finish = (): void => undefined;
+    const slow: FileLike = {
+      size: 1000,
+      arrayBuffer: () =>
+        new Promise((res) => {
+          finish = () => {
+            res(new ArrayBuffer(1000));
+          };
+        }),
+    };
+    const p = r.m.chooseFile(slow);
+    await tick();
+    expect(r.m.snapshot.file.kind).toBe("reading");
+    r.dev.drop();
+    await tick();
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    finish();
+    await p;
+    expect(r.m.snapshot).toMatchObject({ phase: "connected", file: { kind: "none" } });
+  });
+
+  it("a drop while the file is being checked leaves no file", async () => {
+    const r = rig();
+    await connect(r);
+    const p = r.m.chooseFile(file(1000));
+    await tick();
+    expect(r.m.snapshot.file.kind).toBe("checking");
+    r.dev.drop();
+    await tick();
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    await vi.advanceTimersByTimeAsync(CHECK_TIMEOUT_MS); // the abandoned CHECK gives up
+    await p;
+    expect(r.m.snapshot).toMatchObject({ phase: "connected", file: { kind: "none" } });
+    await r.m.upload();
+    expect(r.dev.ops.map((o) => o.op)).not.toContain("begin");
+  });
+
+  async function dropWithFile(r: Rig): Promise<void> {
+    await connect(r);
+    await checked(r);
+    r.dev.drop();
+    await tick();
+  }
+
+  it("a T-Deck that is blocked when it comes back keeps no file", async () => {
+    const r = rig();
+    await dropWithFile(r);
+    r.dev.info = { ...r.dev.info, flags: F.pinDefault | F.accepting, refuse: 13, flags2: 0 };
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    expect(r.m.snapshot).toMatchObject({
+      phase: "blocked",
+      blocked: "pin_default",
+      file: { kind: "none" },
+    });
+    await r.m.upload();
+    expect(r.dev.ops.map((o) => o.op)).not.toContain("begin");
+  });
+
+  it("a T-Deck that says busy to the new CHECK shows that, not the old verdict", async () => {
+    const r = rig();
+    await dropWithFile(r);
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    await answerCheck(r, { reason: 8 });
+    expect(r.m.snapshot.file).toEqual({ kind: "refused", reason: "busy" });
+    await r.m.upload();
+    expect(r.dev.ops.map((o) => o.op)).not.toContain("begin");
+  });
+
+  it("the new CHECK's verdict replaces the old one", async () => {
+    const r = rig();
+    await dropWithFile(r);
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    await answerCheck(r, { trust: 2 }); // it was signed before; now the T-Deck says unsigned
+    expect(r.m.snapshot.file).toMatchObject({
+      kind: "ready",
+      verdict: { trust: "unsigned" },
+      needsConfirm: true,
+    });
+  });
+
+  it("a file that no longer fits the T-Deck's slot is dropped with a message", async () => {
+    const r = rig();
+    await dropWithFile(r);
+    r.dev.info = { ...r.dev.info, slotMax: 500 };
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "too_large" });
+  });
+
+  it("a changed role is inspected again with the new INFO", async () => {
+    const byRole: InspectOta = (pkg, board, role) => {
+      if (role !== "companion") throw Object.assign(new Error("role"), { code: "E_OTA_ROLE" });
+      return inspect(pkg, board, role);
+    };
+    const r = rig({}, byRole);
+    await dropWithFile(r);
+    r.dev.info = { ...r.dev.info, role: "repeater" };
+    await vi.advanceTimersByTimeAsync(RECONNECT_PAUSE_MS);
+    await tick();
+    expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "wrong_role" });
+    await r.m.upload();
+    expect(r.dev.ops.map((o) => o.op)).not.toContain("begin");
+  });
+
+  it("a drop while blocked returns to the start, and the same T-Deck can be connected again", async () => {
+    const r = rig(withInfo({ flags: F.pinDefault | F.accepting, refuse: 13, flags2: 0 }));
+    await connect(r);
+    expect(r.m.snapshot.phase).toBe("blocked");
+    r.dev.drop();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "idle", note: "link_lost", canConnectAgain: true });
     expect(r.dev.connects).toBe(1);
   });
 });
