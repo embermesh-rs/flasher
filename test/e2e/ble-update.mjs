@@ -4,6 +4,7 @@
 // Usage: NODE_PATH=<node_modules with playwright and axe-core> node test/e2e/ble-update.mjs
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { BASE, assert, checker, launch } from "./lib.mjs";
 
 const require = createRequire(import.meta.url);
@@ -322,7 +323,7 @@ await check("dark theme renders and passes axe", async () => {
 
 const stubBluetooth = (mode) => `
   const hex = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
-  const INFO = hex(${JSON.stringify("010e0001f700f0000020000000c01b00000000006c696c79676f2d746465636b00000000636f6d70616e696f6e0000000000000076312e31392e302e31000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")});
+  const INFO = hex(${JSON.stringify("010e0001f700f0000020000000003000000000006c696c79676f2d746465636b00000000636f6d70616e696f6e0000000000000076312e31392e302e31000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")});
   const view = (u8) => new DataView(u8.buffer.slice(0));
   const ch = (read) => Object.assign(new EventTarget(), {
     value: undefined,
@@ -331,9 +332,15 @@ const stubBluetooth = (mode) => `
     writeValueWithResponse: async () => {}, writeValueWithoutResponse: async () => {},
   });
   window.__calls = [];
+  window.__connects = 0;
   const dev = Object.assign(new EventTarget(), { name: "T-Deck 9C3E", gatt: {
     connected: false,
-    connect: async function () { this.connected = true; return this; },
+    connect: async function () {
+      this.connected = true;
+      window.__connects++;
+      ${mode === "drop" ? `if (window.__connects === 1) setTimeout(() => { this.connected = false; dev.dispatchEvent(new Event("gattserverdisconnected")); }, 800);` : ""}
+      return this;
+    },
     disconnect: function () { this.connected = false; },
     getPrimaryService: async function () {
       return { getCharacteristic: async (u) => u.endsWith("0002-6d2b-4c51-8f0e-3a9b7c5d2e10") ? ch(() => INFO) : ch(() => new Uint8Array(20)) };
@@ -373,6 +380,73 @@ await check("Bluetooth off is said before the chooser", async () => {
   const p = await page(undefined, { init: [stubBluetooth("off")] });
   await p.goto(URL_);
   await p.locator("#conn-err").filter({ hasText: "Bluetooth is off on this computer." }).waitFor();
+});
+
+/** A valid unsigned .ota for the stub's T-Deck: header and a small ESP-IDF app image (sha-256 inside). */
+function realOta() {
+  const body = Buffer.alloc(2000, 0x5a);
+  body[0] = 0xe9;
+  body.writeUInt16LE(9, 12);
+  const b = Buffer.alloc(160);
+  b.write("EMBEROTA", 0);
+  b.writeUInt16LE(1, 8);
+  b.writeUInt16LE(1, 10);
+  b.write("lilygo-tdeck", 12);
+  b.write("companion", 28);
+  b.write("1.20.0.0", 44);
+  b.writeUInt32LE(body.length, 60);
+  createHash("sha256").update(body).digest().copy(b, 64);
+  return { name: "update.ota", mimeType: "application/octet-stream", buffer: Buffer.concat([b, body]) };
+}
+
+// The built page with its own wasm (no demo inspector): the file check is em-web's.
+await check("real page: a valid .ota passes the local check (not 'not an EmberMesh .ota file')", async () => {
+  const p = await page(undefined, { init: [stubBluetooth("ok")] });
+  await p.goto(URL_);
+  await btn(p, "Choose T-Deck").click();
+  await p.locator("#conn dl").waitFor();
+  await p.locator("#file").setInputFiles(realOta());
+  // The stub T-Deck never answers CHECK, so the page ends at "did not answer": it got past the local check.
+  await p.locator("#file-err").filter({ hasText: "The T-Deck did not answer" }).waitFor({ timeout: 20_000 });
+  const t = await p.locator("main").innerText();
+  assert(!t.includes("not an EmberMesh"), t);
+  assert(p.errors.length === 0, p.errors.join(";"));
+});
+
+await check("real page: a plain .bin is refused as not an EmberMesh file", async () => {
+  const p = await page(undefined, { init: [stubBluetooth("ok")] });
+  await p.goto(URL_);
+  await btn(p, "Choose T-Deck").click();
+  await p.locator("#conn dl").waitFor();
+  await p.locator("#file").setInputFiles({ name: "app.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(4096, 7) });
+  await p.locator("#file-err").filter({ hasText: "This is not an EmberMesh .ota file." }).waitFor({ timeout: 20_000 });
+});
+
+if (process.env.OTA_FILE) {
+  await check(`real page: the dev file ${process.env.OTA_FILE} passes the local check`, async () => {
+    const p = await page(undefined, { init: [stubBluetooth("ok")] });
+    await p.goto(URL_);
+    await btn(p, "Choose T-Deck").click();
+    await p.locator("#conn dl").waitFor();
+    await p.locator("#file").setInputFiles(process.env.OTA_FILE);
+    await p.locator("#file-err").filter({ hasText: /did not answer|different board|different kind|too large/ }).waitFor({ timeout: 20_000 });
+    const t = await p.locator("main").innerText();
+    assert(!t.includes("not an EmberMesh"), t);
+    console.log("      dev file page text:", (await p.locator("#file-err").innerText()).trim());
+  });
+}
+
+await check("real page: a link that drops while connected is reopened without the chooser", async () => {
+  const p = await page(undefined, { init: [stubBluetooth("drop")] });
+  await p.goto(URL_);
+  await btn(p, "Choose T-Deck").click();
+  await p.locator("#conn dl").waitFor();
+  await p.getByText("Reconnecting").first().waitFor({ timeout: 5000 });
+  await p.waitForFunction(() => window.__connects === 2, undefined, { timeout: 10_000 });
+  await p.locator("#conn dl").waitFor();
+  assert((await p.evaluate(() => window.__calls.length)) === 1, "the chooser opened again");
+  assert(!(await bodyText(p)).includes("Choose the T-Deck again"), "message shown");
+  await shot(p, "reconnected-real-transport");
 });
 
 // ---- frame-buster ----

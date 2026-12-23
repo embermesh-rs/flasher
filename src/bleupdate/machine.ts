@@ -13,6 +13,8 @@
 //  - A STATE left over from an earlier session on this link is ignored.
 //  - There is no Cancel once the T-Deck is waiting for its owner (`await_decision`).
 //  - An upload never resumes: after a disconnect it starts again from byte 0.
+//  - A link that drops while connected (before an upload) is re-opened by the page itself, a few
+//    times, to the same device; it goes through `#bringUp`, so INFO and STATUS come first again.
 import type { InspectOta, OtaInspected } from "../wasm/ota-inspect";
 import {
   fileProblemFor,
@@ -103,6 +105,10 @@ export interface Snapshot {
   /** The disconnect happened during the upload itself, so nothing can have been installed. */
   interruptedUpload: boolean;
   reconnectFailed: boolean;
+  /** The link dropped before an upload and the page is opening it again (attempt of `of`). */
+  reconnecting: { attempt: number; of: number } | null;
+  /** Idle after the page gave up reconnecting: "Connect again" needs no chooser. */
+  canConnectAgain: boolean;
   /** Installed: the version the T-Deck reported in its check. */
   installedVersion: string;
   /** The link closed after install without a restart notice; probably the T-Deck restarting. */
@@ -124,6 +130,11 @@ export interface MachineDeps {
   /** Null when the browser has no Web Bluetooth. */
   transport: Transport | null;
   inspect: InspectOta;
+  /**
+   * Resolves when `inspect` can be used (the wasm is loaded); awaited before each file check, so a
+   * failed load is tried again at the next file. Absent: `inspect` is always ready.
+   */
+  ready?: () => Promise<void>;
 }
 
 /** How long to wait for the T-Deck to answer CHECK. */
@@ -134,6 +145,12 @@ export const CHECK_GAP_MS = 1000;
 export const BEGIN_TIMEOUT_MS = 15_000;
 /** The T-Deck notifies at least once a second while receiving. */
 export const STALL_TIMEOUT_MS = 15_000;
+/** How often the page opens a dropped link again before it gives up. */
+export const RECONNECT_ATTEMPTS = 3;
+/** The pause before each of those attempts. */
+export const RECONNECT_PAUSE_MS = 1500;
+/** A link that stayed up this long starts the attempt count again. */
+export const RECONNECT_STABLE_MS = 30_000;
 /** How long the T-Deck gets to restart before the page offers "Connect again". */
 export const RESTART_WAIT_MS = 20_000;
 
@@ -157,6 +174,8 @@ const FRESH: Snapshot = {
   interruptedAt: null,
   interruptedUpload: false,
   reconnectFailed: false,
+  reconnecting: null,
+  canConnectAgain: false,
   installedVersion: "",
   closedAfterInstall: false,
   canReconnect: false,
@@ -200,6 +219,7 @@ const TERMINAL_PHASES: readonly Phase[] = ["installed", "restarting"];
 export class UpdateMachine {
   readonly #transport: Transport | null;
   readonly #inspect: InspectOta;
+  readonly #ready: (() => Promise<void>) | undefined;
   readonly #listeners = new Set<(s: Snapshot) => void>();
   readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -223,6 +243,10 @@ export class UpdateMachine {
   #acked = 0;
   #total = 0;
   #pumping = false;
+  /** Held while the page reopens a dropped link; dispose and a new choice drop it. */
+  #recovery: object | null = null;
+  #reconnectsUsed = 0;
+  #connectedAt = 0;
   #stopPump = false;
 
   #checkWaiter: ((c: CheckStatus) => void) | null = null;
@@ -233,6 +257,7 @@ export class UpdateMachine {
   constructor(deps: MachineDeps) {
     this.#transport = deps.transport;
     this.#inspect = deps.inspect;
+    this.#ready = deps.ready;
   }
 
   get snapshot(): Snapshot {
@@ -277,8 +302,19 @@ export class UpdateMachine {
     if (device === null) return;
     this.#pkg = null;
     this.#device = device;
+    this.#reconnectsUsed = 0;
     const r = await this.#bringUp(device, false);
     if (r.ok === false) this.#set({ phase: "idle", note: r.note });
+  }
+
+  /** After the page gave up reconnecting: connect to the same T-Deck, without the chooser. */
+  async connectAgain(): Promise<void> {
+    const device = this.#device;
+    if (device === null || this.#choosing || !this.#snap.canConnectAgain) return;
+    if (this.#snap.phase !== "idle") return;
+    this.#reconnectsUsed = 0;
+    const r = await this.#bringUp(device, false);
+    if (r.ok === false) this.#set({ phase: "idle", note: r.note, canConnectAgain: true });
   }
 
   /** Re-read INFO on the current link and re-evaluate (also used after a failure or install). */
@@ -336,6 +372,16 @@ export class UpdateMachine {
       return;
     }
     if (epoch !== this.#epoch) return;
+    if (this.#ready !== undefined) {
+      try {
+        await this.#ready();
+      } catch {
+        // The wasm did not load: that is the page's trouble, not the file's. The next file retries.
+        bad("unavailable");
+        return;
+      }
+      if (epoch !== this.#epoch) return;
+    }
     let local: OtaInspected;
     try {
       local = this.#inspect(pkg, info.board, info.role);
@@ -503,6 +549,7 @@ export class UpdateMachine {
   /** Tear down: timers, listeners and the link. */
   dispose(): void {
     this.#epoch++;
+    this.#recovery = null;
     for (const t of this.#timers.values()) clearTimeout(t);
     this.#timers.clear();
     this.#checkWaiter = null;
@@ -525,7 +572,11 @@ export class UpdateMachine {
     ].includes(this.#snap.phase);
   }
 
-  async #bringUp(device: UpdateDevice, keepFile: boolean): Promise<BringUp> {
+  async #bringUp(
+    device: UpdateDevice,
+    keepFile: boolean,
+    reconnecting: Snapshot["reconnecting"] = null,
+  ): Promise<BringUp> {
     const epoch = ++this.#epoch;
     this.#clearTimers();
     this.#dropLink();
@@ -535,7 +586,7 @@ export class UpdateMachine {
     const file = this.#snap.file;
     const keep = keepFile && this.#pkg !== null && file.kind === "ready" ? file : null;
     if (keep === null) this.#pkg = null;
-    this.#set({ ...FRESH, phase: "connecting", deviceName: name });
+    this.#set({ ...FRESH, phase: "connecting", deviceName: name, reconnecting });
 
     let link: Link;
     try {
@@ -600,6 +651,7 @@ export class UpdateMachine {
     }
     if (epoch !== this.#epoch) return { ok: "stopped" };
     this.#lastSession = baseline?.mine === true ? baseline.session : null;
+    this.#connectedAt = Date.now();
     this.#applyInfo(info, keep);
     // A page that reconnects sees its own staged image and countdown.
     if (baseline?.mine === true && this.#snap.phase === "connected") {
@@ -695,14 +747,84 @@ export class UpdateMachine {
         this.#startRestartTimer();
         return;
       case "connected":
-      case "blocked":
+        if (this.#startRecovery(s)) return;
+        this.#pkg = null;
+        this.#set({
+          ...FRESH,
+          deviceName: s.deviceName,
+          note: "link_lost",
+          canConnectAgain: this.#device !== null,
+        });
+        return;
       case "pairing":
       case "connecting":
+        // While the page is reopening the link, the attempt in `#bringUp` ends and the recovery
+        // loop counts it.
+        if (this.#recovery !== null) return;
+        this.#pkg = null;
+        this.#set({ ...FRESH, deviceName: s.deviceName, note: "link_lost" });
+        return;
+      case "blocked":
         this.#pkg = null;
         this.#set({ ...FRESH, deviceName: s.deviceName, note: "link_lost" });
         return;
       default:
         return;
+    }
+  }
+
+  /**
+   * The link dropped while connected (the user may still be picking a file): open it again, to
+   * the same device, a bounded number of times. False when there is nothing to try.
+   */
+  #startRecovery(was: Snapshot): boolean {
+    const device = this.#device;
+    if (device === null) return false;
+    if (Date.now() - this.#connectedAt >= RECONNECT_STABLE_MS) this.#reconnectsUsed = 0;
+    if (this.#reconnectsUsed >= RECONNECT_ATTEMPTS) return false;
+    // Only a file that was checked is worth keeping; its bytes are still held in `#pkg`.
+    const kept = was.file.kind === "ready" && this.#pkg !== null ? was.file : null;
+    const token = {};
+    this.#recovery = token;
+    void this.#recover(token, device, was.deviceName, kept);
+    return true;
+  }
+
+  async #recover(
+    token: object,
+    device: UpdateDevice,
+    deviceName: string,
+    kept: Extract<FileView, { kind: "ready" }> | null,
+  ): Promise<void> {
+    while (this.#recovery === token && this.#reconnectsUsed < RECONNECT_ATTEMPTS) {
+      const attempt = ++this.#reconnectsUsed;
+      const reconnecting = { attempt, of: RECONNECT_ATTEMPTS };
+      this.#set({
+        ...FRESH,
+        phase: "connecting",
+        deviceName,
+        file: kept ?? { kind: "none" },
+        reconnecting,
+      });
+      await new Promise<void>((resolve) => {
+        this.#timer("reconnect", RECONNECT_PAUSE_MS, resolve);
+      });
+      if (this.#recovery !== token) return;
+      const r = await this.#bringUp(device, kept !== null, reconnecting);
+      if (this.#recovery !== token) return;
+      // Connected, blocked, or the wrong device: whatever it is, the page shows it as usual.
+      if (r.ok === true || this.#snap.phase === "wrong_device") break;
+    }
+    if (this.#recovery !== token) return;
+    this.#recovery = null;
+    if (this.#snap.phase === "connecting" || this.#snap.phase === "pairing") {
+      this.#pkg = null;
+      this.#set({
+        ...FRESH,
+        deviceName,
+        note: "link_lost",
+        canConnectAgain: true,
+      });
     }
   }
 

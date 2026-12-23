@@ -556,7 +556,12 @@ get a page that says so. It never touches a USB port.
    for the T-Deck's Bluetooth PIN. Bluetooth updates need a PIN of your own: if the T-Deck still has
    123456, or was paired while it did, the page tells you how to fix it (Settings, Bluetooth, PIN on the
    T-Deck, then restart it and pair again).
-2. **Choose the file.** The page checks the file on your computer and asks the T-Deck about its header.
+   If the Bluetooth link drops while you are choosing the file (some computers do this), the page opens
+   it again by itself, up to three times, and keeps a file it has already checked. If it cannot, it says
+   so and offers **Connect again**, which needs no list. A link that drops during an upload is not
+   reopened by itself (see step 4).
+2. **Choose the file.** The page checks the file on your computer (it loads the same checking code as
+   the other pages, so the first file can take a moment) and asks the T-Deck about its header.
    A file that is not signed with the T-Deck's key, or is not newer than the running version, is
    marked, and the T-Deck will ask you to confirm on its own screen.
 3. **Upload.** Cancel is offered while the file is sent. Once the T-Deck is waiting for you, there is

@@ -1,0 +1,151 @@
+// The page's real boot path with the real vendored wasm and a simulated T-Deck: the file check is
+// em-web's `inspectOta`, not a stand-in. (The demo and the machine tests inject a fake inspector,
+// which is how a page that never loaded its wasm once refused every .ota file.) Only the wasm
+// loading plumbing is replaced: `initEm` fetches the file by URL, which Node cannot do; the
+// browser test (test/e2e/ble-update.mjs) covers that part against the built site.
+import { createHash } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { boot } from "../../src/bleupdate/boot";
+import type { FileLike, UpdateMachine } from "../../src/bleupdate/machine";
+import { SimDevice, simTransport } from "../../src/bleupdate/sim";
+import { loadEm } from "../load-em";
+
+const hooks = vi.hoisted(() => ({
+  page: vi.fn(),
+  initEm: vi.fn(),
+}));
+
+vi.mock("../../src/bleupdate/view", () => ({
+  mountFramed: vi.fn(),
+  mountUnsupported: vi.fn(),
+  mountUpdatePage: hooks.page,
+}));
+vi.mock("../../src/wasm/em", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/wasm/em")>()),
+  initEm: hooks.initEm,
+}));
+
+/** A 160-byte header (em-app ota_image.rs) and an app image: ESP-IDF magic, ESP32-S3 chip id. */
+function otaPackage(opts: { board?: string; role?: string; unsigned?: boolean } = {}): Uint8Array {
+  const body = Buffer.alloc(2000, 0x5a);
+  body[0] = 0xe9;
+  body.writeUInt16LE(9, 12);
+  const h = Buffer.alloc(160);
+  h.write("EMBEROTA", 0, "latin1");
+  h.writeUInt16LE(1, 8);
+  h.writeUInt16LE(opts.unsigned === false ? 0 : 1, 10);
+  h.write(opts.board ?? "lilygo-tdeck", 12, "latin1");
+  h.write(opts.role ?? "companion", 28, "latin1");
+  h.write("1.20.0.0", 44, "latin1");
+  h.writeUInt32LE(body.length, 60);
+  createHash("sha256").update(body).digest().copy(h, 64);
+  return new Uint8Array(Buffer.concat([h, body]));
+}
+
+function fileOf(bytes: Uint8Array): FileLike {
+  return { size: bytes.length, arrayBuffer: () => Promise.resolve(bytes.slice().buffer) };
+}
+
+async function tick(): Promise<void> {
+  for (let i = 0; i < 400; i++) await Promise.resolve();
+}
+
+async function bootConnected(dev: SimDevice): Promise<UpdateMachine> {
+  const self = {};
+  boot({
+    win: { top: self, self, location: { href: "https://flasher.example/update.html" } } as never,
+    nav: {} as Navigator,
+    root: {} as HTMLElement,
+    transport: simTransport(dev),
+  });
+  const machine = hooks.page.mock.calls[0]?.[1] as UpdateMachine;
+  await machine.start();
+  await machine.choose();
+  await tick();
+  expect(machine.snapshot.phase).toBe("connected");
+  return machine;
+}
+
+beforeEach(() => {
+  hooks.initEm.mockImplementation(() => {
+    loadEm();
+    return Promise.resolve();
+  });
+});
+afterEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("update page boot, real wasm", () => {
+  it("starts loading the wasm at page load", async () => {
+    await bootConnected(new SimDevice());
+    expect(hooks.initEm).toHaveBeenCalled();
+  });
+
+  it("accepts a valid unsigned .ota and asks the T-Deck about it", async () => {
+    const dev = new SimDevice();
+    const m = await bootConnected(dev);
+    const p = m.chooseFile(fileOf(otaPackage()));
+    await tick();
+    dev.pushCheck({ version: "v1.20.0.0" });
+    await p;
+    expect(m.snapshot.file).toMatchObject({
+      kind: "ready",
+      local: { board: "lilygo-tdeck", role: "companion", unsigned: true },
+    });
+  });
+
+  it("refuses a plain .bin as not an EmberMesh file, and writes nothing", async () => {
+    const dev = new SimDevice();
+    const m = await bootConnected(dev);
+    const bin = Uint8Array.from({ length: 4096 }, (_, i) => (i * 31 + 7) & 0xff);
+    await m.chooseFile(fileOf(bin));
+    expect(m.snapshot.file).toEqual({ kind: "bad", problem: "not_ota" });
+    expect(dev.ops).toEqual([]);
+  });
+
+  it("names a package for another board as that, not as 'not an .ota'", async () => {
+    const m = await bootConnected(new SimDevice());
+    await m.chooseFile(fileOf(otaPackage({ board: "xiao-esp32s3" })));
+    expect(m.snapshot.file).toEqual({ kind: "bad", problem: "wrong_board" });
+  });
+
+  it("a wasm that fails to load does not blame the file, and the next file retries", async () => {
+    // The load at page load fails, and so does the one for the first file.
+    let failures = 2;
+    hooks.initEm.mockImplementation(() => {
+      if (failures > 0) {
+        failures--;
+        return Promise.reject(new Error("offline"));
+      }
+      loadEm();
+      return Promise.resolve();
+    });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dev = new SimDevice();
+    const m = await bootConnected(dev);
+    await m.chooseFile(fileOf(otaPackage()));
+    expect(m.snapshot.file).toEqual({ kind: "bad", problem: "unavailable" });
+    const p = m.chooseFile(fileOf(otaPackage()));
+    await tick();
+    dev.pushCheck({ version: "v1.20.0.0" });
+    await p;
+    expect(m.snapshot.file.kind).toBe("ready");
+  });
+
+  it("the demo does not load the wasm", () => {
+    const self = {};
+    boot({
+      win: { top: self, self, location: { href: "https://flasher.example/update.html" } } as never,
+      nav: {} as Navigator,
+      root: {} as HTMLElement,
+      demo: {
+        transport: simTransport(new SimDevice()),
+        inspect: () => {
+          throw new Error("unused");
+        },
+      },
+    });
+    expect(hooks.initEm).not.toHaveBeenCalled();
+  });
+});

@@ -137,6 +137,21 @@ export const FILE_PROBLEM_TEXT: Record<FileProblem, string> = {
   no_answer: "The T-Deck did not answer. Keep it close and choose the file again.",
 };
 
+/** The `E_OTA_*` codes that say the file itself is not an update for this T-Deck's format. */
+const NOT_OTA_CODES: readonly string[] = [
+  "E_OTA_MAGIC",
+  "E_OTA_FORMAT",
+  "E_OTA_NOT_APP",
+  "E_OTA_TEXT",
+  "E_OTA_UNSIGNED",
+  "E_OTA_SIGNATURE",
+];
+
+/**
+ * What to tell the user about an error from the file check. Only a code that means a bad file says
+ * so; an error without a known code (the wasm not loaded, a bug) is the page's problem, not the
+ * file's, and must not blame the file.
+ */
 export function fileProblemFor(code: string): FileProblem {
   switch (code) {
     case "E_OTA_TOO_LARGE":
@@ -148,10 +163,8 @@ export function fileProblemFor(code: string): FileProblem {
       return "wrong_board";
     case "E_OTA_ROLE":
       return "wrong_role";
-    case "E_OTA_UNAVAILABLE":
-      return "unavailable";
     default:
-      return "not_ota";
+      return NOT_OTA_CODES.includes(code) ? "not_ota" : "unavailable";
   }
 }
 
