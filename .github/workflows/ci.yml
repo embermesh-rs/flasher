@@ -6,11 +6,11 @@ on:
   workflow_call: # reused by docker.yml as the gate before publishing
 permissions:
   contents: read
-# Cancel superseded runs of the same pull request. docker.yml's group has another prefix (docker-),
-# so a run it calls never cancels its caller.
+# Cancel superseded runs of the same pull request. Every other run (docker.yml's gate, a manual or
+# em-web-update dispatch) has a group of its own, so nothing cancels it.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 jobs:
   check:
     runs-on: ubuntu-24.04
