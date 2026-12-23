@@ -11,10 +11,15 @@ function panels(doc: FakeDocument): { mine: FakeElement; other: FakeElement } {
 const link = (): FakeElement =>
   h("button", { "data-key": "report-link" }, "Report") as unknown as FakeElement;
 
+/** The fake has no text fields, so nothing is an instance of this. */
+class NoField {
+  selectionStart = null;
+}
+
 describe("snapshotFocus", () => {
   beforeEach(() => {
-    vi.stubGlobal("HTMLInputElement", class {});
-    vi.stubGlobal("HTMLTextAreaElement", class {});
+    vi.stubGlobal("HTMLInputElement", NoField);
+    vi.stubGlobal("HTMLTextAreaElement", NoField);
   });
   afterEach(() => {
     vi.unstubAllGlobals();
