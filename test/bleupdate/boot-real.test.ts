@@ -4,6 +4,7 @@
 // loading plumbing is replaced: `initEm` fetches the file by URL, which Node cannot do; the
 // browser test (test/e2e/ble-update.mjs) covers that part against the built site.
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { boot } from "../../src/bleupdate/boot";
 import type { FileLike, UpdateMachine } from "../../src/bleupdate/machine";
@@ -26,8 +27,11 @@ vi.mock("../../src/wasm/em", async (importOriginal) => ({
 }));
 
 /** A 160-byte header (em-app ota_image.rs) and an app image: ESP-IDF magic, ESP32-S3 chip id. */
-function otaPackage(opts: { board?: string; role?: string; unsigned?: boolean } = {}): Uint8Array {
-  const body = Buffer.alloc(2000, 0x5a);
+function otaPackage(
+  opts: { board?: string; role?: string; unsigned?: boolean; bodyLen?: number } = {},
+): Uint8Array {
+  const body = Buffer.alloc(opts.bodyLen ?? 2000, 0x5a);
+  for (let i = 16; i < body.length; i++) body[i] = (i * 31 + 7) & 0xff;
   body[0] = 0xe9;
   body.writeUInt16LE(9, 12);
   const h = Buffer.alloc(160);
@@ -160,4 +164,54 @@ describe("update page boot, real wasm", () => {
     });
     expect(hooks.initEm).not.toHaveBeenCalled();
   });
+});
+
+// A whole upload against the simulated T-Deck, which keeps the firmware's rules for DATA (full
+// chunks, in order, inside the credit window, the image only, an app image's first bytes) and
+// checks the image's SHA-256 against the header's at the end.
+/** A real T-Deck package to upload as well: `OTA_FILE=<path> npm test` (skipped without it). */
+const REAL_FILE = process.env["OTA_FILE"] ?? "";
+
+async function uploadAll(bytes: Uint8Array): Promise<{ m: UpdateMachine; dev: SimDevice }> {
+  const dev = new SimDevice({
+    auto: true,
+    stepMs: 1,
+    info: { slotMax: 0x30_0000, version: "1.19.0.1" },
+  });
+  const m = await bootConnected(dev);
+  await m.chooseFile(fileOf(bytes));
+  expect(m.snapshot.file.kind).toBe("ready");
+  await m.upload();
+  await vi.waitFor(
+    () => {
+      expect(["await_decision", "installed", "restarting", "failed"]).toContain(m.snapshot.phase);
+    },
+    { timeout: 40_000, interval: 20 },
+  );
+  return { m, dev };
+}
+
+describe("a whole upload, real wasm, T-Deck rules", () => {
+  it("sends a valid package's image to the end and reaches the owner's confirmation", async () => {
+    const pkg = otaPackage({ bodyLen: 300_000 });
+    const { m, dev } = await uploadAll(pkg);
+    expect(dev.violations).toEqual([]);
+    expect(m.snapshot).toMatchObject({ phase: "await_decision", failure: null });
+    expect(dev.image).toEqual(pkg.subarray(160));
+    expect(dev.data[0]).toMatchObject({ offset: 0 });
+    expect(m.snapshot.progress).toMatchObject({ acked: 300_000, total: 300_000 });
+  }, 60_000);
+
+  it.skipIf(!existsSync(REAL_FILE))(
+    "sends the real dev file to the end",
+    async () => {
+      const pkg = new Uint8Array(readFileSync(REAL_FILE));
+      const { m, dev } = await uploadAll(pkg);
+      expect(dev.violations).toEqual([]);
+      expect(m.snapshot).toMatchObject({ phase: "await_decision", failure: null });
+      expect(dev.image).toEqual(pkg.subarray(160));
+      expect(m.snapshot.progress).toMatchObject({ total: pkg.length - 160 });
+    },
+    60_000,
+  );
 });

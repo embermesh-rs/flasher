@@ -471,6 +471,8 @@ export function mountUpdatePage(
     const first4 = f.local.sha256.slice(0, 4);
     if (f.downgrade) {
       const unknown = f.verdict.newer === "unknown";
+      const same = f.verdict.newer === "same";
+      const was = running === "" ? "an unknown version" : q(running);
       out.push(
         h(
           "div",
@@ -478,10 +480,16 @@ export function mountUpdatePage(
           h(
             "p",
             {},
-            h("strong", {}, unknown ? "Version unknown. " : "DOWNGRADE. "),
+            h(
+              "strong",
+              {},
+              unknown ? "Version unknown. " : same ? "Same version. " : "DOWNGRADE. ",
+            ),
             unknown
               ? `This file's version could not be compared with the running ${running === "" ? "version" : q(running)}. You will need to confirm on the T-Deck.`
-              : `This is ${q(f.verdict.version)}, the T-Deck runs ${running === "" ? "an unknown version" : q(running)}. You will need to confirm on the T-Deck.`,
+              : same
+                ? `This is ${q(f.verdict.version)}, the version the T-Deck already runs. You will need to confirm on the T-Deck.`
+                : `This is ${q(f.verdict.version)}, the T-Deck runs ${was}. You will need to confirm on the T-Deck.`,
           ),
         ),
       );
