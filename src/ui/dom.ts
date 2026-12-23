@@ -60,11 +60,13 @@ export function fill(el: Element, ...children: Child[]): void {
 
 /**
  * Remember which keyed control has focus, and give a function that puts focus back on the
- * equivalent control after a re-render. Controls opt in with `data-key`.
+ * equivalent control after a re-render. Controls opt in with `data-key`. Focus outside `root` is
+ * left alone, also when a control there has the same key.
  */
 export function snapshotFocus(root: ParentNode = document): () => void {
   const active = document.activeElement;
-  const key = active instanceof HTMLElement ? (active.dataset["key"] ?? null) : null;
+  const key =
+    active instanceof HTMLElement && root.contains(active) ? (active.dataset["key"] ?? null) : null;
   if (key === null) return () => undefined;
   const sel =
     active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
