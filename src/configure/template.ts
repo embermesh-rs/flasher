@@ -51,7 +51,11 @@ export function readTemplate(bytes: Uint8Array): LoadedTemplate {
   if (!isObject(data) || data["type"] !== KIND || !isObject(data["settings"]))
     throw new Error("This file is not a repeater template.");
   if (data["version"] !== VERSION)
-    throw new Error("This template was made by a newer version of this page.");
+    throw new Error(
+      typeof data["version"] === "number" && data["version"] > VERSION
+        ? "This template was made by a newer version of this page."
+        : "This template has a version that this page does not know.",
+    );
   const values = new Map<FieldId, string>();
   const refused: string[] = [];
   for (const f of allowed) {

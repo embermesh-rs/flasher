@@ -3,10 +3,11 @@
 import { FsaError, saveFile } from "../transport/fsa";
 import { USB_IDS } from "../transport/usb-ids";
 import { roleLabel } from "../drivers/node-version";
-import { fill, h } from "../ui/dom";
+import { fill, h, type Child } from "../ui/dom";
 import { header, pageNav } from "../ui/header";
 import { field, lineLimit, type FieldId, type FormRole } from "./fields";
-import { createForm, type FormView } from "./form-view";
+import { createForm } from "./form-view";
+import { isolated, visible } from "./lines";
 import { FormModel } from "./model";
 import {
   checkBack,
@@ -14,17 +15,20 @@ import {
   identify,
   readSettings,
   save,
+  startedAfter,
   txMaxFrom,
   type Change,
   type Found,
   type SaveResult,
+  type Transmit,
 } from "./node";
 import { presetNames } from "./presets";
+import { onlyReads } from "./secrets";
 import { Scrollback } from "./scrollback";
-import { SerialSession, type Ports } from "./session";
+import { SerialSession, SessionError, type Ports } from "./session";
 import { MAX_TEMPLATE_BYTES, makeTemplate, readTemplate } from "./template";
 import { createTerminal } from "./terminal-view";
-import { actions, askPerson, button, heading } from "./ui";
+import { actions, askPerson, button, heading, shown } from "./ui";
 
 /** EmberMesh and MeshCore nodes, their bridges and probes. Any other port is behind a second button. */
 const NODE_PORTS: SerialPortFilter[] = [
@@ -38,6 +42,18 @@ const NODE_PORTS: SerialPortFilter[] = [
 
 type NodeInfo = Extract<Found, { kind: "node" }>;
 type View = "configure" | "terminal";
+
+/** A save that the connection did not survive. */
+interface CutSave {
+  /** The node confirmed these. */
+  saved: FieldId[];
+  /** On its way when the connection was lost: the node may have it or not. */
+  doubt: Change | null;
+  unsent: FieldId[];
+}
+
+/** The firmware waits 2 s after `reboot` before it resets (embermesh docs/cli.md). */
+const REBOOT_MS = 3000;
 
 const DEMO_NOTICE =
   "DEMO: this page talks to a simulated node. Nothing here can connect to or change a real device.";
@@ -59,15 +75,20 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
 
   let node: NodeInfo | null = null;
   let model: FormModel | null = null;
-  let form: FormView | null = null;
   /** What the form's side is doing; a late step of an older run is dropped. */
   let run = 0;
   let step: "off" | "busy" | "problem" | "edit" | "review" | "saving" | "saved" | "away" = "off";
   let restarting = false;
+  /** The node said it would restart, and this page has not seen the result yet. */
+  let restartDue = false;
+  let cutSave: CutSave | null = null;
+  /** When the terminal last sent a `reboot`. */
+  let rebootSentAt = 0;
   /** The terminal sent something that may have changed the settings the form shows. */
   let stale = false;
   let warned = false;
   let view: View = "configure";
+  let mounted = false;
 
   const dirty = (): number => model?.changes().length ?? 0;
 
@@ -86,14 +107,12 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
     disconnect() {
       disconnect();
     },
-    send(line) {
-      if (
-        !/^(?:.\S\|)?(?:get |ver|board|clock$|power$|stats-|neighbors|filter(?: rate)?$|help)/.test(
-          line,
-        )
-      )
-        stale = true;
-      return session.send(line);
+    send(line, writing) {
+      return session.send(line, () => {
+        if (!onlyReads(line)) stale = true;
+        if (/reboot/i.test(line)) rebootSentAt = Date.now();
+        writing();
+      });
     },
   });
 
@@ -103,14 +122,34 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
     live.textContent = text;
   };
   const focusHeading = (): void => {
-    if (view === "configure") body.querySelector<HTMLElement>("[data-focus]")?.focus();
+    // The last one: a review has its own heading under the name of the node.
+    if (view === "configure")
+      [...body.querySelectorAll<HTMLElement>("[data-focus]")].at(-1)?.focus();
   };
+  /** The focus must not be lost with what it was on: then a keyboard starts at the top again. */
+  const keepFocus = (): void => {
+    const at = document.activeElement;
+    if (mounted && (at === null || at === document.body)) focusHeading();
+  };
+  /** Show another step of the form's side. */
+  const draw = (...children: Child[]): void => {
+    fill(body, ...children);
+    // What was said about the step before is no longer true.
+    live.textContent = "";
+    keepFocus();
+  };
+  const ask = async (...o: Parameters<typeof askPerson>): Promise<boolean> => {
+    const yes = await askPerson(...o);
+    keepFocus();
+    return yes;
+  };
+  const names = (ids: readonly FieldId[]): string => ids.map((id) => field(id).label).join(", ");
 
   const statusText = (): string => {
     const where =
       node === null || model === null
         ? `Connected at ${String(session.baud)}`
-        : `Connected to ${model.base("name") || "a node without a name"} (${node.board}, ${roleLabel(node.role)})`;
+        : `Connected to ${model.base("name") === "" ? "a node without a name" : isolated(model.base("name"))} (${node.board}, ${roleLabel(node.role)})`;
     switch (session.state) {
       case "closed":
         return "Not connected";
@@ -134,8 +173,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
   };
 
   const card = (title: string, text: string, ...rest: HTMLElement[]): void => {
-    fill(
-      body,
+    draw(
       h(
         "section",
         { class: "card cfg-card" },
@@ -144,6 +182,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
         actions(...rest),
       ),
     );
+    say(`${title}. ${text.replaceAll("\n", " ")}`);
   };
   const openTerminal = (): HTMLElement =>
     button("Open the terminal", { key: "to-terminal" }, () => {
@@ -162,8 +201,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
       : button("Connect", { key: "connect", primary: true }, () => {
           connect(NODE_PORTS);
         });
-    fill(
-      body,
+    draw(
       h(
         "div",
         { class: "cfg-start" },
@@ -175,7 +213,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
             "p",
             { class: "mute" },
             open
-              ? "The terminal has a connection open. This page can use it to read the node's settings."
+              ? "A port is open. Press the button to read the settings of the node on it."
               : "Plug in a node that already runs EmberMesh. You don't have to say which board it is: the node tells this page its board, role and settings.",
           ),
           start,
@@ -233,10 +271,8 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
   function drawBusy(title: string, text: string): (done: number, total: number) => void {
     step = "busy";
     const bar = h("progress", { "aria-label": title });
-    fill(
-      body,
-      h("section", { class: "card cfg-card" }, heading("h1", title), h("p", {}, text), bar),
-    );
+    draw(h("section", { class: "card cfg-card" }, heading("h1", title), h("p", {}, text), bar));
+    say(`${title}. ${text}`);
     return (done, total) => {
       bar.max = total;
       bar.value = done;
@@ -297,7 +333,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
       h(
         "div",
         { class: "board-id" },
-        heading("h1", m.base("name") || "Node without a name"),
+        heading("h1", visible(m.base("name")) || "Node without a name"),
         h("p", { class: "board-state" }, facts()),
       ),
       repeater ? button("Load a template", { key: "tpl-load" }, loadTemplate) : null,
@@ -306,34 +342,54 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
     );
   }
 
-  /** `note` is good news; `stop` is something that went wrong. */
-  function drawEdit(note = "", stop = ""): void {
+  /** What to know before the node goes on the air. It warns, and does not hold anything up. */
+  function airWarning(texts: readonly string[]): HTMLElement | null {
+    return texts.length === 0
+      ? null
+      : h(
+          "div",
+          { class: "cfg-fresh" },
+          h("b", {}, "Before this repeater goes on the air:"),
+          ...texts.map((t) => h("p", {}, t)),
+        );
+  }
+
+  /** `note` is good news; `stop` is something that went wrong, one paragraph for each text. */
+  function drawEdit(note = "", ...stop: string[]): void {
     if (model === null) return;
     const m = model;
     step = "edit";
-    form = createForm(m, {
-      review: drawReview,
-      readAgain: () => {
-        void readAgain();
-      },
-    });
-    fill(
-      body,
+    const wrong = stop.filter((t) => t !== "");
+    draw(
       headBar(m),
       note === "" ? null : h("p", { class: "cfg-live" }, note),
-      stop === "" ? null : h("p", { class: "cfg-stop" }, stop),
+      wrong.length === 0
+        ? null
+        : h("div", { class: "cfg-stop" }, ...wrong.map((t) => h("p", {}, t))),
       m.restartNeeded
         ? h(
             "div",
             { class: "cfg-fresh" },
             h("b", {}, "The node needs a restart. "),
-            "What you saved for the radio or WiFi starts after it.",
+            "Some of what you saved starts after it.",
+            ...m.airWarnings().map((t) => h("p", {}, t)),
             actions(button("Restart the node", { key: "restart" }, () => void restart())),
           )
         : null,
-      form.element,
+      createForm(m, {
+        review: drawReview,
+        readAgain: () => {
+          void readAgain();
+        },
+      }),
     );
-    if (note !== "" || stop !== "") say(`${note} ${stop}`.trim());
+    if (note !== "" || wrong.length > 0) say([note, ...wrong].join(" ").trim());
+  }
+
+  /** Back to the form. What the terminal may have changed is read first. */
+  function toEdit(): void {
+    if (stale) void readAgain();
+    else drawEdit();
   }
 
   function changeList(
@@ -352,8 +408,8 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
           h(
             "span",
             { class: "what" },
-            h("span", { class: "mute" }, `${m.words(c.id, m.base(c.id), true)} to `),
-            m.words(c.id, c.value, false),
+            h("span", { class: "mute" }, shown(m.words(c.id, m.base(c.id), true)), " to "),
+            shown(m.words(c.id, c.value, false)),
           ),
           h("span", { class: "when" }, stateOf(c)),
         ),
@@ -365,10 +421,9 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
     if (model === null) return;
     const m = model;
     const changes = m.changes();
-    const restartAfter = m.needsRestart(changes);
+    const restartAfter = changes.some((c) => m.waits(c.id));
     step = "review";
-    fill(
-      body,
+    draw(
       headBar(m),
       h(
         "section",
@@ -382,7 +437,8 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
           { class: "mute" },
           `The node saves each one as it arrives.${restartAfter ? " Some need a restart, which comes next." : " No restart is needed."}`,
         ),
-        changeList(m, changes, (c) => (field(c.id).restart === true ? "After restart" : "At once")),
+        changeList(m, changes, (c) => (m.waits(c.id) ? "After restart" : "At once")),
+        airWarning(m.airWarnings(changes)),
         h(
           "details",
           {},
@@ -404,23 +460,17 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
             { key: "save", primary: true },
             () => void saveChanges(m, changes),
           ),
-          button("Keep editing", { key: "back" }, () => {
-            drawEdit();
-            focusHeading();
-          }),
+          button("Keep editing", { key: "back" }, toEdit),
         ),
       ),
     );
-    focusHeading();
   }
 
   function drawSaved(rows: HTMLElement, m: FormModel, r: SaveResult): void {
     step = "saved";
     const failed = r.failed;
     const restartNow = m.restartNeeded;
-    const names = (ids: readonly FieldId[]): string => ids.map((id) => field(id).label).join(", ");
-    fill(
-      body,
+    draw(
       headBar(m),
       h(
         "section",
@@ -431,7 +481,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
               "p",
               { class: "mute" },
               restartNow
-                ? "The node accepted every change. The radio and WiFi changes start after a restart."
+                ? `The node accepted every change. ${r.saved.some((id) => m.waits(id)) ? `These start after a restart: ${names(r.saved.filter((id) => m.waits(id)))}.` : "What you saved before still waits for a restart."}`
                 : "The node accepted every change. They are active now.",
             )
           : h(
@@ -442,7 +492,8 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
                 {},
                 failed.reply === null
                   ? "The node did not answer, so this change may or may not be saved."
-                  : `The node refused it: ${failed.reply || "(empty reply)"}`,
+                  : "The node refused it: ",
+                failed.reply === null ? null : shown(failed.reply || "(empty reply)"),
               ),
               h("p", {}, `Saved: ${names(r.saved) || "nothing"}.`),
               h("p", {}, `Not sent: ${names(r.unsent) || "nothing"}.`),
@@ -455,6 +506,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
               `The node accepted these, but did not show the new value when asked: ${names(r.unconfirmed.map((u) => u.id))}. Check them in the form.`,
             ),
         rows,
+        restartNow ? airWarning(m.airWarnings()) : null,
         actions(
           restartNow
             ? button(
@@ -466,27 +518,26 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
           button(
             failed !== null ? "Back to the form" : restartNow ? "Later" : "Done",
             { key: "done", primary: failed !== null || !restartNow },
-            () => {
-              drawEdit();
-              focusHeading();
-            },
+            toEdit,
           ),
         ),
       ),
     );
-    focusHeading();
   }
 
-  function drawAway(): void {
+  function drawAway(cut: boolean): void {
     const wasLost = session.state === "lost";
     step = "away";
+    const back = wasLost
+      ? "The node did not come back by itself. Plug it in, then choose its port again."
+      : restarting
+        ? "The page connects again by itself when the node is back."
+        : `Plug the node in again. The page connects by itself when it is back${node === null ? " and then reads the settings" : ""}.`;
     card(
       restarting ? "Restarting the node" : "The connection was lost",
-      wasLost
-        ? "The node did not come back by itself. Plug it in, then choose its port again."
-        : restarting
-          ? "The page connects again by itself when the node is back."
-          : "Plug the node in again. The page connects by itself when it is back. Passwords you typed have to be typed again.",
+      cut
+        ? `The save was interrupted. When the node is back, this page reads what it saved and tells you.\n${back}`
+        : back,
       button("Choose the port", { key: "resume", primary: wasLost }, resume),
       disconnectButton(),
     );
@@ -498,19 +549,21 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
     o.ports.request(filters).then(
       async (port) => {
         drawBusy("Connecting", "Opening the port...");
-        focusHeading();
         try {
           await session.open(port, 115200);
         } catch (e) {
           drawOff(messageOf(e));
-          focusHeading();
+          say(messageOf(e));
           return;
         }
         await readNode();
       },
       (e: unknown) => {
-        drawOff(isNoChoice(e) ? "No port was chosen." : messageOf(e));
-        say("No port was chosen.");
+        const text = isNoChoice(e) ? "No port was chosen." : messageOf(e);
+        drawOff(text);
+        say(text);
+        // Back to the button, to try again.
+        body.querySelector<HTMLElement>('[data-key="connect"]')?.focus();
       },
     );
   }
@@ -532,8 +585,11 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
     node = null;
     model?.undo();
     model = null;
-    form = null;
     restarting = false;
+    restartDue = false;
+    cutSave = null;
+    rebootSentAt = 0;
+    terminal.drop();
     stale = false;
     warned = false;
   }
@@ -545,12 +601,11 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
         log.note(messageOf(e));
       });
       drawOff();
-      focusHeading();
     };
     const n = dirty();
     if (n === 0) go();
     else
-      void askPerson(
+      void ask(
         "Disconnect without saving?",
         `The form has ${String(n)} unsaved ${n === 1 ? "change" : "changes"}. Disconnecting drops ${n === 1 ? "it" : "them"}.`,
         "Disconnect",
@@ -573,17 +628,15 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
     }
   }
 
-  async function readNode(note = ""): Promise<void> {
+  async function readNode(...notes: string[]): Promise<void> {
     await talk(async (current) => {
       drawBusy("Connecting", "Asking the node what it is...");
-      focusHeading();
       // The terminal may have opened the port at another speed.
       if (session.baud !== 115200) await session.changeBaud(115200);
       const found = await identify(session);
       if (!current()) return;
       if (found.kind !== "node") {
         drawProblem(found);
-        focusHeading();
         return;
       }
       const progress = drawBusy("Connecting", "Reading the settings...");
@@ -593,29 +646,157 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
       model = new FormModel(found.role, settings);
       stale = false;
       drawTerminalStatus();
-      drawEdit("", note);
-      focusHeading();
+      drawEdit("", ...notes);
     });
   }
 
-  /** Read the settings again and keep what the person has changed. */
-  async function readAgain(note = ""): Promise<void> {
+  /** What the node says about its radio after a restart: good news, then what is wrong. */
+  function restartResult(m: FormModel, transmit: Transmit): [note: string, stop: string] {
+    const on = presetNames(m.base("radio"));
+    const settings = on === null ? "your settings" : `the ${on} settings`;
+    switch (transmit) {
+      case "open":
+        return [`Restarted and checked. The node is transmitting on ${settings}.`, ""];
+      case null:
+        return ["Restarted.", "The node did not say whether it transmits."];
+      case "not configured":
+        return ["Restarted.", "The node does not transmit yet: choose a region."];
+      default:
+        return ["Restarted.", `The node does not transmit: ${transmit}.`];
+    }
+  }
+
+  /** Whether the node restarted since something was saved that waits for it. Null: no way to know. */
+  async function hasRestarted(m: FormModel, transmit: Transmit): Promise<boolean | null> {
+    // Its radio still runs the old settings.
+    if (transmit === "pending reboot") return false;
+    return m.restartSince === null ? null : startedAfter(session, m.restartSince);
+  }
+
+  /** What became of a save that was cut off, now that the settings were read again. */
+  function cutResult(m: FormModel, cut: CutSave): string[] {
+    const { doubt } = cut;
+    const saved = [...cut.saved];
+    const unsent = [...cut.unsent];
+    let unsure = "";
+    if (doubt !== null) {
+      if (field(doubt.id).secret === true)
+        unsure = `The node may or may not have saved this one: ${names([doubt.id])}.`;
+      else if (!m.unread.has(doubt.id) && m.base(doubt.id) === doubt.value) {
+        saved.push(doubt.id);
+        m.saved([doubt], { saved: [doubt.id], unconfirmed: [] });
+      } else unsent.unshift(doubt.id);
+    }
+    const passwords = [...(doubt === null ? [] : [doubt.id]), ...cut.unsent].filter(
+      (id) => field(id).secret === true,
+    );
+    return [
+      `The save was interrupted. Saved: ${names(saved) || "nothing"}.${unsent.length === 0 ? "" : ` Not saved: ${names(unsent)}.`}`,
+      unsure,
+      passwords.length === 0
+        ? ""
+        : `This page does not keep passwords when the connection is lost. Type again: ${names(passwords)}.`,
+      unsent.some((id) => field(id).secret !== true)
+        ? "Your other changes that were not saved are still in the form."
+        : "",
+    ];
+  }
+
+  /** The node at the other end is not the one the form was filled in for. */
+  async function otherNode(): Promise<void> {
+    const n = dirty();
+    const cut = cutSave;
+    forget();
+    await readNode(
+      "This is another node than before. These are its settings.",
+      n === 0
+        ? ""
+        : `The ${n === 1 ? "unsaved change" : `${String(n)} unsaved changes`} for the earlier node ${n === 1 ? "was" : "were"} discarded.`,
+      cut === null
+        ? ""
+        : `The save to the earlier node was interrupted. Saved there: ${names(cut.saved) || "nothing"}.`,
+    );
+  }
+
+  /**
+   * Read the settings again and keep what the person has changed. First see that it is still the
+   * same node, and whether it restarted: behind a USB bridge both can change unnoticed.
+   */
+  async function readAgain(note = "", after: "edit" | "review" = "edit"): Promise<void> {
     const m = model;
-    if (m === null) return;
+    const n = node;
+    if (m === null || n === null) return;
     await talk(async (current) => {
+      drawBusy("Reading the settings again", "Your unsaved changes are kept.");
+      // A `reboot` from the terminal: the old answers would come until the node really goes down.
+      const wait = rebootSentAt + REBOOT_MS - Date.now();
+      if (wait > 0) await new Promise((done) => setTimeout(done, wait));
+      if (!current()) return;
+      const back = await checkBack(session, n.key);
+      if (!current()) return;
+      if (back.kind === "other") {
+        await otherNode();
+        return;
+      }
+      if (back.kind === "silent") {
+        // The form stays: what was typed is worth more than a clean page.
+        drawEdit(
+          "",
+          "The node does not answer. Unplug it and plug it in again.",
+          ...(cutSave === null
+            ? []
+            : [`The save was interrupted. Saved: ${names(cutSave.saved) || "nothing"}.`]),
+        );
+        return;
+      }
+      if (back.key !== undefined) n.key = back.key;
       const progress = drawBusy("Reading the settings again", "Your unsaved changes are kept.");
-      focusHeading();
       const settings = await readSettings(session, m.role, progress);
       if (!current()) return;
+      const waiting = m.restartNeeded;
+      const verdict = await hasRestarted(m, settings.transmit);
+      if (!current()) return;
       stale = false;
+      // Without a count of seconds: the radio runs the new settings, and only a restart does that.
+      const restarted = verdict ?? (restartDue || (m.radioWaits && settings.transmit === "open"));
       m.update(settings);
+      if (!restarted) restartDue = false;
+      let good = note;
+      let bad = "";
+      if (restarted && (waiting || restartDue)) {
+        m.restarted(settings.transmit);
+        restartDue = false;
+        [good, bad] = restartResult(m, settings.transmit);
+      }
+      const cut = cutSave === null ? [] : cutResult(m, cutSave);
+      cutSave = null;
       drawTerminalStatus();
-      drawEdit(note);
-      focusHeading();
+      if (after === "review" && m.changes().length > 0 && m.problems().length === 0 && bad === "") {
+        drawReview();
+        say(
+          "The settings were read again, because a command in the terminal may have changed them.",
+        );
+        return;
+      }
+      drawEdit(
+        good,
+        ...cut,
+        bad,
+        back.unsure === true
+          ? "The node did not give its key, so this page cannot tell whether it is the same node as before. Check its name."
+          : "",
+      );
     });
   }
 
   async function saveChanges(m: FormModel, changes: readonly Change[]): Promise<void> {
+    if (stale) {
+      await readAgain("", "review");
+      return;
+    }
+    const release = log.hold(
+      changes.filter((c) => field(c.id).secret === true).map((c) => c.value),
+    );
     await talk(async (current) => {
       step = "saving";
       const states = new Map<FieldId, string>();
@@ -628,8 +809,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
           if (el !== undefined) el.textContent = states.get(c.id) ?? "Waiting";
         });
       };
-      fill(body, headBar(m), h("section", { class: "cfg-review" }, heading("h2", "Saving"), rows));
-      focusHeading();
+      draw(headBar(m), h("section", { class: "cfg-review" }, heading("h2", "Saving"), rows));
       let soFar: readonly FieldId[] = [];
       let r: SaveResult;
       try {
@@ -639,7 +819,22 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
           mark();
         });
       } catch (e) {
-        m.saved(changes, { saved: [...soFar], unconfirmed: [] });
+        const saved = [...soFar];
+        m.saved(changes, { saved, unconfirmed: [] });
+        // Not the same model any more after a Disconnect: then nobody waits for the answer.
+        if (model === m && e instanceof SessionError && e.code === "LOST") {
+          m.dropSecrets();
+          cutSave = {
+            saved,
+            doubt: changes[saved.length] ?? null,
+            unsent: changes.slice(saved.length + 1).map((c) => c.id),
+          };
+          // The port can be back already, after an error that did not close it for good.
+          if (current() && session.state === "open") {
+            await readAgain();
+            return;
+          }
+        }
         throw e;
       }
       m.saved(changes, r);
@@ -653,6 +848,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
       drawTerminalStatus();
       drawSaved(rows, m, r);
     });
+    release();
   }
 
   async function restart(): Promise<void> {
@@ -661,7 +857,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
     if (m === null || n === null) return;
     if (
       dirty() > 0 &&
-      !(await askPerson(
+      !(await ask(
         "Restart with unsaved changes?",
         "Your unsaved changes stay in the form, except passwords. They are not on the node yet.",
         "Restart",
@@ -669,45 +865,42 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
       ))
     )
       return;
+    // The node can have gone away, or another one come, while the question was open.
+    if (model !== m || session.state !== "open") return;
     await talk(async (current) => {
       restarting = true;
       m.dropSecrets();
       drawBusy("Restarting the node", "This takes a few seconds.");
-      focusHeading();
       try {
-        const reply = await session.restart();
+        const reply = await session.restart(() => {
+          restartDue = true;
+        });
+        if (!current()) return;
         if (!/^OK\b/.test(reply)) {
-          drawEdit("", `The node did not restart: ${reply}`);
+          drawEdit("", `The node did not restart: ${isolated(reply)}`);
           return;
         }
-        if (!current()) return;
         drawBusy("Restarting the node", "It is back. Checking the radio...");
         const back = await checkBack(session, n.key);
         if (!current()) return;
         if (back.kind === "other") {
-          forget();
-          await readNode("This is another node than before. These are its settings.");
+          await otherNode();
           return;
         }
         if (back.kind === "silent") {
           drawEdit("", "The node restarted but does not answer. Unplug it and plug it in again.");
           return;
         }
+        if (back.key !== undefined) n.key = back.key;
+        const restarted = await hasRestarted(m, back.transmit);
+        if (!current()) return;
+        restartDue = false;
+        if (restarted === false) {
+          drawEdit("", "The node answers, but it did not restart. Unplug it and plug it in again.");
+          return;
+        }
         m.restarted(back.transmit);
-        const on = presetNames(m.base("radio"));
-        const settings = on === null ? "your settings" : `the ${on} settings`;
-        if (back.transmit === "open")
-          drawEdit(`Restarted and checked. The node is transmitting on ${settings}.`);
-        else if (back.transmit === null)
-          drawEdit("Restarted.", "The node did not say whether it transmits.");
-        else
-          drawEdit(
-            "Restarted.",
-            back.transmit === "not configured"
-              ? "The node does not transmit yet: choose a region."
-              : `The node does not transmit: ${back.transmit}.`,
-          );
-        focusHeading();
+        drawEdit(...restartResult(m, back.transmit));
       } finally {
         restarting = false;
       }
@@ -715,24 +908,9 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
   }
 
   /** The port is back after it went away by itself, or because of a `reboot` from the terminal. */
-  async function returned(): Promise<void> {
-    const n = node;
-    if (n === null) {
-      drawOff();
-      return;
-    }
-    await talk(async (current) => {
-      drawBusy("Connected again", "Checking that it is the same node...");
-      const back = await checkBack(session, n.key);
-      if (!current()) return;
-      if (back.kind === "silent") {
-        forget();
-        drawProblem({ kind: "silent" });
-      } else if (back.kind === "other") {
-        forget();
-        await readNode("This is another node than before. These are its settings.");
-      } else await readAgain("Connected again. The settings were read again.");
-    });
+  function returned(): void {
+    if (node === null) void readNode();
+    else void readAgain("Connected again. The settings were read again.");
   }
 
   function saveTemplate(): void {
@@ -762,14 +940,25 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
         .then((b) => {
           if (model === null || step !== "edit") return;
           const t = readTemplate(b);
-          const n = model.apply(t.values);
+          const { changed, absent } = model.apply(t.values);
+          let note = "";
+          if (changed > 0)
+            note = `The template changed ${changed === 1 ? "1 setting" : `${String(changed)} settings`} in the form. Nothing is saved yet.`;
+          else if (t.values.size > absent.length)
+            note = "The form already has everything in this template that it can use.";
           drawEdit(
-            n === 0
-              ? "The form already has everything in this template."
-              : `The template changed ${n === 1 ? "1 setting" : `${String(n)} settings`} in the form. Nothing is saved yet.`,
+            note,
+            t.values.size > 0
+              ? ""
+              : t.refused.length > 0
+                ? "Nothing in this template can be used."
+                : "This template holds no settings.",
             t.refused.length === 0
               ? ""
               : `Left out, as the value is not valid: ${t.refused.join(", ")}.`,
+            absent.length === 0
+              ? ""
+              : `Left out, as this node did not give a value for it: ${names(absent)}.`,
           );
         })
         .catch((e: unknown) => {
@@ -785,7 +974,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
   session.listen({
     line(l) {
       const row = log.line(l);
-      if (row !== null) terminal.answered(row);
+      if (row !== null && l.asked !== true) terminal.answered(row);
     },
     tail(text) {
       log.setTail(text);
@@ -806,11 +995,11 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
         wentAway = true;
         model?.dropSecrets();
         if (!restarting) run++;
-        if (step !== "off" || restarting) drawAway();
+        if (step !== "off" || restarting) drawAway(step === "saving" || cutSave !== null);
       } else if (s === "open" && wentAway) {
         wentAway = false;
         // `restart` goes on by itself; an unused form stays unused.
-        if (!restarting && step === "away") void returned();
+        if (!restarting && step === "away") returned();
       } else if (s === "closed") wentAway = false;
       // The start page says whether there is a connection to use.
       if (step === "off") drawOff();
@@ -840,7 +1029,8 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
       return;
     }
     if (step === "off") drawOff();
-    if (stale && step === "edit" && session.state === "open") void readAgain();
+    if (stale && (step === "edit" || step === "review") && session.state === "open")
+      void readAgain("", step);
     if (focus) focusHeading();
   }
 
@@ -854,7 +1044,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
       return;
     }
     warned = true;
-    void askPerson(
+    void ask(
       "You have unsaved changes",
       `The form has ${String(n)} unsaved ${n === 1 ? "change" : "changes"}. They stay in the form while you use the terminal, but the node does not have them yet.`,
       "Open the terminal",
@@ -891,6 +1081,7 @@ export function mountConfigurePage(root: HTMLElement, o: { ports: Ports; demo: b
   drawOff();
   drawTerminalStatus();
   show(wanted(), false);
+  mounted = true;
 }
 
 export function demoRole(params: URLSearchParams): FormRole {

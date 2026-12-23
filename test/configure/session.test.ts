@@ -1,15 +1,29 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { checkBack, identify } from "../../src/configure/node";
+import { checkBack, identify, startedAfter } from "../../src/configure/node";
 import type { SessionError } from "../../src/configure/session";
 import { SimNode, SimPort } from "../../src/configure/sim";
 import { bench, opened, type Bench } from "./helpers";
 
 let b: Bench;
 afterEach(async () => {
+  vi.restoreAllMocks();
   await b.session.close();
 });
 
 const code = (c: SessionError["code"]) => expect.objectContaining({ code: c }) as SessionError;
+
+/** The node does not answer the first time it is asked `command`. */
+function loseOnce(bench: Bench, command: string): void {
+  const run = bench.node.run.bind(bench.node);
+  let lost = false;
+  vi.spyOn(bench.node, "run").mockImplementation((line) => {
+    if (!lost && line.endsWith(command)) {
+      lost = true;
+      return null;
+    }
+    return run(line);
+  });
+}
 
 describe("asking", () => {
   it("sends nothing on opening", async () => {
@@ -76,6 +90,27 @@ describe("asking", () => {
     await b.session.ask("get guest.password", { secretReply: true });
     expect(b.lines.filter((l) => l.text.includes("campfire")).map((l) => l.secret)).toEqual([true]);
     expect(tails.join("\n")).not.toContain("campfire");
+  });
+
+  it("marks the echo and the reply of a command that holds a password, and its own replies", async () => {
+    b = await opened();
+    vi.spyOn(b.node, "run").mockImplementation((l) => `${l.slice(0, 3)}Error: abc is taken`);
+    await b.session.ask("set guest.password abc");
+    const reply = b.lines.find((l) => l.text.includes("taken"));
+    expect(reply).toMatchObject({ secret: true, asked: true });
+    b.port.emit("  -> Error: abc\r\n");
+    await vi.waitFor(() => {
+      expect(b.lines.at(-1)).toMatchObject({ secret: false, asked: false });
+    });
+  });
+
+  it("says when a typed line is written, which can be after an answer it waits for", async () => {
+    b = await opened("repeater", { replyMs: 40 });
+    const order: string[] = [];
+    const asked = b.session.ask("get name").then(() => order.push("answer"));
+    const sent = b.session.send("ver", () => order.push("writing"));
+    await Promise.all([asked, sent]);
+    expect(order).toEqual(["answer", "writing"]);
   });
 
   it.each(["get name\rerase", "get name\nerase", "a\u0000b", "a\u001b[2J", "a\u0085b", "a\u2028b"])(
@@ -162,6 +197,30 @@ describe("the link", () => {
     await expect(b.session.ask("get name")).resolves.toBe("> Repeater");
   });
 
+  it("waits for the browser to finish closing before it opens again", async () => {
+    b = await opened();
+    const close = b.port.close.bind(b.port);
+    vi.spyOn(b.port, "close").mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      await close();
+    });
+    void b.session.close();
+    expect(b.session.state).toBe("closed");
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- a stand-in
+    await b.session.open(b.port, 115200);
+    await expect(b.session.ask("get name")).resolves.toBe("> Repeater");
+  });
+
+  it("tells whether the node started again since a moment, by its own clock", async () => {
+    b = await opened();
+    const since = Date.now() - 5000;
+    await expect(startedAfter(b.session, since)).resolves.toBe(false);
+    b.node.boot();
+    await expect(startedAfter(b.session, since)).resolves.toBe(true);
+    b.node.startedAt = null;
+    await expect(startedAfter(b.session, since)).resolves.toBeNull();
+  });
+
   it("says so when the port cannot be opened, and is closed after that", async () => {
     b = bench();
     b.port.unplug();
@@ -191,6 +250,39 @@ describe("identify", () => {
     b = await opened();
     b.node.version = "v1.9.0 (Build: 1 Jan 2026)";
     await expect(identify(b.session, 5)).resolves.toMatchObject({ kind: "foreign" });
+  });
+
+  // QA: one lost reply.
+  it("does not take one lost ver for another firmware", async () => {
+    b = await opened();
+    loseOnce(b, "ver");
+    await expect(identify(b.session, 10)).resolves.toMatchObject({ kind: "node" });
+  });
+
+  it("does not take the same node for another one after one lost public.key", async () => {
+    b = await opened();
+    loseOnce(b, "get public.key");
+    const found = await identify(b.session, 10);
+    if (found.kind !== "node") throw new Error(found.kind);
+    await expect(checkBack(b.session, found.key, 10)).resolves.toMatchObject({ kind: "ok" });
+  });
+
+  it("never names another firmware or another node when there is only silence", async () => {
+    b = await opened("repeater", {}, { replyMs: 15 });
+    const run = b.node.run.bind(b.node);
+    vi.spyOn(b.node, "run").mockImplementation((l) => (/ver$|public.key$/.test(l) ? null : run(l)));
+    await expect(identify(b.session, 5)).resolves.toEqual({ kind: "silent" });
+    await expect(checkBack(b.session, "ab".repeat(32), 5)).resolves.toMatchObject({
+      kind: "ok",
+      unsure: true,
+    });
+  });
+
+  it("copes with a node that needs twice the usual time for every reply", async () => {
+    b = await opened("repeater", { replyMs: 100 }, { replyMs: 50 });
+    await expect(identify(b.session, 5)).resolves.toMatchObject({ kind: "node", key: b.node.key });
+    // What it learned from the first replies: no timeout any more.
+    await expect(b.session.ask("get name")).resolves.toBe("> Repeater");
   });
 
   it("says when nothing answers", async () => {

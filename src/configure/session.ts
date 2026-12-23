@@ -17,6 +17,7 @@ import {
   type SerialLike,
 } from "../transport/serial";
 import { LineReader, lineProblem } from "./lines";
+import { secretIn } from "./secrets";
 
 export type SessionErrorCode = "CLOSED" | "TIMEOUT" | "LOST" | "BAD_INPUT" | "OPEN_FAILED";
 
@@ -42,10 +43,13 @@ export interface Ports {
   request(filters: SerialPortFilter[]): Promise<SerialPort>;
 }
 
-/** A line from the device. `secret`: it answers a command whose reply is a secret. */
+/** A line from the device. */
 export interface DeviceLine {
   text: string;
+  /** It answers a command whose reply is a secret, or it can repeat a secret that was sent. */
   secret: boolean;
+  /** It answers a command of `ask`, not one that was typed in the terminal. */
+  asked?: boolean;
 }
 
 export interface SessionListener {
@@ -57,6 +61,8 @@ export interface SessionListener {
 
 export interface AskOptions {
   timeoutMs?: number;
+  /** Wait this many times as long as usual, as for a second try. */
+  patience?: number;
   /** Send no request tag and take the first reply. For a node whose role is not known yet. */
   untagged?: boolean;
   /** Pause before the line end. See ENTER_PAUSE_MS. */
@@ -87,14 +93,15 @@ const ENTER_PAUSE_MS = 70;
 const PASSING_ERRORS = ["BreakError", "FramingError", "ParityError", "BufferOverrunError"];
 const MAX_REOPENS = 5;
 
-const TAG_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789";
+/** Two characters, 0 to 9 and a to z. */
+const TAGS = 36 * 36;
+/** The longest wait that is learned from a slow node, in times of the usual one. */
+const MAX_LEARNED = 4;
 
-function newTag(previous: string): string {
-  for (;;) {
-    const r = crypto.getRandomValues(new Uint8Array(2));
-    const tag = Array.from(r, (b) => TAG_CHARS[b % TAG_CHARS.length] ?? "a").join("");
-    if (tag !== previous) return tag;
-  }
+interface Tagged {
+  /** Whether the reply is a secret (`reply`), or the command held one (`typed`). */
+  secret: "no" | "reply" | "typed";
+  at: number;
 }
 
 interface Waiting {
@@ -121,9 +128,14 @@ export class SerialSession {
   #reader = new LineReader();
   #waiting: Waiting | null = null;
   #queue: Promise<unknown> = Promise.resolve();
-  #tag = "";
-  /** Tags whose replies are secret, for as long as the port is ours: a reply can come late. */
-  #secretTags = new Set<string>();
+  /** Tags are used in turn, so a late reply never carries the tag of a newer command. */
+  #nextTag = crypto.getRandomValues(new Uint16Array(1))[0] ?? 0;
+  /** What was asked with each tag. Kept when the port closes: a reply can still come after that. */
+  readonly #tags = new Map<string, Tagged>();
+  /** How long this node has shown to need for an answer, with room to spare. */
+  #learnedMs = 0;
+  /** Counts `open` and `close`, so that an `open` still waiting notices a later one. */
+  #turn = 0;
   #reopens = 0;
 
   constructor(serial: SerialLike, times: Partial<SessionTimes> = {}) {
@@ -145,10 +157,16 @@ export class SerialSession {
 
   /** Open a port the person picked. Sends nothing. */
   async open(port: SerialPort, baud: number): Promise<void> {
-    if (this.#state !== "closed") await this.close();
+    const closing = this.close();
+    const turn = this.#turn;
+    // Also when the state is "closed" already: the browser may still be closing the port, and
+    // opening it again in that time fails.
+    await closing;
+    if (turn !== this.#turn) throw new SessionError("CLOSED", "The connection is closed.");
     this.#port = port;
     this.#baud = baud;
     this.#reopens = 0;
+    this.#learnedMs = 0;
     this.#set("opening");
     const abort = new AbortController();
     this.#abort = abort;
@@ -169,6 +187,8 @@ export class SerialSession {
     this.#port = port;
     this.#set("opening");
     try {
+      await this.#ended;
+      if (this.#abort !== abort) throw gone();
       await this.#connect(abort, 0);
     } catch (e) {
       if (this.#abort === abort) this.#set("lost");
@@ -177,6 +197,7 @@ export class SerialSession {
   }
 
   async close(): Promise<void> {
+    this.#turn++;
     const ended = this.#ended;
     this.#release();
     await ended;
@@ -188,7 +209,6 @@ export class SerialSession {
     this.#abort = null;
     this.#io = null;
     this.#port = null;
-    this.#secretTags.clear();
     this.#fail(new SessionError("CLOSED", "The connection is closed."));
     this.#set("closed");
   }
@@ -201,21 +221,34 @@ export class SerialSession {
     const problem = lineProblem(command);
     if (problem !== "") return Promise.reject(new SessionError("BAD_INPUT", problem));
     return this.#enqueue(async (io) => {
-      const tag = o.untagged === true ? null : (this.#tag = newTag(this.#tag));
-      if (tag !== null && o.secretReply === true) this.#secretTags.add(tag);
+      const at = Date.now();
+      const tag = o.untagged === true ? null : this.#newTag();
+      if (tag !== null) {
+        const typed = secretIn(command) !== null;
+        this.#tags.set(tag, {
+          secret: typed ? "typed" : o.secretReply === true ? "reply" : "no",
+          at,
+        });
+      }
+      const waitMs = Math.max(
+        o.timeoutMs ?? this.#times.replyMs * (o.patience ?? 1),
+        this.#learnedMs,
+      );
       let timer: ReturnType<typeof setTimeout> | undefined;
       const reply = new Promise<string>((resolve, reject) => {
         this.#waiting = { tag, resolve, reject };
         timer = setTimeout(() => {
           reject(new SessionError("TIMEOUT", "The node did not answer in time."));
-        }, o.timeoutMs ?? this.#times.replyMs);
+        }, waitMs);
       });
       try {
         const write = this.#write(io, (tag === null ? "" : `${tag}|`) + command, o.slowEnter);
         // A device that stops taking data leaves the write pending: the timeout still counts.
         write.catch(() => undefined);
         await Promise.race([write, reply]);
-        return await reply;
+        const answer = await reply;
+        this.#learn(at);
+        return answer;
       } finally {
         clearTimeout(timer);
         this.#waiting = null;
@@ -223,11 +256,15 @@ export class SerialSession {
     });
   }
 
-  /** Send a line as typed in the terminal. Resolves once it is written; replies come as lines. */
-  send(line: string): Promise<void> {
+  /**
+   * Send a line as typed in the terminal. Resolves once it is written; replies come as lines.
+   * `writing` is called when its turn has come, just before the first byte.
+   */
+  send(line: string, writing: () => void = () => undefined): Promise<void> {
     const problem = lineProblem(line);
     if (problem !== "") return Promise.reject(new SessionError("BAD_INPUT", problem));
     return this.#enqueue(async (io) => {
+      writing();
       const write = this.#write(io, line, true);
       write.catch(() => undefined);
       await Promise.race([
@@ -249,11 +286,13 @@ export class SerialSession {
   /**
    * Restart the node and wait until its port is usable again. Behind a USB bridge the port never
    * goes away, so this also resolves when it is simply still there after the node had time to
-   * reset. The caller asks the node something to see that it is up.
+   * reset. The caller asks the node something to see that it is up. `accepted` is called when the
+   * node says it will restart; the port may not come back after that.
    */
-  async restart(): Promise<string> {
+  async restart(accepted: () => void = () => undefined): Promise<string> {
     const reply = await this.ask("reboot");
     if (!/^OK\b/.test(reply)) return reply;
+    accepted();
     await new Promise<void>((resolve, reject) => {
       const stayed = setTimeout(() => {
         if (this.#state === "open") done(resolve);
@@ -344,13 +383,54 @@ export class SerialSession {
 
   #take(bytes: Uint8Array): void {
     for (const text of this.#reader.push(bytes)) {
-      const secret = [...this.#secretTags].some((t) => text.includes(`-> ${t}|`));
-      for (const l of this.#listeners) l.line?.({ text, secret });
+      const line = this.#lineOf(text);
+      for (const l of this.#listeners) l.line?.(line);
       this.#match(text);
     }
     // An unfinished line can be the first half of a secret reply: hold it back until it is whole.
-    const tail = this.#secretTags.size > 0 && this.#reader.tail.includes("->");
-    for (const l of this.#listeners) l.tail?.(tail ? "" : this.#reader.tail);
+    const { tail } = this.#reader;
+    const hide = this.#tailHides(tail);
+    for (const l of this.#listeners) l.tail?.(hide ? "" : tail);
+  }
+
+  #newTag(): string {
+    const n = this.#nextTag++ % TAGS;
+    return n.toString(36).padStart(2, "0");
+  }
+
+  /** A reply that took long, also one that came too late, makes the page wait longer from now on. */
+  #learn(since: number): void {
+    const took = Math.min(2 * (Date.now() - since), MAX_LEARNED * this.#times.replyMs);
+    this.#learnedMs = Math.max(this.#learnedMs, took);
+  }
+
+  #lineOf(text: string): DeviceLine {
+    let secret = false;
+    let asked = false;
+    for (const m of text.matchAll(/(-> )?([0-9a-z]{2})\|/g)) {
+      const tag = m[2] ?? "";
+      const t = this.#tags.get(tag);
+      if (t === undefined) continue;
+      const isReply = m[1] !== undefined;
+      if (isReply) {
+        asked = true;
+        this.#learn(t.at);
+        // Only the first reply says how long it took.
+        t.at = Number.POSITIVE_INFINITY;
+      }
+      // The echo and the reply of a command with a secret; a plain OK has nothing to hide.
+      if (t.secret === "typed" && !text.includes(`-> ${tag}|OK`)) secret = true;
+      if (t.secret === "reply" && isReply) secret = true;
+    }
+    return { text, secret, asked };
+  }
+
+  #tailHides(tail: string): boolean {
+    const secrets = [...this.#tags].filter(([, t]) => t.secret !== "no");
+    return (
+      (secrets.length > 0 && tail.includes("->")) ||
+      secrets.some(([tag, t]) => t.secret === "typed" && tail.includes(`${tag}|`))
+    );
   }
 
   #match(line: string): void {

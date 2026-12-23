@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { MAX_ROWS, Scrollback } from "../../src/configure/scrollback";
-import { MASK, maskText, weightOf } from "../../src/configure/secrets";
+import {
+  MASK,
+  maskCommand,
+  maskText,
+  onlyReads,
+  secretIn,
+  weightOf,
+} from "../../src/configure/secrets";
 
 const PW = "campfire42";
 const KEY = "5a17c0de".repeat(16);
@@ -21,6 +28,15 @@ describe("maskText", () => {
     `set bridge.secret ${PW}`,
     `unknown config: guest.password ${PW}`,
     `hotspot EmberMesh (WPA2 key ${PW})`,
+    `SET  Guest.Password   ${PW}`,
+    `é|password ${PW}`,
+    `a|password ${PW}`,
+    `set password ${PW}`,
+    `set admin.password ${PW}`,
+    `set pin ${PW}`,
+    `unknown config: admin.password ${PW}`,
+    `x set pin ${PW} set guest.password ${PW}`,
+    `(WPA2 key ${PW}) (WPA2 key ${PW})`,
   ])("hides the secret in %j", (line) => {
     expect(maskText(line)).not.toContain(PW);
     expect(maskText(line)).toContain(MASK);
@@ -30,6 +46,40 @@ describe("maskText", () => {
     expect(maskText(`  -> > ${KEY}`)).toBe(`  -> > ${MASK}`);
     expect(maskText(`set prv.key ${KEY}`)).toBe(`set prv.key ${MASK}`);
     expect(maskText("> " + "3e2fc4a1".repeat(8))).toContain("3e2fc4a1");
+  });
+
+  it("hides every private key in a line", () => {
+    expect(maskText(`${KEY} ${KEY}`)).toBe(`${MASK} ${MASK}`);
+  });
+
+  it("hides a short known secret only where it stands alone", () => {
+    expect(maskText("-> abc, abcd", ["abc"])).toBe(`-> ${MASK}, abcd`);
+  });
+
+  it("hides what follows a misspelt command, and nothing in an ordinary one", () => {
+    for (const c of [
+      `set gest.pasword ${PW}`,
+      `st guest.password ${PW}`,
+      `passwrd ${PW}`,
+      `password=${PW}`,
+      `set wifi.pw: ${PW}`,
+      `set guest.password  ${PW}`,
+    ]) {
+      expect(secretIn(c), c).toBe(PW);
+      expect(maskCommand(c), c).not.toContain(PW);
+    }
+    for (const c of ["get guest.password", "set name password box", "ver", "password", "ping 5"])
+      expect(secretIn(c), c).toBeNull();
+  });
+
+  it("takes no longer for a long line", () => {
+    const start = performance.now();
+    for (const s of [" ".repeat(50_000), "> ".repeat(25_000), `set ${" ".repeat(50_000)}`]) {
+      maskText(s);
+      weightOf(s);
+      secretIn(s);
+    }
+    expect(performance.now() - start).toBeLessThan(1000);
   });
 
   it("leaves ordinary lines alone", () => {
@@ -53,10 +103,41 @@ it("asks for a second Enter for what wipes, stops or reveals", () => {
     "poweroff",
     "shutdown",
     "set wifi.clear",
+    "é|erase",
+    "a|erase",
+    "ERASE",
+    "get  prv.key",
+    "clkreboot",
+    "set wifi.keyexport 1",
+    "set wifi.keyexport on",
+    "setperm 03 ab",
+    "set mqtt.ca begin",
+    "set mqtt.ca clear",
+    "set guest.password",
+    "set guest.password  ",
+    "set ota.ap open",
+    "log erase",
+    "region remove x",
+    "region def a b",
+    "region load",
+    "filter clear",
+    "neighbor.remove ab",
+    "set crypto reset",
   ])
     expect(weightOf(c), c).not.toBeNull();
   for (const c of ["ver", "get name", "set name erase", "password x", "reboot", "get radio"])
     expect(weightOf(c), c).toBeNull();
+  for (const c of ["set wifi.keyexport 0", "set guest.password x", "set ota.ap password"])
+    expect(weightOf(c), c).toBeNull();
+  for (const c of ["region default x", "region", "filter", "log start", "neighbors"])
+    expect(weightOf(c), c).toBeNull();
+});
+
+it("knows which commands only read", () => {
+  for (const c of ["ver", "a7|get name", "é|board", "filter rate", "stats-core"])
+    expect(onlyReads(c), c).toBe(true);
+  for (const c of ["set name x", "filter off", "reboot", "clock sync"])
+    expect(onlyReads(c), c).toBe(false);
 });
 
 describe("Scrollback", () => {
@@ -94,6 +175,62 @@ describe("Scrollback", () => {
     const s = new Scrollback();
     s.line(line(`  -> a7|> ${PW}`, true));
     expect(JSON.stringify(s.rows)).not.toContain(PW);
+  });
+
+  // QA: a secret reply that arrives after the next command.
+  it.each(["get guest.password", "get ro.password", "get wifi.pwd", "get bridge.secret"])(
+    "keeps a late reply to a secret command out of a copy of the log: %s",
+    (command) => {
+      const log = new Scrollback();
+      log.sent(command);
+      log.sent("clock");
+      log.line({ text: "  -> > hunter2secret", secret: false });
+      expect(log.text(true)).not.toContain("hunter2secret");
+    },
+  );
+
+  it("keeps each typed secret hidden for its own time, whatever comes between", () => {
+    let t = 0;
+    const s = new Scrollback(() => new Date(t));
+    s.sent(`set guest.password ${PW}`);
+    s.line({ text: "  -> a7|> Hilltop", secret: false, asked: true });
+    t = 20_000;
+    s.sent("set ro.password marshmallow");
+    s.line(line("  -> OK"));
+    s.line(line(`  -> ${PW} and marshmallow`));
+    expect(s.rows.at(-1)?.safe).toBe(`  -> ${MASK} and ${MASK}`);
+    t = 45_000;
+    s.line(line(`  -> marshmallow`));
+    expect(s.rows.at(-1)?.safe).toBe(`  -> ${MASK}`);
+  });
+
+  it("shows a reply to the form in full while a key is awaited", () => {
+    const s = new Scrollback();
+    s.sent("get prv.key");
+    s.line({ text: "  -> a7|> Hilltop", secret: false, asked: true });
+    expect(s.rows.at(-1)?.safe).toBe("  -> a7|> Hilltop");
+    s.line(line(`  -> > ${PW}`));
+    expect(s.text(true)).not.toContain(PW);
+  });
+
+  it("hides the form's own secrets while it sends them, and for late replies after", () => {
+    let t = 0;
+    const s = new Scrollback(() => new Date(t));
+    const release = s.hold([PW, ""]);
+    t = 600_000;
+    s.line(line(`rejected value ${PW}`));
+    release();
+    t += 10_000;
+    s.setTail(`late ${PW}`);
+    expect(s.tail).toBe(`late ${MASK}`);
+    s.line(line(`late ${PW}`));
+    expect(s.text(true)).not.toContain(PW);
+  });
+
+  it("hides the whole line when it holds a secret at an unknown place", () => {
+    const s = new Scrollback();
+    s.line(line(`a7 ${PW}`, true));
+    expect(s.rows[0]?.shown).toBe(MASK);
   });
 
   it("is bounded, and says when old rows are gone", () => {

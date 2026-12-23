@@ -21,18 +21,23 @@ const COMMON = [
   "stats-core",
 ];
 const MAX_HISTORY = 100;
+/** A second Enter this soon after the first is a double-click or a slip, not a decision. */
+const TOO_SOON_MS = 500;
 
 export interface TerminalActions {
   /** Called from the click, so a port can be chosen. */
   connect(baud: number): void;
   disconnect(): void;
-  send(line: string): Promise<void>;
+  /** `writing` is called when the line is about to be written; it can have to wait its turn. */
+  send(line: string, writing: () => void): Promise<void>;
 }
 
 export interface TerminalView {
   readonly element: HTMLElement;
   /** The connection as the page knows it. `limit` is the node's longest line, or null. */
   update(c: { state: SessionState; text: string; baud: number; limit: number | null }): void;
+  /** Forget a command that is typed or waits for its second Enter: it was meant for this node. */
+  drop(): void;
   /** The view came into sight. */
   shown(): void;
   /** Something for a screen reader: the answer to the command just sent. */
@@ -51,6 +56,7 @@ export function createTerminal(log: Scrollback, a: TerminalActions): TerminalVie
   let at = 0;
   /** The weighty command that was entered once and waits for a second Enter. */
   let asked = "";
+  let askedAt = 0;
   let awaiting = false;
 
   const status = h("p", { class: "mute", role: "status" });
@@ -166,8 +172,10 @@ export function createTerminal(log: Scrollback, a: TerminalActions): TerminalVie
       return;
     }
     const weight = weightOf(command);
+    if (weight !== null && asked === command && Date.now() - askedAt < TOO_SOON_MS) return;
     if (weight !== null && asked !== command) {
       asked = command;
+      askedAt = Date.now();
       input.value = command;
       syncInput();
       refuse(`${weight.warning} Press Enter again to send it.`);
@@ -182,12 +190,20 @@ export function createTerminal(log: Scrollback, a: TerminalActions): TerminalVie
       history.unshift(command);
       history.length = Math.min(history.length, MAX_HISTORY);
     }
-    log.sent(command);
-    awaiting = true;
     say("");
-    a.send(command).catch((e: unknown) => {
+    a.send(command, () => {
+      log.sent(command);
+      awaiting = true;
+    }).catch((e: unknown) => {
       refuse(e instanceof Error ? e.message : "The command could not be sent.");
     });
+  };
+  const drop = (): void => {
+    asked = "";
+    at = 0;
+    awaiting = false;
+    input.value = "";
+    syncInput();
   };
   input.addEventListener("input", () => {
     asked = "";
@@ -297,7 +313,7 @@ export function createTerminal(log: Scrollback, a: TerminalActions): TerminalVie
         h(
           "p",
           {},
-          "Commands that wipe the node, stop it, or show a password or key ask for a second Enter. A copy or a saved log can still hold node names and positions, so look through it before you share it.",
+          "Commands that wipe the node, stop it, remove something, or show a password or key ask for a second Enter. A copy or a saved log can still hold node names and positions, so look through it before you share it.",
         ),
       ),
     ),
@@ -305,7 +321,10 @@ export function createTerminal(log: Scrollback, a: TerminalActions): TerminalVie
 
   return {
     element,
+    drop,
     update(c) {
+      // The next connection can be to another node, so nothing half done is carried over.
+      if (state === "open" && c.state !== "open") drop();
       state = c.state;
       limit = c.limit;
       if (status.textContent !== c.text) status.textContent = c.text;

@@ -2,19 +2,14 @@
 // so the caret and the focus stay where they are.
 import { fill, h, svgIcon } from "../ui/dom";
 import { FORMS, field, type Field, type FieldId, type Section } from "./fields";
+import { visible } from "./lines";
 import type { FormModel } from "./model";
 import { PRESETS, presetNames, radioText } from "./presets";
-import { button } from "./ui";
+import { button, shown } from "./ui";
 
 export interface FormActions {
   review: () => void;
   readAgain: () => void;
-}
-
-export interface FormView {
-  readonly element: HTMLElement;
-  /** Show the model's values again, as after a template. */
-  reset(): void;
 }
 
 const CHECK =
@@ -45,7 +40,14 @@ function secretNote(m: FormModel, f: Field): string {
   return f.note;
 }
 
-function noteOf(m: FormModel, f: Field): { text: string; tone: "" | "bad" | "changed" } {
+interface Note {
+  text: string;
+  /** What the node has, shown after the text. */
+  was?: string;
+  tone: "" | "bad" | "changed";
+}
+
+function noteOf(m: FormModel, f: Field): Note {
   if (m.unread.has(f.id))
     return {
       text: "The node did not answer for this setting. Read it again to change it.",
@@ -56,7 +58,7 @@ function noteOf(m: FormModel, f: Field): { text: string; tone: "" | "bad" | "cha
   if (!m.changed(f.id)) return { text: f.secret === true ? secretNote(m, f) : f.note, tone: "" };
   return f.secret === true
     ? { text: "This will be the new password.", tone: "changed" }
-    : { text: `Changed. Was ${m.words(f.id, m.base(f.id), true)}.`, tone: "changed" };
+    : { text: "Changed. Was ", was: m.words(f.id, m.base(f.id), true), tone: "changed" };
 }
 
 function wrap(
@@ -78,8 +80,9 @@ function wrap(
   return {
     element,
     sync: () => {
-      const { text, tone } = noteOf(m, f);
-      if (note.textContent !== text) note.textContent = text;
+      const { text, was, tone } = noteOf(m, f);
+      if (was !== undefined) fill(note, text, shown(was), ".");
+      else if (note.textContent !== text) note.textContent = text;
       element.dataset["tone"] = tone;
       if (tone === "bad") input.setAttribute("aria-invalid", "true");
       else input.removeAttribute("aria-invalid");
@@ -104,7 +107,7 @@ function plainControl(m: FormModel, f: Field, onEdit: () => void): [HTMLElement,
   } else {
     // A value of a newer firmware stays in the list, so that it is shown and kept.
     const known = options.some(([v]) => v === m.base(f.id));
-    const all = known ? options : [[m.base(f.id), m.base(f.id)] as const, ...options];
+    const all = known ? options : [[m.base(f.id), visible(m.base(f.id))] as const, ...options];
     input = h(
       "select",
       { id, "aria-describedby": `${id}-note` },
@@ -208,7 +211,8 @@ function radioControl(m: FormModel, onEdit: () => void): [HTMLElement[], Control
   ];
 }
 
-export function createForm(m: FormModel, a: FormActions): FormView {
+/** The form for the model's values as they are now. After a template it is built again. */
+export function createForm(m: FormModel, a: FormActions): HTMLElement {
   const controls: Control[] = [];
   const bar = h("span", { role: "status" });
   const undo = button("Undo all", { key: "undo" }, () => {
@@ -377,5 +381,5 @@ export function createForm(m: FormModel, a: FormActions): FormView {
     h("div", { class: "cfg-bar" }, bar, undo, review),
   );
   reset();
-  return { element, reset };
+  return element;
 }

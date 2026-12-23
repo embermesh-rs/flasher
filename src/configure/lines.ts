@@ -2,10 +2,29 @@
 
 /**
  * A log line of the firmware: `[012.345] INFO target: text` (embermesh em-app/src/log.rs,
- * `format_line`). The log and the console share the port, so one can start in the middle of a
- * reply or of the echo of a command.
+ * `format_line`), or of Zephyr, as in ZephCore: `[00:00:12.345,678] <inf> target: text`. The log
+ * and the console share the port, so one can start in the middle of a reply or of the echo of a
+ * command.
  */
-const LOG = /\[\d{3,}\.\d{3}\] (?:TRACE|DEBUG|INFO|WARN|ERROR) [\w:.-]+: /;
+const LOG =
+  /\[\d{3,}\.\d{3}\] (?:TRACE|DEBUG|INFO|WARN|ERROR) [\w:.-]+: |\[\d{2,}:\d\d:\d\d\.\d{3},\d{3}\] <(?:dbg|inf|wrn|err)> [\w:./-]+: /;
+
+/* eslint-disable no-control-regex -- the escape character is what these look for */
+/** Terminal sequences: colours and cursor moves, window titles, and the short two-character ones. */
+const ANSI =
+  /(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[()][0-9A-Z]|\u001b[=>78]/g;
+/** The start of a sequence whose end has not come in yet. */
+const ANSI_START = /(?:\u001b\[|\u009b)[0-?]*[ -/]*$|\u001b$/;
+/* eslint-enable no-control-regex */
+
+/**
+ * `text` without terminal sequences. This page does not colour anything, and a colour in the middle
+ * of a line would keep a log line, a reply or a secret from being recognised. It is done here, for
+ * every line, so that nothing after this has to think of it.
+ */
+export function stripAnsi(text: string): string {
+  return text.includes("\u001b") || text.includes("\u009b") ? text.replace(ANSI, "") : text;
+}
 
 /** A line longer than this is cut, so a device that never ends its lines cannot fill the memory. */
 export const MAX_LINE = 4096;
@@ -21,7 +40,7 @@ export class LineReader {
 
   /** The text after the last line end: an unfinished line. */
   get tail(): string {
-    return this.#tail;
+    return stripAnsi(this.#tail).replace(ANSI_START, "");
   }
 
   push(bytes: Uint8Array): string[] {
@@ -35,10 +54,11 @@ export class LineReader {
     parts.forEach((part, i) => {
       this.#tail += part;
       while (this.#tail.length > MAX_LINE) {
-        out.push(this.#tail.slice(0, MAX_LINE));
+        out.push(stripAnsi(this.#tail.slice(0, MAX_LINE)));
         this.#tail = this.#tail.slice(MAX_LINE);
       }
       if (i === parts.length - 1) return;
+      this.#tail = stripAnsi(this.#tail);
       const log = LOG.exec(this.#tail);
       if (log !== null && log.index > 0) {
         out.push(this.#tail.slice(log.index));
@@ -72,6 +92,11 @@ export function visible(text: string): string {
         (c) => `<U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}>`,
       )
   );
+}
+
+/** Text of unknown direction for a place that takes plain text only: it cannot reorder the rest. */
+export function isolated(text: string): string {
+  return `\u2068${visible(text)}\u2069`;
 }
 
 export function byteLength(text: string): number {
