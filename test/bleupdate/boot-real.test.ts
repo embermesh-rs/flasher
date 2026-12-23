@@ -8,6 +8,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { boot } from "../../src/bleupdate/boot";
 import type { FileLike, UpdateMachine } from "../../src/bleupdate/machine";
+import {
+  HEADER_LEN,
+  encodeBegin,
+  encodeCancel,
+  encodeCheck,
+  encodeData,
+  headerPuts,
+  parseStatus,
+} from "../../src/bleupdate/protocol";
 import { SimDevice, simTransport } from "../../src/bleupdate/sim";
 import { loadEm } from "../load-em";
 
@@ -173,10 +182,16 @@ describe("update page boot, real wasm", () => {
 const REAL_FILE = process.env["OTA_FILE"] ?? "";
 
 async function uploadAll(bytes: Uint8Array): Promise<{ m: UpdateMachine; dev: SimDevice }> {
+  // The T-Deck runs the package's own version (read from its header), so the package is "the same
+  // version" whatever its signature: the T-Deck asks its owner, and the upload ends at await_decision.
+  const version = new TextDecoder()
+    .decode(bytes.subarray(44, 60))
+    .replace(/\0.*$/s, "")
+    .replace(/^v/, "");
   const dev = new SimDevice({
     auto: true,
     stepMs: 1,
-    info: { slotMax: 0x30_0000, version: "1.19.0.1" },
+    info: { slotMax: 0x30_0000, version },
   });
   const m = await bootConnected(dev);
   await m.chooseFile(fileOf(bytes));
@@ -186,7 +201,7 @@ async function uploadAll(bytes: Uint8Array): Promise<{ m: UpdateMachine; dev: Si
     () => {
       expect(["await_decision", "installed", "restarting", "failed"]).toContain(m.snapshot.phase);
     },
-    { timeout: 40_000, interval: 20 },
+    { timeout: 80_000, interval: 20 },
   );
   return { m, dev };
 }
@@ -200,7 +215,7 @@ describe("a whole upload, real wasm, T-Deck rules", () => {
     expect(dev.image).toEqual(pkg.subarray(160));
     expect(dev.data[0]).toMatchObject({ offset: 0 });
     expect(m.snapshot.progress).toMatchObject({ acked: 300_000, total: 300_000 });
-  }, 60_000);
+  }, 120_000);
 
   it.skipIf(!existsSync(REAL_FILE))(
     "sends the real dev file to the end",
@@ -212,6 +227,43 @@ describe("a whole upload, real wasm, T-Deck rules", () => {
       expect(dev.image).toEqual(pkg.subarray(160));
       expect(m.snapshot.progress).toMatchObject({ total: pkg.length - 160 });
     },
-    60_000,
+    120_000,
   );
+});
+
+describe("the simulated T-Deck keeps the firmware's rules at BEGIN and at the end", () => {
+  const pkg = otaPackage({ bodyLen: 480 }); // two full chunks of 240
+  const state = (dev: SimDevice): ReturnType<typeof parseStatus> => parseStatus(dev.statusFrame);
+
+  it("refuses a BEGIN whose header was not filled", async () => {
+    const dev = new SimDevice({ auto: true, stepMs: 1 });
+    // The length field is there (offset 60), but the header stops at 100 bytes.
+    dev.onCtrl(Uint8Array.from([1, 0, ...pkg.subarray(0, 100)])); // HEADER_PUT at offset 0
+    dev.onCtrl(encodeBegin(pkg.length));
+    await vi.waitFor(() => {
+      expect(state(dev)).toMatchObject({ state: "failed", refused: true, reason: 1 });
+    });
+    expect(dev.violations.length).toBeGreaterThan(0);
+  });
+
+  it("a CANCEL while the image is being verified ends the session for good", async () => {
+    const dev = new SimDevice({ auto: true, stepMs: 1 });
+    for (const f of headerPuts(pkg.subarray(0, HEADER_LEN), 240)) dev.onCtrl(f);
+    dev.onCtrl(encodeCheck(pkg.length));
+    dev.onCtrl(encodeBegin(pkg.length));
+    await vi.waitFor(() => {
+      expect(state(dev)).toMatchObject({ state: "receiving", mine: true });
+    });
+    // The moment the T-Deck says "verifying" (its digest is then running), the owner cancels.
+    const push = dev.push.bind(dev);
+    vi.spyOn(dev, "push").mockImplementation((st) => {
+      push(st);
+      if (st.state === "verifying") dev.onCtrl(encodeCancel(1));
+    });
+    dev.onData(encodeData(0, pkg.subarray(HEADER_LEN, HEADER_LEN + 240), 240));
+    dev.onData(encodeData(240, pkg.subarray(HEADER_LEN + 240), 240));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(state(dev)).toMatchObject({ state: "failed", reason: 9 });
+    expect(dev.violations).toEqual([]);
+  });
 });

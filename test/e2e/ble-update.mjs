@@ -375,7 +375,9 @@ const stubBluetooth = (mode) => `
     push(frame({ state: 2, flags: 1, session: M.session, acked: M.taken, total: M.len }));
     if (M.taken < M.len) { if (M.taken < M.recv) later(); return; }
     push(frame({ state: 3, flags: 1, session: M.session, acked: M.len, total: M.len }));
+    const session = M.session;
     crypto.subtle.digest("SHA-256", M.img).then((d) => {
+      if (M.dead || M.session !== session) return; // cancelled while the digest ran
       const got = new Uint8Array(d);
       if (got.some((x, i) => x !== M.header[64 + i])) { M.viol.push("sha"); fail(6); return; }
       push(frame({ state: 4, flags: 1 | (M.unsigned ? 4 : 0), session: M.session, acked: M.len, total: M.len, left: 120 }));
@@ -391,7 +393,7 @@ const stubBluetooth = (mode) => `
     } else if (b[0] === 2) {
       M.unsigned = (M.header[10] & 1) !== 0;
       const f = new Uint8Array(20); f[0] = 2; f[2] = M.unsigned ? 2 : 0; f[3] = 1;
-      f.set(M.header.subarray(45, 60).filter((x) => x !== 0).slice(0, 15), 4);
+      f.set(M.header.subarray(44, 60).filter((x) => x !== 0), 4);
       setTimeout(() => { stat = f; statusChar.value = view(f); statusChar.dispatchEvent(new Event("characteristicvaluechanged")); }, 20);
     } else if (b[0] === 3) {
       M.len = v.getUint32(1, true) - 160;
@@ -485,6 +487,9 @@ async function uploadToEnd(file) {
   await p.locator("#sum dl").waitFor({ timeout: 20_000 });
   const t = await p.locator("main").innerText();
   assert(!t.includes("not an EmberMesh"), t);
+  // The stub's CHECK answer carries the whole version from header offset 44 (the page shows it).
+  const version = file.buffer.subarray(44, 60).toString("latin1").replace(/\0.*$/s, "");
+  assert(version !== "" && (await p.locator("#sum").innerText()).includes(version), "version " + version + " not shown: " + (await p.locator("#sum").innerText()));
   await btn(p, "Upload").click();
   await p.waitForFunction(() => document.querySelector("#status")?.textContent === "Confirm on the T-Deck.", undefined, { timeout: 60_000 });
   const m = await p.evaluate(async () => {

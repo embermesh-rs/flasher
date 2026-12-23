@@ -253,6 +253,8 @@ export class UpdateMachine {
   #wakeRecovery: (() => void) | null = null;
   #reconnectsUsed = 0;
   #connectedAt = 0;
+  /** The session this page's own BEGIN started, and the device it ran on (for the held file). */
+  #ownSession: { id: number; device: UpdateDevice } | null = null;
   #stopPump = false;
 
   /** The CHECK being waited for. Each owns its timer; only the owner clears it. */
@@ -320,6 +322,7 @@ export class UpdateMachine {
     // was open.
     this.#endRecovery();
     this.#pkg = null;
+    this.#ownSession = null;
     this.#device = device;
     this.#reconnectsUsed = 0;
     const r = await this.#bringUp(device, false);
@@ -378,6 +381,7 @@ export class UpdateMachine {
     const link = this.#linkNow();
     if (now.phase !== "connected" || info === null || link === null) return;
     this.#pkg = null;
+    this.#ownSession = null; // a new choice is not the file any session was started with
     if (file === null) {
       this.#set({ file: { kind: "none" } });
       return;
@@ -786,15 +790,18 @@ export class UpdateMachine {
         this.#applyDecisionState(baseline);
         // The owner compares the version and hash on the T-Deck with what this page shows: keep
         // them for the staged session. The bytes are not kept, so no upload can start from it.
-        // Only for the image the T-Deck says it holds (its total is the image's length: the
-        // file less its 160-byte header); anything
-        // else, or a file that had no verdict, shows no file data.
-        this.#set({
-          file:
-            keptReady !== null && baseline.total === keptReady.size - HEADER_LEN
-              ? keptReady
-              : { kind: "none" },
-        });
+        // Only for the session this page started with this very file, on this device, and with
+        // the image's length the T-Deck says it holds (the file less its 160-byte header). A
+        // staged image of the same length that this page did not upload shows no file data, nor
+        // does a file that had no verdict.
+        const own = this.#ownSession;
+        const bound =
+          keptReady !== null &&
+          own !== null &&
+          own.id === baseline.session &&
+          (own.device === device || (own.device.isSame?.(device) ?? false)) &&
+          baseline.total === keptReady.size - HEADER_LEN;
+        this.#set({ file: bound ? keptReady : { kind: "none" } });
       }
     }
     if (this.#snap.phase !== "connected") {
@@ -1033,6 +1040,8 @@ export class UpdateMachine {
       // Redacted (not ours) or left over from the previous session: not the answer to our BEGIN.
       if (!s.mine || s.session === this.#staleSession) return;
       this.#session = s.session;
+      // This page's own BEGIN started it, for the file held now, on this device.
+      this.#ownSession = this.#device === null ? null : { id: s.session, device: this.#device };
       this.#awaitingBegin = false;
       this.#clearTimer("begin");
     } else if (terminal) {

@@ -530,6 +530,9 @@ describe("upload: header, BEGIN, credit-paced DATA", () => {
     r.dev.push({ state: "receiving", mine: true, session: 1, total: 3000 - HEADER_LEN });
     await tick();
     expect(r.dev.data[0]?.length).toBe(240);
+    // Before any acknowledgment the whole image (2840 bytes) is out: the grown window (8192) was
+    // used, not the old one (768, which allows three chunks).
+    expect(r.dev.data.reduce((n, d) => n + d.length, 0)).toBe(3000 - HEADER_LEN);
     expect(r.dev.violations).toEqual([]);
   });
 
@@ -1523,6 +1526,26 @@ describe("reconnecting: races and a kept file", () => {
     r.dev.pushCheck({ version: "v1.20.0.0", trust: 0 });
     await second;
     expect(r.m.snapshot.file).toMatchObject({ kind: "ready", verdict: { trust: "signed" } });
+  });
+
+  it("a staged image of the same length that this page did not upload shows no file data", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000); // this page's own session is 1
+    r.dev.drop();
+    await tick();
+    r.dev.push({
+      state: "await_decision",
+      mine: true,
+      custom: true,
+      session: 5, // another session, of another image, with the same length
+      acked: 840,
+      total: 840,
+      left: 60,
+    });
+    await r.m.reconnect();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "await_decision", file: { kind: "none" } });
   });
 
   it("'Upload again' stops at the checked file when the fresh verdict newly needs confirmation", async () => {

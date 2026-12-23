@@ -251,7 +251,9 @@ export class SimDevice implements UpdateDevice {
    * fw-esp/src/pure/handheld_ota/ble.rs): a HEADER_PUT out of order, DATA before a session, a
    * chunk that is not full size (unless it is the image's last), out of order, over the image or
    * over the credit window, or an image that does not start like an ESP32-S3 app. Tests expect
-   * none. In auto mode the session also fails, as it does on the device.
+   * none. In auto mode a bad DATA write fails the session and a BEGIN with an incomplete header,
+   * or one that disagrees with the length, is refused, as on the device; a HEADER_PUT out of
+   * order is only recorded (the device refuses that one write with ATT 0x81).
    */
   readonly violations: string[] = [];
   /** The image bytes received so far in this session (null before a BEGIN). */
@@ -264,6 +266,8 @@ export class SimDevice implements UpdateDevice {
   #imgLen = 0;
   #prefixChecked = false;
   #dead = false;
+  /** Counts `stop()`s: a verification that began before one does not go on after it. */
+  #generation = 0;
   // Auto mode.
   #session = 0;
   #received = 0;
@@ -315,6 +319,7 @@ export class SimDevice implements UpdateDevice {
     this.link?.drop();
   }
   stop(): void {
+    this.#generation++; // what waits on the digest sees that the session was ended
     for (const t of this.#timers) clearTimeout(t);
     this.#timers = [];
   }
@@ -477,7 +482,7 @@ export class SimDevice implements UpdateDevice {
     }
     // The header says how long the image is: it must agree with BEGIN's file_len less the header.
     const declared = new DataView(this.#header.buffer).getUint32(60, true);
-    if (declared !== fileLen - 160) {
+    if (declared !== fileLen - 160 || this.#filled !== 160) {
       this.push({ state: "failed", reason: 1, mine: true, refused: true });
       return;
     }
@@ -513,11 +518,13 @@ export class SimDevice implements UpdateDevice {
   async #finish(): Promise<void> {
     const s = this.#session;
     const t = this.#total;
+    const generation = this.#generation;
     this.push({ state: "verifying", mine: true, session: s, acked: t, total: t });
     // The device compares the image's SHA-256 with the header's (offset 64) after reading it back.
     const got = new Uint8Array(
       await crypto.subtle.digest("SHA-256", (this.image ?? new Uint8Array(0)).slice()),
     );
+    if (generation !== this.#generation) return; // cancelled (or failed) while the digest ran
     const want = this.#header.subarray(64, 96);
     if (got.length !== 32 || got.some((b, i) => b !== want[i])) {
       this.violations.push("the image's SHA-256 is not the header's");
