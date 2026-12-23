@@ -23,6 +23,7 @@ import {
   type SimOptions,
 } from "../../src/bleupdate/sim";
 import { TransportError } from "../../src/bleupdate/transport";
+import { HEADER_LEN } from "../../src/bleupdate/protocol";
 import type { InspectOta } from "../../src/wasm/ota-inspect";
 
 const SHA = "a1b2c3d4".padEnd(64, "0");
@@ -37,8 +38,19 @@ const inspect: InspectOta = (pkg, board, role) => ({
   unsigned: false,
 });
 
-function file(size: number): FileLike {
+/** The bytes of a file of `size` bytes: a 160-byte header, then an image that starts like an ESP32-S3 app. */
+function fileBytes(size: number): Uint8Array<ArrayBuffer> {
   const bytes = Uint8Array.from({ length: size }, (_, i) => (i * 7 + 3) & 0xff);
+  if (size >= HEADER_LEN + 16) {
+    bytes[HEADER_LEN] = 0xe9;
+    bytes[HEADER_LEN + 12] = 9;
+    bytes[HEADER_LEN + 13] = 0;
+  }
+  return bytes;
+}
+
+function file(size: number): FileLike {
+  const bytes = fileBytes(size);
   return { size, arrayBuffer: () => Promise.resolve(bytes.buffer.slice(0)) };
 }
 
@@ -53,8 +65,12 @@ interface Rig {
   snaps: Snapshot[];
 }
 
+/** Every device a test made: afterEach demands the page broke none of the firmware's rules. */
+const devices: SimDevice[] = [];
+
 function rig(opts: SimOptions = {}, inspectFn: InspectOta = inspect): Rig {
   const dev = new SimDevice(opts);
+  devices.push(dev);
   const m = new UpdateMachine({ transport: simTransport(dev), inspect: inspectFn });
   const snaps: Snapshot[] = [];
   m.subscribe((s) => snaps.push(s));
@@ -91,7 +107,8 @@ async function begun(r: Rig, size = 1000, session = 1): Promise<void> {
   await checked(r, size);
   await r.m.upload();
   await tick();
-  r.dev.push({ state: "receiving", mine: true, session, total: size });
+  // The T-Deck counts the image: the file less its header.
+  r.dev.push({ state: "receiving", mine: true, session, total: size - HEADER_LEN });
   await tick();
 }
 
@@ -102,6 +119,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  for (const d of devices.splice(0)) expect(d.violations).toEqual([]);
 });
 
 describe("start and connect", () => {
@@ -329,7 +347,7 @@ describe("choosing a file and CHECK", () => {
     await connect(r);
     await r.m.chooseFile(file(100));
     expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "not_ota" });
-    await r.m.chooseFile(file(5001));
+    await r.m.chooseFile(file(5000 + HEADER_LEN + 1)); // the image, not the header, must fit
     expect(r.m.snapshot.file).toEqual({ kind: "bad", problem: "too_large" });
     expect(r.dev.ops).toEqual([]);
   });
@@ -433,10 +451,11 @@ describe("upload: header, BEGIN, credit-paced DATA", () => {
   });
 
   it("never has more than `window` bytes unacknowledged, and sends every byte once, in order", async () => {
-    const SIZE = 30_000;
+    const FILE = 30_000;
+    const SIZE = FILE - HEADER_LEN; // the image
     const r = rig(withInfo({ window: 8192, maxChunk: 240 }));
     await connect(r);
-    await begun(r, SIZE);
+    await begun(r, FILE);
     let acked = 0;
     for (let guard = 0; guard < 200; guard++) {
       const sent = r.dev.data.reduce((n, d) => n + d.length, 0);
@@ -458,10 +477,11 @@ describe("upload: header, BEGIN, credit-paced DATA", () => {
   });
 
   it("uses the per-link window: 768 bytes at MTU 23, full 16-byte chunks except the last", async () => {
-    const SIZE = 5000;
+    const FILE = 5000;
+    const SIZE = FILE - HEADER_LEN; // the image
     const r = rig(withInfo({ attMtu: 23, maxChunk: 16, window: 768 }));
     await connect(r);
-    await begun(r, SIZE);
+    await begun(r, FILE);
     let acked = 0;
     for (let guard = 0; guard < 2000 && acked < SIZE; guard++) {
       const sent = r.dev.data.reduce((n, d) => n + d.length, 0);
@@ -473,6 +493,47 @@ describe("upload: header, BEGIN, credit-paced DATA", () => {
     const sizes = r.dev.data.map((d) => d.length);
     expect(sizes.slice(0, -1).every((n) => n === 16)).toBe(true);
     expect(sizes.reduce((a, b) => a + b, 0)).toBe(SIZE);
+  });
+
+  it("sends the image only: offset 0 is the first byte after the header", async () => {
+    const FILE = 3000;
+    const r = rig();
+    await connect(r);
+    await begun(r, FILE);
+    let acked = 0;
+    for (let guard = 0; guard < 100 && acked < FILE - HEADER_LEN; guard++) {
+      acked = Math.min(
+        r.dev.data.reduce((n, d) => n + d.length, 0),
+        acked + 2048,
+      );
+      r.dev.push({ state: "receiving", mine: true, session: 1, acked, total: FILE - HEADER_LEN });
+      await tick();
+    }
+    expect(r.dev.data[0]).toMatchObject({ offset: 0 });
+    expect(r.dev.image).toEqual(fileBytes(FILE).subarray(HEADER_LEN));
+    expect(r.dev.image?.[0]).toBe(0xe9);
+    expect(r.m.snapshot.progress).toMatchObject({
+      acked: FILE - HEADER_LEN,
+      total: FILE - HEADER_LEN,
+    });
+    expect(r.dev.ops.at(-1)).toEqual({ op: "begin", fileLen: FILE }); // BEGIN keeps the whole file's length
+  });
+
+  it("takes chunk size and window from an INFO read at BEGIN, as the MTU can grow after the first", async () => {
+    const r = rig(withInfo({ attMtu: 23, maxChunk: 16, window: 768 }));
+    await connect(r);
+    await checked(r, 3000);
+    // The link's MTU grew after the page first read INFO.
+    r.dev.info = { ...r.dev.info, attMtu: 247, maxChunk: 240, window: 8192 };
+    await r.m.upload();
+    await tick();
+    r.dev.push({ state: "receiving", mine: true, session: 1, total: 3000 - HEADER_LEN });
+    await tick();
+    expect(r.dev.data[0]?.length).toBe(240);
+    // Before any acknowledgment the whole image (2840 bytes) is out: the grown window (8192) was
+    // used, not the old one (768, which allows three chunks).
+    expect(r.dev.data.reduce((n, d) => n + d.length, 0)).toBe(3000 - HEADER_LEN);
+    expect(r.dev.violations).toEqual([]);
   });
 
   it("re-sends the same header bytes between CHECK and BEGIN", async () => {
@@ -1335,8 +1396,8 @@ describe("reconnecting: races and a kept file", () => {
       mine: true,
       custom: true,
       session: 1,
-      acked: 1000,
-      total: 1000,
+      acked: 840,
+      total: 840,
       left: 60,
     });
     await tick();
@@ -1465,6 +1526,26 @@ describe("reconnecting: races and a kept file", () => {
     r.dev.pushCheck({ version: "v1.20.0.0", trust: 0 });
     await second;
     expect(r.m.snapshot.file).toMatchObject({ kind: "ready", verdict: { trust: "signed" } });
+  });
+
+  it("a staged image of the same length that this page did not upload shows no file data", async () => {
+    const r = rig();
+    await connect(r);
+    await begun(r, 1000); // this page's own session is 1
+    r.dev.drop();
+    await tick();
+    r.dev.push({
+      state: "await_decision",
+      mine: true,
+      custom: true,
+      session: 5, // another session, of another image, with the same length
+      acked: 840,
+      total: 840,
+      left: 60,
+    });
+    await r.m.reconnect();
+    await tick();
+    expect(r.m.snapshot).toMatchObject({ phase: "await_decision", file: { kind: "none" } });
   });
 
   it("'Upload again' stops at the checked file when the fresh verdict newly needs confirmation", async () => {

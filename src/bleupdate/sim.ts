@@ -246,8 +246,28 @@ export class SimDevice implements UpdateDevice {
   /** Ordered log of every write ("ctrl:begin", "data"), to check ordering across both. */
   readonly log: string[] = [];
 
+  /**
+   * What this T-Deck found wrong with what the page sent, in the firmware's terms (see
+   * fw-esp/src/pure/handheld_ota/ble.rs): a HEADER_PUT out of order, DATA before a session, a
+   * chunk that is not full size (unless it is the image's last), out of order, over the image or
+   * over the credit window, or an image that does not start like an ESP32-S3 app. Tests expect
+   * none. In auto mode a bad DATA write fails the session and a BEGIN with an incomplete header,
+   * or one that disagrees with the length, is refused, as on the device; a HEADER_PUT out of
+   * order is only recorded (the device refuses that one write with ATT 0x81).
+   */
+  readonly violations: string[] = [];
+  /** The image bytes received so far in this session (null before a BEGIN). */
+  image: Uint8Array | null = null;
+
   readonly #opts: SimOptions;
   #header = new Uint8Array(160);
+  #filled = 0;
+  /** The session's image length: BEGIN's file_len less the 160-byte header. */
+  #imgLen = 0;
+  #prefixChecked = false;
+  #dead = false;
+  /** Counts `stop()`s: a verification that began before one does not go on after it. */
+  #generation = 0;
   // Auto mode.
   #session = 0;
   #received = 0;
@@ -285,6 +305,9 @@ export class SimDevice implements UpdateDevice {
   // ---- test controls ----
 
   push(s: SimState): void {
+    // What the T-Deck says it has taken out of its ring is what frees credit.
+    if (s.state === "receiving" && s.acked !== undefined)
+      this.#acked = Math.max(this.#acked, s.acked);
     const f = stateFrame(s);
     this.statusFrame = f;
     this.link?.notify(f);
@@ -296,6 +319,7 @@ export class SimDevice implements UpdateDevice {
     this.link?.drop();
   }
   stop(): void {
+    this.#generation++; // what waits on the digest sees that the session was ended
     for (const t of this.#timers) clearTimeout(t);
     this.#timers = [];
   }
@@ -307,13 +331,10 @@ export class SimDevice implements UpdateDevice {
     const op = decodeCtrl(bytes);
     this.ops.push(op);
     this.log.push(`ctrl:${op.op}`);
+    if (op.op === "header_put") this.#headerPut(op.offset, op.data);
+    else if (op.op === "begin") this.#beginModel(op.fileLen);
     if (this.#opts.auto !== true) return;
-    if (op.op === "header_put") {
-      if (op.offset === 0) {
-        this.#header = new Uint8Array(160);
-      }
-      this.#header.set(op.data, op.offset);
-    } else if (op.op === "check") {
+    if (op.op === "check") {
       this.#later(() => {
         this.pushCheck(this.#verdict());
       });
@@ -338,9 +359,92 @@ export class SimDevice implements UpdateDevice {
     const offset = v.getUint32(0, true);
     this.data.push({ offset, length: bytes.length - 4 });
     this.log.push("data");
-    if (this.#opts.auto !== true) return;
-    this.#received = Math.max(this.#received, offset + bytes.length - 4);
+    this.#dataModel(offset, bytes.subarray(4));
+    if (this.#opts.auto !== true || this.#dead) return;
     this.#drain();
+  }
+
+  // ---- the firmware's rules for what the page sends ----
+
+  #headerPut(offset: number, data: Uint8Array): void {
+    if (offset === 0) {
+      this.#header = new Uint8Array(160);
+      this.#filled = 0;
+    }
+    if (offset !== this.#filled || data.length < 1 || offset + data.length > 160) {
+      this.violations.push(
+        `HEADER_PUT at ${String(offset)} with the buffer filled to ${String(this.#filled)}`,
+      );
+      return;
+    }
+    this.#header.set(data, offset);
+    this.#filled += data.length;
+  }
+
+  #beginModel(fileLen: number): void {
+    this.#imgLen = Math.max(0, fileLen - 160);
+    this.image = new Uint8Array(this.#imgLen);
+    this.#received = 0;
+    this.#acked = 0;
+    this.#prefixChecked = false;
+    this.#dead = false;
+    if (fileLen < 161 || this.#filled !== 160) {
+      this.violations.push(
+        `BEGIN of ${String(fileLen)} bytes with the header filled to ${String(this.#filled)}`,
+      );
+    }
+  }
+
+  /** `acked` is what the T-Deck last told; the firmware's ring holds what is received and not taken. */
+  #dataModel(offset: number, payload: Uint8Array): void {
+    if (this.image === null) {
+      this.violations.push("DATA with no session");
+      return;
+    }
+    if (this.#dead) return;
+    const len = payload.length;
+    const full = this.info.maxChunk;
+    const end = offset + len;
+    let why = "";
+    if (len < 1) why = "an empty chunk";
+    else if (len > full || (len < full && end !== this.#imgLen)) {
+      why = `a chunk of ${String(len)} bytes (a full chunk is ${String(full)}; only the image's last may be shorter)`;
+    } else if (offset !== this.#received) {
+      why = `a chunk at ${String(offset)}, expected ${String(this.#received)}`;
+    } else if (end > this.#imgLen)
+      why = `a chunk past the image (${String(end)} > ${String(this.#imgLen)})`;
+    else if (this.#received - this.#acked + len > this.info.window)
+      why = "a chunk over the credit window";
+    if (why !== "") {
+      this.violations.push(why);
+      this.#fail(16); // protocol
+      return;
+    }
+    this.image.set(payload, offset);
+    this.#received += len;
+    if (!this.#prefixChecked && this.#received >= 16) {
+      this.#prefixChecked = true;
+      const p = this.image;
+      const chip = (p[12] ?? 0) | ((p[13] ?? 0) << 8);
+      if (p[0] !== 0xe9 || chip !== 9) {
+        this.violations.push("the image does not start like an ESP32-S3 app image");
+        this.#fail(1); // header
+      }
+    }
+  }
+
+  #fail(reason: number): void {
+    this.#dead = true;
+    if (this.#opts.auto !== true) return;
+    this.stop();
+    this.push({
+      state: "failed",
+      reason,
+      mine: true,
+      session: this.#session,
+      acked: this.#acked,
+      total: this.#total,
+    });
   }
 
   // ---- auto mode ----
@@ -355,9 +459,19 @@ export class SimDevice implements UpdateDevice {
 
   #verdict(): SimCheck {
     const flags = new DataView(this.#header.buffer).getUint16(10, true);
-    const mine = this.info.version;
-    const theirs = this.#versionOf();
-    const newer = theirs === "" ? 0x80 : theirs > mine ? 1 : theirs === mine ? 0 : 0xff;
+    // The device says the version bare, without the header's leading "v", and compares numbers.
+    const theirs = this.#versionOf().replace(/^v/, "");
+    const parts = (v: string): number[] => v.split(".").map((x) => Number.parseInt(x, 10) || 0);
+    const cmp = (): number => {
+      const a = parts(theirs);
+      const b = parts(this.info.version.replace(/^v/, ""));
+      for (let i = 0; i < Math.max(a.length, b.length); i++) {
+        const d = (a[i] ?? 0) - (b[i] ?? 0);
+        if (d !== 0) return d;
+      }
+      return 0;
+    };
+    const newer = theirs === "" ? 0x80 : cmp() > 0 ? 1 : cmp() === 0 ? 0 : 0xff;
     return { trust: (flags & 1) !== 0 ? 2 : 0, newer, version: theirs };
   }
 
@@ -366,13 +480,19 @@ export class SimDevice implements UpdateDevice {
       this.push({ state: "failed", reason: this.info.refuse, mine: true, refused: true });
       return;
     }
+    // The header says how long the image is: it must agree with BEGIN's file_len less the header.
+    const declared = new DataView(this.#header.buffer).getUint32(60, true);
+    if (declared !== fileLen - 160 || this.#filled !== 160) {
+      this.push({ state: "failed", reason: 1, mine: true, refused: true });
+      return;
+    }
     const v = this.#verdict();
     this.#custom = v.trust !== 0 || v.newer !== 1;
     this.#session++;
     this.#received = 0;
     this.#acked = 0;
-    this.#total = fileLen;
-    this.push({ state: "receiving", mine: true, session: this.#session, total: fileLen });
+    this.#total = declared;
+    this.push({ state: "receiving", mine: true, session: this.#session, total: this.#total });
   }
 
   /** The device flashes 2 KiB per step out of its ring and acknowledges it. */
@@ -381,7 +501,7 @@ export class SimDevice implements UpdateDevice {
     this.#draining = true;
     this.#later(() => {
       this.#draining = false;
-      if (this.#acked >= this.#received) return; // nothing to flash yet, or all of it is done
+      if (this.#dead || this.#acked >= this.#received) return; // nothing to flash, or all done
       this.#acked = Math.min(this.#received, this.#acked + 2048);
       this.push({
         state: "receiving",
@@ -390,15 +510,27 @@ export class SimDevice implements UpdateDevice {
         acked: this.#acked,
         total: this.#total,
       });
-      if (this.#acked >= this.#total) this.#finish();
+      if (this.#acked >= this.#total) void this.#finish();
       else if (this.#acked < this.#received) this.#drain();
     }, 0.3);
   }
 
-  #finish(): void {
+  async #finish(): Promise<void> {
     const s = this.#session;
     const t = this.#total;
+    const generation = this.#generation;
     this.push({ state: "verifying", mine: true, session: s, acked: t, total: t });
+    // The device compares the image's SHA-256 with the header's (offset 64) after reading it back.
+    const got = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", (this.image ?? new Uint8Array(0)).slice()),
+    );
+    if (generation !== this.#generation) return; // cancelled (or failed) while the digest ran
+    const want = this.#header.subarray(64, 96);
+    if (got.length !== 32 || got.some((b, i) => b !== want[i])) {
+      this.violations.push("the image's SHA-256 is not the header's");
+      this.push({ state: "failed", reason: 6, mine: true, session: s, acked: t, total: t });
+      return;
+    }
     const end = this.#opts.ending ?? "confirm";
     this.#later(() => {
       if (!this.#custom) {

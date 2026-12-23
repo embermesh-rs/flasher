@@ -241,7 +241,11 @@ export class UpdateMachine {
   #lastSession: number | null = null;
   #sent = 0;
   #acked = 0;
+  /** Image bytes in all: the file less its header. */
   #total = 0;
+  /** The link's DATA payload size and credit window for this session (INFO, read at BEGIN). */
+  #chunk = 0;
+  #window = 0;
   #pumping = false;
   /** Held while the page reopens a dropped link; dispose and a new choice drop it. */
   #recovery: object | null = null;
@@ -249,6 +253,8 @@ export class UpdateMachine {
   #wakeRecovery: (() => void) | null = null;
   #reconnectsUsed = 0;
   #connectedAt = 0;
+  /** The session this page's own BEGIN started, and the device it ran on (for the held file). */
+  #ownSession: { id: number; device: UpdateDevice } | null = null;
   #stopPump = false;
 
   /** The CHECK being waited for. Each owns its timer; only the owner clears it. */
@@ -316,6 +322,7 @@ export class UpdateMachine {
     // was open.
     this.#endRecovery();
     this.#pkg = null;
+    this.#ownSession = null;
     this.#device = device;
     this.#reconnectsUsed = 0;
     const r = await this.#bringUp(device, false);
@@ -374,6 +381,7 @@ export class UpdateMachine {
     const link = this.#linkNow();
     if (now.phase !== "connected" || info === null || link === null) return;
     this.#pkg = null;
+    this.#ownSession = null; // a new choice is not the file any session was started with
     if (file === null) {
       this.#set({ file: { kind: "none" } });
       return;
@@ -387,7 +395,8 @@ export class UpdateMachine {
       bad("not_ota");
       return;
     }
-    if (file.size > info.slotMax) {
+    // slot_max is the room for the image; the header is not written to the slot.
+    if (file.size - HEADER_LEN > info.slotMax) {
       bad("too_large");
       return;
     }
@@ -531,7 +540,11 @@ export class UpdateMachine {
     const epoch = this.#epoch;
     this.#sent = 0;
     this.#acked = 0;
-    this.#total = pkg.length;
+    // DATA carries the image only (offset 0 is the first byte after the 160-byte header), and
+    // the session's length, the credit and STATE's acked and total are all the image's.
+    this.#total = pkg.length - HEADER_LEN;
+    this.#chunk = info.maxChunk;
+    this.#window = info.window;
     this.#session = null;
     this.#staleSession = this.#lastSession;
     this.#awaitingBegin = true;
@@ -539,7 +552,7 @@ export class UpdateMachine {
     this.#set({
       phase: "uploading",
       ...NO_PROGRESS,
-      progress: { acked: 0, total: pkg.length, percent: 0 },
+      progress: { acked: 0, total: this.#total, percent: 0 },
       failure: null,
       canCancel: false,
       cancelling: false,
@@ -551,6 +564,12 @@ export class UpdateMachine {
         await link.writeCtrl(frame);
       }
       if (epoch !== this.#epoch) return;
+      // The T-Deck judges every DATA write by the link's MTU as it is now, which can have grown
+      // since INFO was first read (the OS negotiates it): chunk and window come from a fresh INFO.
+      const fresh = parseInfo(await link.readInfo());
+      if (epoch !== this.#epoch) return;
+      this.#chunk = fresh.maxChunk;
+      this.#window = fresh.window;
       await link.writeCtrl(encodeBegin(pkg.length));
     } catch (e) {
       this.#ctrlFailed(epoch, e);
@@ -771,12 +790,18 @@ export class UpdateMachine {
         this.#applyDecisionState(baseline);
         // The owner compares the version and hash on the T-Deck with what this page shows: keep
         // them for the staged session. The bytes are not kept, so no upload can start from it.
-        // Only for the image the T-Deck says it holds (its length is the file's size); anything
-        // else, or a file that had no verdict, shows no file data.
-        this.#set({
-          file:
-            keptReady !== null && baseline.total === keptReady.size ? keptReady : { kind: "none" },
-        });
+        // Only for the session this page started with this very file, on this device, and with
+        // the image's length the T-Deck says it holds (the file less its 160-byte header). A
+        // staged image of the same length that this page did not upload shows no file data, nor
+        // does a file that had no verdict.
+        const own = this.#ownSession;
+        const bound =
+          keptReady !== null &&
+          own !== null &&
+          own.id === baseline.session &&
+          (own.device === device || (own.device.isSame?.(device) ?? false)) &&
+          baseline.total === keptReady.size - HEADER_LEN;
+        this.#set({ file: bound ? keptReady : { kind: "none" } });
       }
     }
     if (this.#snap.phase !== "connected") {
@@ -785,7 +810,7 @@ export class UpdateMachine {
       // The file was checked against the old link. Check it again against this one: the size
       // against this T-Deck's slot, the board and role from this INFO, and a fresh CHECK, so the
       // verdict and the confirm text are never from the old state.
-      if (pkg.length > info.slotMax) {
+      if (pkg.length - HEADER_LEN > info.slotMax) {
         this.#pkg = null;
         this.#set({ file: { kind: "bad", problem: "too_large" } });
       } else {
@@ -1015,6 +1040,8 @@ export class UpdateMachine {
       // Redacted (not ours) or left over from the previous session: not the answer to our BEGIN.
       if (!s.mine || s.session === this.#staleSession) return;
       this.#session = s.session;
+      // This page's own BEGIN started it, for the file held now, on this device.
+      this.#ownSession = this.#device === null ? null : { id: s.session, device: this.#device };
       this.#awaitingBegin = false;
       this.#clearTimer("begin");
     } else if (terminal) {
@@ -1150,11 +1177,12 @@ export class UpdateMachine {
     try {
       while (!this.#stopPump && this.#sent < this.#total) {
         // Always full max_chunk chunks except the last: the T-Deck's window guarantee assumes it.
-        const chunk = info.maxChunk;
+        const chunk = this.#chunk;
         const len = Math.min(chunk, this.#total - this.#sent);
         // Credit: what is in the T-Deck's ring is what was sent and not yet acknowledged.
-        if (this.#sent - this.#acked + len > info.window) break;
-        const frame = encodeData(this.#sent, pkg.subarray(this.#sent, this.#sent + len), chunk);
+        if (this.#sent - this.#acked + len > this.#window) break;
+        const at = HEADER_LEN + this.#sent;
+        const frame = encodeData(this.#sent, pkg.subarray(at, at + len), chunk);
         // Counted as in flight before the write resolves, so a browser that queues writes
         // cannot let us go past the window.
         this.#sent += len;
