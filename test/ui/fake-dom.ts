@@ -89,6 +89,9 @@ export class FakeElement {
   close(): void {
     this.open = false;
   }
+  contains(e: FakeElement | null): boolean {
+    return e !== null && (e === this || this.contains(e.parent));
+  }
   all(): FakeElement[] {
     return this.children.flatMap((c) => (typeof c === "string" ? [] : [c, ...c.all()]));
   }
@@ -113,6 +116,9 @@ export class FakeElement {
 export class FakeDocument {
   activeElement: FakeElement | null = null;
   readonly body = new FakeElement("BODY", this);
+  contains(e: FakeElement | null): boolean {
+    return this.body.contains(e);
+  }
   createElement(tag: string): FakeElement {
     return new FakeElement(tag.toUpperCase(), this);
   }

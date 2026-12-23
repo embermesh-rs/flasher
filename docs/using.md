@@ -21,7 +21,7 @@ Read [Before you start](#before-you-start) once. Then go to the section for what
 
 1. Under **Which board do you have?**, choose your board. All boards are on the page, grouped by
    maker. **Search** narrows the list by name, maker, chip or short name such as `v4r8`; capitals,
-   spaces and punctuation do not matter, and Enter chooses the first hit. **Used last** shows the
+   spaces and punctuation do not matter, and Enter chooses the highlighted best match. **Used last** shows the
    boards you chose recently in this browser. **Hide untested boards** leaves out the
    [untested](#untested-boards) ones.
 2. If the page shows **Before you connect**, read it: it lists what to check on that board. Then

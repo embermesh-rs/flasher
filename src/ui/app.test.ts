@@ -385,6 +385,21 @@ describe("what does not carry over to the next node", () => {
     expect(key("local-ack").attrs.has("checked")).toBe(false);
   });
 
+  it.each(leave)("ignores a file that is read only after %s", async (_, go) => {
+    let read: (f: unknown) => void = () => undefined;
+    fake.pickLocalFirmware.mockReturnValue(new Promise((done) => (read = done)));
+    await pick(TESTED);
+    await connect();
+    key("src-local").click();
+    key("choose-local").click();
+    await go();
+    await connect();
+    read({ name: "own.bin", bytes: new Uint8Array(4) });
+    await flush();
+    key("src-local").click();
+    expect(actions().textContent).not.toContain("own.bin");
+  });
+
   it.each(leave)("forgets the restore file and the clone tick on %s", async (_, go) => {
     fake.openBackupFile.mockResolvedValue({ name: "old.embackup", bytes: new Uint8Array(4) });
     fake.parseBackup.mockResolvedValue({

@@ -476,11 +476,36 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     }
   }
 
+  /** Counts the resets below, so a file chosen before one is not used after it. */
+  let choices = 0;
+
+  /**
+   * Hand on a file once it is read, or why it could not be. Nothing happens if the person went on
+   * to another node in the meantime.
+   */
+  function whenRead<T>(
+    file: Promise<T>,
+    use: (f: T) => void,
+    fail: (d: ReturnType<typeof describeError>) => void,
+  ): void {
+    const asked = choices;
+    file.then(
+      (f) => {
+        if (asked === choices) use(f);
+      },
+      (e: unknown) => {
+        const d = describeError(e);
+        if (asked === choices && d.kind !== "cancelled") fail(d);
+      },
+    );
+  }
+
   /**
    * Forget everything chosen, typed and read for the last node; only the tab stays. The next node
    * may be another one of the same model, so its backup passphrase and last backup go too.
    */
   function resetChoices(boardId: string | null, tab: TabId): void {
+    choices += 1;
     Object.assign(state, initialState(boardId), { tab });
   }
 
@@ -836,38 +861,26 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     },
     chooseBackup() {
       // openBackupFile opens its picker before its first await: inside this click.
-      openBackupFile().then(
-        (f) => {
-          useBackup(f);
-        },
-        (e: unknown) => {
-          const d = describeError(e);
-          if (d.kind !== "cancelled") deps.update({ bkError: d.text });
-        },
-      );
+      whenRead(openBackupFile(), useBackup, (d) => {
+        deps.update({ bkError: d.text });
+      });
     },
     dropBackup(file) {
-      readDropped(file).then(
-        (f) => {
-          useBackup(f);
-        },
-        (e: unknown) => {
-          const d = describeError(e);
-          if (d.kind !== "cancelled") deps.update({ bkError: d.text });
-        },
-      );
+      whenRead(readDropped(file), useBackup, (d) => {
+        deps.update({ bkError: d.text });
+      });
     },
     checkBackup() {
       void checkBackup();
     },
     chooseLocal() {
-      pickLocalFirmware().then(
+      whenRead(
+        pickLocalFirmware(),
         (f) => {
           deps.update({ local: f, localAck: false });
         },
-        (e: unknown) => {
-          const d = describeError(e);
-          if (d.kind !== "cancelled") runPanel.log("error", d.text);
+        (d) => {
+          runPanel.log("error", d.text);
         },
       );
     },
