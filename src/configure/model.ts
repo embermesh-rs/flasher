@@ -166,8 +166,8 @@ export class FormModel {
     if (!this.#passSet && !coming("pass")) {
       const first =
         this.#start === "new"
-          ? "No admin password was set here. A new repeater has a public default password."
-          : "This page cannot read the admin password, and none was set here since you connected, so it may still be the public default.";
+          ? "No admin password was set in this form. A new repeater has a public default password."
+          : "This page cannot read the admin password, and none was set in this form since you connected, so it may still be the public default.";
       out.push(
         `${first} ${this.#heard ? "Anyone" : "Once the repeater is on the air, anyone"} in range can log in with the default password and take over.`,
       );

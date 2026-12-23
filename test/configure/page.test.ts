@@ -343,11 +343,11 @@ describe("a new repeater", () => {
     await connected();
     chooseCanada();
     press("Review changes");
-    expect(text()).toContain("No admin password was set here.");
+    expect(text()).toContain("No admin password was set in this form.");
     expect(text()).toContain("Guest access is open");
     press("Save to the node");
     await shows("These start after a restart: Region.");
-    expect(text()).toContain("No admin password was set here.");
+    expect(text()).toContain("No admin password was set in this form.");
     // A warning, not a block.
     expect(key("restart")).not.toBeNull();
   });
@@ -358,10 +358,10 @@ describe("a new repeater", () => {
     type("pass", "campfire42");
     type("guest", "marshmallow");
     press("Review changes");
-    expect(text()).not.toContain("No admin password was set here.");
+    expect(text()).not.toContain("No admin password was set in this form.");
     press("Save to the node");
     await shows("These start after a restart: Region.");
-    expect(text()).not.toContain("No admin password was set here.");
+    expect(text()).not.toContain("No admin password was set in this form.");
     expect(writes()).toEqual([
       "set guest.password marshmallow",
       "password campfire42",
@@ -378,7 +378,7 @@ describe("a new repeater", () => {
     type("name", "Hilltop");
     press("Review changes");
     expect(text()).toContain("Who can log in to this repeater:");
-    expect(text()).toContain("No admin password was set here.");
+    expect(text()).toContain("No admin password was set in this form.");
     expect(text()).not.toMatch(/before this repeater goes on the air|once the repeater is on/i);
   });
 
@@ -396,7 +396,7 @@ describe("a new repeater", () => {
     await connected("repeater", (n) => (n.configured = true));
     type("name", "Hilltop");
     press("Review changes");
-    expect(text()).not.toContain("No admin password was set here.");
+    expect(text()).not.toContain("No admin password was set in this form.");
   });
 });
 
