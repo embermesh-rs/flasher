@@ -91,9 +91,11 @@ function statusText(s: Snapshot): string {
     case "idle":
       return s.note === null ? "No device chosen." : "";
     case "connecting":
-      return "Connecting to your T-Deck...";
     case "pairing":
-      return "Waiting for pairing...";
+      if (s.reconnecting !== null) {
+        return `The Bluetooth connection dropped. Reconnecting to your T-Deck (try ${String(s.reconnecting.attempt)} of ${String(s.reconnecting.of)})...`;
+      }
+      return s.phase === "connecting" ? "Connecting to your T-Deck..." : "Waiting for pairing...";
     case "wrong_device":
     case "blocked":
       return "";
@@ -284,7 +286,16 @@ export function mountUpdatePage(
 
   let connKey: readonly unknown[] | null = null;
   function renderConn(s: Snapshot): void {
-    const key = [s.phase, s.note, s.deviceName, s.wrong, s.blocked, s.info];
+    const key = [
+      s.phase,
+      s.note,
+      s.deviceName,
+      s.wrong,
+      s.blocked,
+      s.info,
+      s.reconnecting?.attempt,
+      s.canConnectAgain,
+    ];
     if (changed(connKey, key)) {
       connKey = key;
       buildConn(s);
@@ -325,7 +336,20 @@ export function mountUpdatePage(
             { class: "hint" },
             "Chrome will list nearby devices. Pick your T-Deck. If this is your first time, your computer or phone will ask for its Bluetooth PIN.",
           ),
-          h("div", { class: "btns" }, chooser("Choose T-Deck", true)),
+          h(
+            "div",
+            { class: "btns" },
+            s.canConnectAgain
+              ? btn("Connect again", {
+                  primary: true,
+                  key: "connect-again",
+                  onClick: () => {
+                    run(machine.connectAgain());
+                  },
+                })
+              : null,
+            chooser("Choose T-Deck", !s.canConnectAgain),
+          ),
           h(
             "p",
             { class: "hint" },
@@ -338,7 +362,11 @@ export function mountUpdatePage(
           h(
             "div",
             { class: "btns" },
-            btn("Connecting...", { primary: true, disabled: true, onClick: () => undefined }),
+            btn(s.reconnecting === null ? "Connecting..." : "Reconnecting...", {
+              primary: true,
+              disabled: true,
+              onClick: () => undefined,
+            }),
           ),
         );
         break;
@@ -741,7 +769,7 @@ export function mountUpdatePage(
         return;
       case "idle":
         if (before !== null && before.phase !== "idle") {
-          focus(connBody.querySelector<HTMLElement>("[data-key=choose]"));
+          focus(connBody.querySelector<HTMLElement>("[data-key=connect-again], [data-key=choose]"));
         }
         return;
       default:
