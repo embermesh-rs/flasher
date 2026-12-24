@@ -62,6 +62,13 @@ OTAFIX waits in Bluetooth DFU mode (no USB) until reset is double-pressed, which
 `otafix-finish` (same package flags, plus `--archive <.embackup>` for the data to put back) runs the
 rest: the drive must already show the pinned bootloader; backup, wipe, blank check, data back, app.
 
+With `--wait-press <seconds>` the run waits at that instruction for a person to double-press reset,
+then goes on to the end.
+
+For GDFU give the same ops a GDFU updater and `gdfu.lock`; the band comes from the file name.
+`--reinstall` allows the version already installed. While the node waits it sends beacons on the
+band's frequency (433.175, 864.1 or 915.0 MHz, 10 dBm), and nothing shows on USB.
+
 `--bench-allow-same-version` (bench only) wraps this process's em so `otafixCheck` accepts an
 installed bootloader equal to the pin (never a newer one), to re-run the update on a board that
 already has it. The site's rule is unchanged.

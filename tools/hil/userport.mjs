@@ -10,6 +10,7 @@
  *   `drive`: reads the board's bootloader drive (nRF52); absent for ESP32-S3.
  *   `usb`: the bench navigator.usb (usb.mjs, nRF54L15); its chooser offers only the one probe.
  *   `stopAt`: title substrings of instructions the bench stops at (they need a button press).
+ *   `waitPress`: awaited at an instruction, until a person has pressed the button.
  *   `allowUnknownBootloader`: answer the confirm that asks for the typed word UNKNOWN (a
  *   bootloader Board-ID em-web does not know) like any other; without it that one is declined.
  */
@@ -21,6 +22,7 @@ export function makeUserPort({
   usb = null,
   stopAt = [],
   allowUnknownBootloader = false,
+  waitPress = null,
 }) {
   const prompts = [];
   const accepts = (title) => yes.some((y) => y === "*" || title.toLowerCase().includes(y.toLowerCase()));
@@ -51,7 +53,8 @@ export function makeUserPort({
         throw new Error(`bench stop at instruction "${title}"`);
       }
       prompts.push({ kind: "instruct", title, answer: true });
-      log(`PROMPT instruct "${title}" [${action}] ${String(body).split("\n")[0]} -> continuing`);
+      log(`PROMPT instruct "${title}" [${action}] ${String(body).split("\n")[0]} -> ${waitPress === null ? "continuing" : "waiting"}`);
+      if (waitPress !== null) await waitPress();
     },
     async pickPort({ purpose, filters }) {
       const f = filters.map((x) => `${x.usbVendorId?.toString(16) ?? "*"}:${x.usbProductId?.toString(16) ?? "*"}`);
