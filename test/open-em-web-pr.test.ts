@@ -23,22 +23,18 @@ beforeEach(() => {
   }
   writeFileSync(path.join(dir, "files/VENDOR.md"), vendor);
   writeFileSync(path.join(dir, "repo/vendor/em-web/VENDOR.md"), vendor);
-  // Like the real one: the fields asked for with --json, through the --jq filter.
+  // Like the real one: only the fields asked for with --json.
   writeFileSync(
     path.join(dir, "bin/gh"),
-    `#!/usr/bin/env bash
-set -euo pipefail
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --json) fields="$2"; shift ;;
-    --jq) filter="$2"; shift ;;
-  esac
-  shift
-done
-jq --arg f "$fields" '($f | split(",")) as $want | map(with_entries(select(.key | IN($want[]))))' "$PRS" | jq -r "$filter"
+    `#!/usr/bin/env node
+const fields = process.argv[process.argv.indexOf("--json") + 1].split(",");
+const prs = JSON.parse(require("node:fs").readFileSync(process.env.PRS, "utf8"));
+console.log(JSON.stringify(prs.map((p) => Object.fromEntries(fields.map((f) => [f, p[f]])))));
 `,
     { mode: 0o755 },
   );
+  // The setup in the README names no jq, so neither the script nor this stand-in may need it.
+  writeFileSync(path.join(dir, "bin/jq"), "#!/bin/sh\nexit 127\n", { mode: 0o755 });
   const git = (...args: string[]): void => {
     execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], {
       cwd: path.join(dir, "repo"),

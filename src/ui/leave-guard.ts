@@ -2,10 +2,15 @@
 // off part way, so the browser asks first.
 
 let running = (): boolean => false;
+/** The history entry of the page shown (Navigation API), and whether we are going back to it. */
+let shown: string | undefined;
+let returning = false;
 
 /** From now on, ask before the page is left while `isRunning()`. */
 export function guardLeaving(isRunning: () => boolean): void {
   running = isRunning;
+  returning = false;
+  shown = "navigation" in window ? window.navigation.currentEntry?.key : undefined;
   window.addEventListener("beforeunload", (e) => {
     if (running()) e.preventDefault();
   });
@@ -13,14 +18,29 @@ export function guardLeaving(isRunning: () => boolean): void {
 
 /**
  * Follow a changed hash: the page of the new route loads with a reload. If the person is asked and
- * stays, the hash has already changed, so the address goes back to `oldURL`, the page still shown.
- * (If they leave, the reload under way already has its address and this changes nothing.)
+ * stays, the history has already moved, so it goes back to the entry of the page still shown: the
+ * one behind after a link or Forward. Only the Navigation API tells that
+ * they stayed; going back without knowing would cancel the reload of someone who left.
  */
-export function followRoute(oldURL: string): void {
-  const asks = running();
+export function followRoute(): void {
+  if (returning) {
+    returning = false;
+    return;
+  }
+  const key = shown;
+  if (running() && key !== undefined) {
+    window.navigation.addEventListener(
+      "navigateerror",
+      () => {
+        returning = true;
+        const { committed, finished } = window.navigation.traverseTo(key);
+        Promise.all([committed, finished]).catch((e: unknown) => {
+          returning = false;
+          console.error(e);
+        });
+      },
+      { once: true },
+    );
+  }
   location.reload();
-  if (!asks) return;
-  setTimeout(() => {
-    history.replaceState(null, "", oldURL);
-  }, 0);
 }

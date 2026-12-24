@@ -23,8 +23,8 @@ if (skip !== null) {
     main.focus();
   });
 }
-addEventListener("hashchange", (ev) => {
-  followRoute(ev.oldURL);
+addEventListener("hashchange", () => {
+  followRoute();
 });
 if (location.hash === "#/backup") {
   mountBackupViewer(root);

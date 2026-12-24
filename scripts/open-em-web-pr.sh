@@ -40,7 +40,11 @@ echo "pushed=false" >> "$out"
 # requests from this repository count: --head filters by branch name alone, and anyone can open and
 # close one with this name from a fork.
 state="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state all --limit 1000 \
-  --json state,isCrossRepository --jq '[.[] | select(.isCrossRepository | not) | .state] | if index("OPEN") then "OPEN" elif length > 0 then "DONE" else "NONE" end')"
+  --json state,isCrossRepository | node -e '
+    const prs = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const own = prs.filter((p) => p.isCrossRepository === false).map((p) => p.state);
+    console.log(own.includes("OPEN") ? "OPEN" : own.length > 0 ? "DONE" : "NONE");
+  ')"
 if [ "$state" = "DONE" ]; then
   echo "A pull request for $branch was closed or merged; leaving it alone."
   exit 0

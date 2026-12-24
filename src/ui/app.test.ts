@@ -117,6 +117,31 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** As much of an nRF52 driver as opening a backup asks for. */
+function nrfDriver(board: unknown, toolInApp: () => Promise<string | null>): object {
+  const no = (): Promise<never> => Promise.reject(new Error("unused"));
+  return {
+    board,
+    connect: () => Promise.resolve({ firmware: "foreign", deviceId: null, facts: [] }),
+    close: fake.close,
+    identity: null,
+    mode: "app",
+    deviceId: null,
+    bondFromDrive: null,
+    bootInfo: null,
+    bootInfoText: null,
+    wroteData: false,
+    expectDevice: () => undefined,
+    learnDeviceId: no,
+    packageApp: no,
+    regionSha256: no,
+    waitBootloader: no,
+    toolInApp,
+  };
+}
+const stalledNrfDriver = (board: unknown): object =>
+  nrfDriver(board, () => new Promise(() => undefined));
+
 const q = (selector: string): FakeElement | null => root.querySelector(selector);
 const key = (k: string): FakeElement => {
   const el = q(`[data-key="${k}"]`);
@@ -367,26 +392,8 @@ describe("the backup of an nRF52 node that held a tool instead of an app", () =>
     ["maint", false],
     [null, true],
   ])("offers Everything only with an app in it: %s", async (tool, everything) => {
-    const no = (): Promise<never> => Promise.reject(new Error("unused"));
     fake.createDriver.mockImplementation((board: unknown) =>
-      Promise.resolve({
-        board,
-        connect: () => Promise.resolve({ firmware: "foreign", deviceId: null, facts: [] }),
-        close: fake.close,
-        identity: null,
-        mode: "app",
-        deviceId: null,
-        bondFromDrive: null,
-        bootInfo: null,
-        bootInfoText: null,
-        wroteData: false,
-        expectDevice: () => undefined,
-        learnDeviceId: no,
-        packageApp: no,
-        regionSha256: no,
-        waitBootloader: no,
-        toolInApp: () => Promise.resolve(tool),
-      }),
+      Promise.resolve(nrfDriver(board, () => Promise.resolve(tool))),
     );
     fake.openBackupFile.mockResolvedValue({ name: "a.tar", bytes: new Uint8Array(4) });
     fake.parseBackup.mockResolvedValue({
@@ -406,6 +413,35 @@ describe("the backup of an nRF52 node that held a tool instead of an app", () =>
     await flush();
     expect(actions().textContent.includes("Everything")).toBe(everything);
     expect(actions().textContent.includes("This backup holds no app")).toBe(!everything);
+  });
+});
+
+describe("a backup opened while the release's tools do not arrive", () => {
+  it("is shown after 3 seconds, without telling a tool from an app", async () => {
+    fake.createDriver.mockImplementation((board: unknown) =>
+      Promise.resolve(stalledNrfDriver(board)),
+    );
+    fake.openBackupFile.mockResolvedValue({ name: "a.tar", bytes: new Uint8Array(4) });
+    fake.parseBackup.mockResolvedValue({
+      meta: { device: "0123456789ABCDEF" },
+      files: new Map([["app.bin", new Uint8Array(4).fill(0x20)]]),
+      unencrypted: true,
+      warning: null,
+    });
+    await pick("lilygo-techo");
+    await connect();
+    key("tab-restore").click();
+    vi.useFakeTimers();
+    try {
+      key("drop").click();
+      await vi.advanceTimersByTimeAsync(2900);
+      expect(actions().textContent).toContain("Not read yet");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(actions().textContent).not.toContain("Not read yet");
+      expect(actions().textContent).toContain("Everything");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -74,16 +74,25 @@ interface Connected {
 /** How long Connect waits for the last port to close; the port chooser still needs the click. */
 const CLOSE_WAIT_MS = 2000;
 
-/** Wait for `done`, but no longer than `ms`. */
-async function settledWithin(done: Promise<void>, ms: number): Promise<void> {
+/**
+ * How long opening a backup waits for the release's tools, which tell a tool apart from an app; as
+ * long as for latest.json.
+ */
+const TOOLS_WAIT_MS = 3000;
+
+/** The result of `done`, or `late` if it takes longer than `ms`. */
+async function settledWithin<T>(done: Promise<T>, ms: number, late: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    done,
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, ms);
-    }),
-  ]);
-  clearTimeout(timer);
+  try {
+    return await Promise.race([
+      done,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(resolve, ms, late);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const QUIET_VIEW: RunView = {
@@ -668,7 +677,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     try {
       // The last port may still be closing, and opening it again would fail.
       if (closing !== null) {
-        await settledWithin(closing, CLOSE_WAIT_MS);
+        await settledWithin(closing, CLOSE_WAIT_MS, undefined);
         closing = null;
       }
       driver = await createDriver(info, { em, release: () => release });
@@ -742,8 +751,13 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         later || (device !== null && mine !== null && device.toUpperCase() === mine.toUpperCase());
       // ESP32-S3 and nRF54L15: one full image. nRF52: "Everything" means the app too, and is the
       // default when the node no longer runs EmberMesh (its app differs from the backup's).
+      // Tools that do not arrive in time are not matched, like tools that cannot be fetched. This
+      // only words the panel: the restore checks again before it writes.
+      const saved = savedApp(parsed.files);
       const app =
-        nrfDriver === null ? savedApp(parsed.files) : await appToPutBack(nrfDriver, parsed.files);
+        nrfDriver === null
+          ? saved
+          : await settledWithin(appToPutBack(nrfDriver, parsed.files), TOOLS_WAIT_MS, saved);
       const hasApp = app !== undefined;
       const full =
         nrfDriver !== null
