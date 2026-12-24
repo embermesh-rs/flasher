@@ -16,8 +16,10 @@ every file of the release with its size and SHA-256.
    rotated). A manifest that no pinned key signed is rejected. The signature file must be exactly 128
    lowercase hex characters, with an optional newline.
 2. **The contents.** After the signature checks, the site parses the manifest. It rejects duplicate
-   JSON keys, a tag that is not the directory's tag, unsafe file paths, files over 64 MiB, and a
-   `prerelease` flag that disagrees with GitHub's. A file kind the site does not know is ignored.
+   JSON keys, a tag that is not the directory's tag, unsafe file paths, and files over 64 MiB. A file
+   kind the site does not know is ignored. The page does not compare the manifest's `prerelease` flag
+   with GitHub's: only the maintainers' scripts (`npm run fetch` and `scripts/update-em-web.mjs`) do.
+   The flag decides nothing here. Whether a release is a pre-release, the page reads from its tag.
 3. **Each file.** Before a file is written to a node, its size and SHA-256 must equal the manifest's.
    The manifest, not the file name, says which board and role a file is for.
 4. **The OTA key.** ESP32-S3 `.ota` packages carry their own signature, made with a second key (the OTA
@@ -37,11 +39,13 @@ it: the manifest signature must verify with a pinned key, and every file's size 
 the signed manifest. Files that the release packs into its tools bundle (`tools/...` in the manifest)
 are read out of `embermesh-tools-<tag>.tar.gz` in the browser (download capped at 32 MiB, unpacked
 size at 128 MiB, at most 256 archive entries, regular files with the exact name only) and then pass
-the same size and hash check. The list of releases (`/firmware/releases.json`) is not trusted either:
-it only decides which tags are offered, and it is read with a 4 MiB cap and validated. A wrong or
-stale list can still offer an older release that is genuinely signed. The page therefore refuses a
-release whose signed manifest tag is in `firmware.json`'s `exclude` or below its `minimum`, and offers
-the tags sorted by version, not by date. Those limits ship with the site image, not with the list.
+the same size and hash check. The list of releases (`/firmware/releases.json`) and the latest final
+release (`/firmware/latest.json`) are not trusted either: they only decide which tags are offered, and
+each is read with a 16 MiB cap and validated. A wrong or stale list can still offer an older release
+that is genuinely signed. The page therefore refuses a release whose signed manifest tag is in
+`firmware.json`'s `exclude` or below its `minimum`, and offers the tags sorted by version, not by
+date. The newest final release is selected at first; a pre-release
+only while there is no final. Those limits ship with the site image, not with the list.
 
 The manifest key and the OTA key are different keys. The release workflow refuses to run if they are
 equal.

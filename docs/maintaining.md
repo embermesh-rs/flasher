@@ -10,7 +10,7 @@ the GitHub releases, and the browser checks everything it downloads.
 ```text
 firmware repo: tag v1.19.0.2-rc.1 --> Release workflow --> GitHub pre-release
                                          (files + signed manifest.json)
-browser --> /firmware/releases.json, /firmware/<tag>/<asset> --> fwproxy (cache) --> GitHub
+browser --> /firmware/{releases,latest}.json, /firmware/<tag>/<asset> --> fwproxy (cache) --> GitHub
 browser: verify manifest signature (pinned keys), then size + SHA-256 of each file
 ```
 
@@ -79,10 +79,15 @@ There is nothing to do per release. Publish it on GitHub and the site offers it:
 list, and the page offers the newest 10 releases that are published (not drafts; pre-releases count),
 carry `manifest.json` and `manifest.json.sig`, and have a tag of the form `vA.B.C.D` or
 `vA.B.C.D-rc.N`, and are at or above `"minimum"` in `firmware.json`. They are sorted by the version in
-the tag (a final release above its release candidates), not by publication date. The newest is
-labelled "latest" and loads first. Next to the selected version the page shows the `created` date of
-its signed manifest, and a note when it is not the newest offered. A new release shows up after the
-proxy's list cache (5 minutes) expires and the page is reloaded.
+the tag (a final release above its release candidates), not by publication date. The newest final
+release is labelled "latest" and loads first. Release candidates above it are labelled "pre-release",
+and the page never calls one an update for a node on a final. Only while there is no final release
+does the newest candidate take its place. The tag alone decides which is which, not GitHub's
+pre-release flag. GitHub's list holds ten releases, so after ten candidates the final would drop off
+it: the page also reads `/firmware/latest.json` (GitHub's `releases/latest`), and keeps the final on
+the list. It waits at most 3 seconds for that file, then goes on without it. Next to the selected version the page shows the `created` date of its signed manifest, and a
+note when it is older than the latest. A new release shows up after the proxy's list cache (5 minutes)
+expires and the page is reloaded.
 
 ### Pin the keys
 
@@ -190,6 +195,12 @@ Run the tests against an em-web build before you vendor it:
 ```sh
 EM_WEB_DIR=/path/to/em-web npm test
 ```
+
+### Dependency advisories
+
+The `audit` workflow runs `npm audit` on every pull request and every Monday. A high or critical
+advisory fails it; lower ones are only printed. It does not hold back the image: `docker.yml` waits
+for `ci.yml` alone.
 
 ### Local development without the proxy
 

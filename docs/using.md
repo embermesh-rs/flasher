@@ -11,10 +11,12 @@ Read [Before you start](#before-you-start) once. Then go to the section for what
 - Plug the node in directly. A cable that only charges will not work.
 - Close anything else that uses the node: serial monitors, other tabs of this site, other flashers.
   Only one program can hold the node's port.
-- Keep the node plugged in until a run finishes. Never unplug it during a write.
+- Keep the node plugged in until a run finishes. Never unplug it during a write. Leave the page open
+  too: the browser asks before you leave it during a run, and leaving stops the write part way.
 - Take a backup before you change a node that matters. A backup holds the node's identity (its
   private key) and, on most boards, its contacts. See [Back up](#back-up).
-- Pick a release in the **Release** box at the top right. The badge next to it says **Manifest
+- Pick a release in the **Release** box at the top right. The page starts with the newest final
+  release, marked **(latest)**. A newer one marked **(pre-release)** is for testing. The badge next to it says **Manifest
   signed** when the page has checked the release's signature. If it says **Manifest rejected**, do
   not use that release. See [security.md](security.md).
 
@@ -197,7 +199,10 @@ If the chip's debug access is locked, the page cannot read an ID. Back up and In
 Puts a release on the node.
 
 1. Choose the **Install** tab.
-2. Choose a **Role**. Only roles that the release lists for your board appear.
+2. Choose a **Role**. Only roles that the release lists for your board appear. On ESP32-S3 boards the
+   page does not offer the sensor, the KISS modem and the uplink roles (repeater and room server with
+   MQTT) yet. A line under the roles names what a release has for your board but the page cannot
+   install, with a link to that release.
 3. **Node data**:
    - **Keep identity and contacts** leaves the node's identity, contacts and Bluetooth pairings
      alone. This is the default.

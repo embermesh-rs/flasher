@@ -12,6 +12,7 @@ import {
   espUncheckable,
   rolesFor,
 } from "./policy";
+import { ROLE_NAMES, roleName } from "../ui/state";
 import type { BoardInfo } from "../wasm/types";
 import type { ManifestFile } from "./types";
 
@@ -137,6 +138,79 @@ describe("policy", () => {
     expect(rolesFor([], esp)).toEqual([]);
     expect(rolesFor(files, { name: "heltec-t1", chip: "nRF52840" })).toEqual([]);
     expect(rolesFor(files, { name: "heltec-t096", chip: "nRF52840" })).toEqual([]);
+  });
+  it("offers the room server of a real release, whose manifest spells the role room-server", () => {
+    // Entries of the signed v1.19.0.1-rc.7 manifest.
+    const files: ManifestFile[] = [
+      {
+        path: "xiao_nrf52840_room_server.uf2",
+        size: 597504,
+        sha256: "107a2bb9c9093bf3b7b5941d4f8515948571dc2aaebeee04988cd91f497f9b3b",
+        kind: "nrf-uf2",
+        board: "xiao-nrf52840",
+        role: "room-server",
+      },
+      {
+        path: "xiao_nrf52840_room_server-ota.zip",
+        size: 299417,
+        sha256: "ef460c8ae916ce4280cb7e77c35b01bacca67cae7f06d8c7f863f584fc351899",
+        kind: "nrf-dfu",
+        board: "xiao-nrf52840",
+        role: "room-server",
+        dfu: { sdReq: [291] },
+      },
+      {
+        path: "xiao_esp32s3_room_server.ota",
+        size: 865376,
+        sha256: "2578bc58f0a724f523e34c9b1687517af768c8d45d74a05b5411613e2f3db308",
+        kind: "esp-ota",
+        board: "xiao-esp32s3",
+        role: "room-server",
+      },
+    ];
+    for (const [board, path] of [
+      ["xiao-nrf52840", "xiao_nrf52840_room_server-ota.zip"],
+      ["xiao-esp32s3", "xiao_esp32s3_room_server.ota"],
+    ] as const) {
+      const base = shown(board);
+      if (!base) throw new Error("missing board");
+      const b = withRelease(base, files);
+      expect(b.roles, board).toEqual(["room-server"]);
+      expect(b.images, board).toEqual({ "room-server": path });
+      expect(b.roles.map((r) => ROLE_NAMES[r])).toEqual(["Room server"]);
+    }
+  });
+  it("names the released roles it does not offer for the board, and only those", () => {
+    // The XIAO ESP32-S3 of the signed v1.19.0.1-rc.7 manifest.
+    const real = ["companion", "repeater", "room-server", "sensor", "kiss", "observer"];
+    const uplink = ["repeater-uplink", "room-server-uplink"];
+    const files = [
+      ...[...real, ...uplink].map((r) => entry("xiao-esp32s3", "esp-merged", r)),
+      ...["companion", "repeater", "room-server", "observer", ...uplink].map((r) =>
+        entry("xiao-esp32s3", "esp-ota", r),
+      ),
+      entry("xiao-nrf52840", "nrf-uf2", "sensor"),
+      entry("xiao-nrf52840", "nrf-dfu", "sensor"),
+      entry("xiao-nrf52840", "maint-dfu", null),
+      entry("xiao-nrf52840", "some-new-kind", "dev"),
+    ];
+    const at = (name: string) => {
+      const base = shown(name);
+      if (!base) throw new Error("missing board");
+      return withRelease(base, files);
+    };
+    const esp = at("xiao-esp32s3");
+    expect(esp.roles).toEqual(["companion", "repeater", "room-server", "observer"]);
+    expect(esp.notOffered).toEqual(["sensor", "kiss", ...uplink]);
+    expect(esp.notOffered?.map(roleName)).toEqual([
+      "Sensor",
+      "KISS modem",
+      "Repeater with MQTT uplink",
+      "Room server with MQTT uplink",
+    ]);
+    expect(at("xiao-nrf52840").notOffered).toEqual([]);
+    // A role this site has no name for is shown as the manifest spells it.
+    expect(roleName("toString")).toBe("toString");
   });
   it("never lists observer unless the manifest does", () => {
     const esp = { name: "xiao-esp32s3", chip: "ESP32-S3" } as const;

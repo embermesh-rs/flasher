@@ -3,11 +3,12 @@
 // is untrusted; every manifest signature and file hash is checked here), runs from the operations in src/ops on a driver the Connect button creates. The
 // simulated runs of ./demo load only with `?demo=1` and never touch a driver.
 import { noFirmwareText, renderActionPanel, wipeUf2Field, type ActionDeps } from "./action-panel";
-import { parseBackup } from "../backup/archive";
+import { parseBackup, savedApp } from "../backup/archive";
 import { hasMagic } from "../backup/envelope";
 import { catalogBoards, withRelease } from "../catalog/boards";
 import { loadRelease, type Release } from "../catalog/manifest";
-import { loadReleaseTags, shippedPolicy } from "../catalog/releases";
+import { defaultTag, loadReleaseTags, shippedPolicy, tagLabels } from "../catalog/releases";
+import { compareTags } from "../../scripts/lib/releases-list.mjs";
 import { createDriver } from "../drivers";
 import type { DeviceDriver, Identity } from "../drivers/types";
 import { isNrf } from "../ops/common";
@@ -16,6 +17,7 @@ import { espBackupReason } from "../drivers/esp-board";
 import { otafixResumable } from "../ops/otafix";
 import { offerBootloader } from "./boot-offer";
 import { bootKindOfVersion } from "../drivers/nrf52/hints";
+import { appToPutBack } from "../ops/restore";
 import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
@@ -28,6 +30,7 @@ import { createFlashMap } from "./flashmap";
 import { downloadBytes } from "./download";
 import { formatSize } from "./format";
 import { header } from "./header";
+import { guardLeaving } from "./leave-guard";
 import { createBoardList } from "./picker";
 import { createRecents } from "./recents";
 import { bootAsksAfterRun, lightingFor } from "./rules";
@@ -71,16 +74,25 @@ interface Connected {
 /** How long Connect waits for the last port to close; the port chooser still needs the click. */
 const CLOSE_WAIT_MS = 2000;
 
-/** Wait for `done`, but no longer than `ms`. */
-async function settledWithin(done: Promise<void>, ms: number): Promise<void> {
+/**
+ * How long opening a backup waits for the release's tools, which tell a tool apart from an app; as
+ * long as for latest.json.
+ */
+const TOOLS_WAIT_MS = 3000;
+
+/** The result of `done`, or `late` if it takes longer than `ms`. */
+async function settledWithin<T>(done: Promise<T>, ms: number, late: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    done,
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, ms);
-    }),
-  ]);
-  clearTimeout(timer);
+  try {
+    return await Promise.race([
+      done,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(resolve, ms, late);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const QUIET_VIEW: RunView = {
@@ -179,21 +191,24 @@ function releaseControls(onSelect: (tag: string) => void, onRetry: () => void): 
         return;
       }
       select.replaceChildren(
-        ...tags.map((t, i) => h("option", { value: t }, i === 0 ? `${t} (latest)` : t)),
+        ...tagLabels(tags).map(({ tag, label }) => h("option", { value: tag }, label)),
       );
+      select.value = defaultTag(tags) ?? "";
       ready = true;
       sync();
     },
     show(status, detail, signed) {
       retryFor = "manifest";
       retry.hidden = status !== "error";
-      // The date comes from the signed manifest, not from the list.
+      // The date comes from the signed manifest, not from the list. A pre-release above the latest
+      // final is not pointed at: it is for whoever looks for it.
+      const latest = defaultTag(offered);
+      const older =
+        signed !== undefined && latest !== undefined && compareTags(signed.tag, latest) < 0;
       note.textContent =
         status === "ok" && signed !== undefined
           ? `Released ${signed.created.slice(0, 10)}.${
-              offered.length > 0 && signed.tag !== offered[0]
-                ? ` A newer release is available (${offered[0] ?? ""}).`
-                : ""
+              older ? ` A newer release is available (${latest}).` : ""
             }`
           : "";
       badge.className = status === "ok" ? "badge b-ok" : "badge b-warn";
@@ -348,6 +363,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   const recents = createRecents();
   // The simulated node can be disconnected and connected again.
   let demoConnected = false;
+  guardLeaving(() => state.running);
   // A tick set or cleared in another tab: show it here too.
   window.addEventListener("storage", (ev) => {
     if (ev.key === null || ev.key.startsWith(ackKey(""))) renderAll();
@@ -428,7 +444,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     renderAll();
   }
 
-  /** Fetch the list of releases, then load the newest. Local-file installs need neither. */
+  /** Fetch the list of releases, then load the latest. Local-file installs need neither. */
   async function loadList(): Promise<void> {
     const seq = ++loadSeq;
     release = null;
@@ -448,7 +464,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     }
     if (seq !== loadSeq) return;
     rel.listLoaded(tags);
-    const first = tags[0];
+    const first = defaultTag(tags);
     if (first === undefined) {
       releaseLoading = false;
       rel.show("none");
@@ -661,7 +677,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     try {
       // The last port may still be closing, and opening it again would fail.
       if (closing !== null) {
-        await settledWithin(closing, CLOSE_WAIT_MS);
+        await settledWithin(closing, CLOSE_WAIT_MS, undefined);
         closing = null;
       }
       driver = await createDriver(info, { em, release: () => release });
@@ -673,7 +689,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       await driver?.close().catch((err: unknown) => {
         console.error(err);
       });
-      const d = describeError(e, true);
+      const d = describeError(e, info);
       if (d.kind === "cancelled") {
         // Closing a chooser is the user's choice, not a failure.
         connectNote = "No device connected. Press Connect when you're ready.";
@@ -735,7 +751,14 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         later || (device !== null && mine !== null && device.toUpperCase() === mine.toUpperCase());
       // ESP32-S3 and nRF54L15: one full image. nRF52: "Everything" means the app too, and is the
       // default when the node no longer runs EmberMesh (its app differs from the backup's).
-      const hasApp = parsed.files.has("app.bin");
+      // Tools that do not arrive in time are not matched, like tools that cannot be fetched. This
+      // only words the panel: the restore checks again before it writes.
+      const saved = savedApp(parsed.files);
+      const app =
+        nrfDriver === null
+          ? saved
+          : await settledWithin(appToPutBack(nrfDriver, parsed.files), TOOLS_WAIT_MS, saved);
+      const hasApp = app !== undefined;
       const full =
         nrfDriver !== null
           ? hasApp && conn?.identity.firmware !== "embermesh"

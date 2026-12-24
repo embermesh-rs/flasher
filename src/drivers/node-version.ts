@@ -4,6 +4,8 @@
 // (embermesh/src/version.rs: FIRMWARE_VERSION = "EmberMesh v1.19.0.1"). The CLI's `ver` reply is
 // `"<FIRMWARE_VERSION> (Build: <date>)"` (embermesh/src/cli/common.rs, `ver`); the observer's
 // `get version` reply is `"<FIRMWARE_VERSION> (<date>)"` (embermesh/src/roles/observer/cli.rs).
+// A release candidate says so (`1.19.0.1-rc.8`) from v1.19.0.1-rc.8 on. Those before it reported
+// `1.19.0.1`, as the final does.
 import type { NodeVersion } from "./types";
 
 /** Longest text taken from a node: the reply is untrusted and only ever shown as text. */
@@ -64,6 +66,21 @@ export function firmwareText(v: NodeVersion | null | undefined, fallback: string
   return `${v.product ?? "Other firmware"} ${v.version}${role}`;
 }
 
+/** The version that candidates up to rc.7 reported without saying that they were candidates. */
+const UNMARKED_CANDIDATES = "1.19.0.1";
+
+/**
+ * Whether `release` is the final of the version the node reports, while the node may as well run
+ * one of its candidates: up to rc.7 they reported the same number.
+ */
+export function maybeCandidate(v: NodeVersion | null | undefined, release: string): boolean {
+  if (v?.product !== "EmberMesh" || v.version === null) return false;
+  return (
+    compareVersions(v.version, UNMARKED_CANDIDATES) === 0 &&
+    compareVersions(release, UNMARKED_CANDIDATES) === 0
+  );
+}
+
 /** The numeric parts of a version (`v1.19.0.1-rc.1` gives [1, 19, 0, 1]); null if none. */
 export function versionParts(v: string): number[] | null {
   const m = /^v?(\d+(?:\.\d+)*)/.exec(v.trim());
@@ -71,7 +88,16 @@ export function versionParts(v: string): number[] | null {
   return m[1].split(".").map(Number);
 }
 
-/** -1, 0 or 1 by the numeric parts (a missing part counts as 0); null if either is not a version. */
+/** The number of a release candidate (`1.19.0.1-rc.8` gives 8), or null. */
+export function candidateNumber(v: string): number | null {
+  const m = /^v?\d+(?:\.\d+)*-rc\.(\d+)$/.exec(v.trim());
+  return m?.[1] === undefined ? null : Number(m[1]);
+}
+
+/**
+ * -1, 0 or 1 by the numeric parts (a missing part counts as 0), then by release candidate: rc.8 is
+ * before rc.10, and both are before the final. Null if either is not a version.
+ */
 export function compareVersions(a: string, b: string): number | null {
   const x = versionParts(a);
   const y = versionParts(b);
@@ -80,14 +106,18 @@ export function compareVersions(a: string, b: string): number | null {
     const d = (x[i] ?? 0) - (y[i] ?? 0);
     if (d !== 0) return d < 0 ? -1 : 1;
   }
-  return 0;
+  const rcA = candidateNumber(a) ?? Infinity;
+  const rcB = candidateNumber(b) ?? Infinity;
+  return rcA === rcB ? 0 : rcA < rcB ? -1 : 1;
 }
 
 /**
  * Whether the node runs an EmberMesh older than `release` (a tag like `v1.19.0.1-rc.1` or a
- * manifest version). Only EmberMesh's own version text counts.
+ * manifest version). Only EmberMesh's own version text counts. A candidate is an update only for a
+ * node that runs a candidate, never for one on a final.
  */
 export function updateAvailable(v: NodeVersion | null | undefined, release: string): boolean {
   if (v?.product !== "EmberMesh" || v.version === null) return false;
+  if (candidateNumber(release) !== null && candidateNumber(v.version) === null) return false;
   return compareVersions(v.version, release) === -1;
 }

@@ -15,6 +15,7 @@ import {
   listedBoards,
   otafixFor,
   ROLE_ORDER,
+  rolesNotOffered,
 } from "./policy";
 import { GDFU_BANDS, type ManifestFile } from "./types";
 
@@ -165,6 +166,7 @@ export function withRelease(
     roles,
     defaultRole: roles.includes("companion") ? "companion" : (roles[0] ?? "companion"),
     images: Object.fromEntries(roles.map((r) => [r, images[r]?.path ?? ""])),
+    notOffered: rolesNotOffered(files, { name: b.id, chip: b.chip }),
     otafixImage: otafixFor(files, b.id)?.path ?? null,
     otafixPin: otafixFor(files, b.id)?.bootloader ?? null,
     gdfu: gdfuRules && b.chip === "nRF52840" ? uiGdfu(b.id, files) : null,

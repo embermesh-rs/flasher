@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadReleaseTags, ReleaseListError } from "./releases";
+import { defaultTag, loadReleaseTags, ReleaseListError, tagLabels } from "./releases";
 
 const rel = (tag: string, day: number, o: { draft?: boolean; sig?: boolean } = {}) => ({
   tag_name: tag,
@@ -50,7 +50,7 @@ describe("loadReleaseTags", () => {
       "v1.19.0.1-rc.5",
       "v1.19.0.1-rc.4",
     ]);
-    expect(urls).toEqual(["/firmware/releases.json"]);
+    expect(urls).toEqual(["/firmware/releases.json", "/firmware/latest.json"]);
   });
 
   it("drops excluded tags and those below the minimum", async () => {
@@ -107,8 +107,24 @@ describe("loadReleaseTags", () => {
     expect(await codeOf(loadReleaseTags())).toBe("E_RELEASES_FETCH");
   });
 
-  it("refuses more than 4 MiB, by header and by bytes read", async () => {
-    const big = 4 * 1024 * 1024 + 1;
+  it("reads a list as large as ten releases with every board and role in them", async () => {
+    // GitHub describes a file in about 1.7 kB, and a release has some 250 of them.
+    const files = Array.from({ length: 280 }, (_, i) => ({
+      name: `f${String(i)}`,
+      x: "x".repeat(1700),
+    }));
+    const list = Array.from({ length: 10 }, (_, i) => {
+      const r = rel(`v1.19.0.${String(i + 1)}`, i + 1);
+      return { ...r, assets: [...r.assets, ...files] };
+    });
+    const body = JSON.stringify(list);
+    expect(body.length).toBeGreaterThan(4 * 1024 * 1024);
+    serve(body);
+    expect(await loadReleaseTags()).toHaveLength(10);
+  });
+
+  it("refuses more than 16 MiB, by header and by bytes read", async () => {
+    const big = 16 * 1024 * 1024 + 1;
     serve("[]", { headers: { "content-length": String(big) } });
     expect(await codeOf(loadReleaseTags())).toBe("E_RELEASES_FETCH");
     serve(new Uint8Array(big));
@@ -124,5 +140,111 @@ describe("loadReleaseTags", () => {
   ])("reports %s as E_RELEASES_FORMAT", async (_n, body) => {
     serve(body);
     expect(await codeOf(loadReleaseTags())).toBe("E_RELEASES_FORMAT");
+  });
+});
+
+describe("the latest final release", () => {
+  const FINAL = rel("v1.19.0.1", 1);
+  const candidates = (n: number) =>
+    Array.from({ length: n }, (_, i) => rel(`v1.19.0.2-rc.${String(i + 1)}`, i + 2));
+  /** The two documents of the proxy; a missing `latest` is a 404, as from an older proxy. */
+  function serveBoth(list: unknown, latest?: Response | Error): void {
+    vi.stubGlobal("fetch", (url: string) => {
+      if (url === "/firmware/releases.json") return Promise.resolve(Response.json(list));
+      if (latest instanceof Error) return Promise.reject(latest);
+      return Promise.resolve(latest ?? new Response("", { status: 404 }));
+    });
+  }
+
+  it("stays on the list after ten newer pre-releases, and is the default", async () => {
+    serveBoth(candidates(10), Response.json(FINAL));
+    const tags = await loadReleaseTags();
+    expect(tags).toHaveLength(10);
+    expect(tags[0]).toBe("v1.19.0.2-rc.10");
+    expect(tags.at(-1)).toBe("v1.19.0.1");
+    expect(defaultTag(tags)).toBe("v1.19.0.1");
+  });
+
+  it("is listed once when the list has it too", async () => {
+    serveBoth([...candidates(1), FINAL], Response.json(FINAL));
+    expect(await loadReleaseTags()).toEqual(["v1.19.0.2-rc.1", "v1.19.0.1"]);
+  });
+
+  it.each([
+    ["there is none, or the proxy does not know the path", undefined],
+    ["GitHub refuses", new Response("", { status: 502 })],
+    ["the request fails", new TypeError("network down")],
+    ["the answer is a page", new Response("<!doctype html>")],
+    ["the answer is another thing", Response.json([5])],
+    ["it is not signed", Response.json({ ...FINAL, assets: [] })],
+  ])("changes nothing when %s", async (_, latest) => {
+    serveBoth(candidates(2), latest);
+    expect(await loadReleaseTags()).toEqual(["v1.19.0.2-rc.2", "v1.19.0.2-rc.1"]);
+  });
+
+  it("does not hold up the list when its answer is slow", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const c = new AbortController();
+      setTimeout(() => {
+        c.abort(new DOMException("too slow", "TimeoutError"));
+      }, ms);
+      return c.signal;
+    });
+    try {
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+        url === "/firmware/releases.json"
+          ? Promise.resolve(Response.json(candidates(2)))
+          : new Promise((_, reject) => {
+              const signal = init?.signal;
+              signal?.addEventListener("abort", () => {
+                reject(signal.reason as Error);
+              });
+            }),
+      );
+      for (const signal of [undefined, new AbortController().signal]) {
+        const done = vi.fn();
+        const tags = loadReleaseTags(signal).finally(done);
+        await vi.advanceTimersByTimeAsync(2900);
+        expect(done).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(done).toHaveBeenCalled();
+        expect(await tags).toEqual(["v1.19.0.2-rc.2", "v1.19.0.2-rc.1"]);
+      }
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("obeys firmware.json like the rest", async () => {
+    serveBoth(candidates(1), Response.json(FINAL));
+    expect(await loadReleaseTags(undefined, { exclude: ["v1.19.0.1"] })).toEqual([
+      "v1.19.0.2-rc.1",
+    ]);
+  });
+});
+
+describe("the picker's default and labels", () => {
+  it("selects the newest final and marks what is newer as a pre-release", () => {
+    const tags = ["v1.19.0.2-rc.2", "v1.19.0.2-rc.1", "v1.19.0.1", "v1.19.0.1-rc.7"];
+    expect(defaultTag(tags)).toBe("v1.19.0.1");
+    expect(tagLabels(tags).map((t) => t.label)).toEqual([
+      "v1.19.0.2-rc.2 (pre-release)",
+      "v1.19.0.2-rc.1 (pre-release)",
+      "v1.19.0.1 (latest)",
+      "v1.19.0.1-rc.7",
+    ]);
+  });
+
+  it("falls back to the newest candidate while there is no final", () => {
+    const tags = ["v1.19.0.1-rc.7", "v1.19.0.1-rc.6"];
+    expect(defaultTag(tags)).toBe("v1.19.0.1-rc.7");
+    expect(tagLabels(tags).map((t) => t.label)).toEqual([
+      "v1.19.0.1-rc.7 (latest)",
+      "v1.19.0.1-rc.6",
+    ]);
+    expect(defaultTag([])).toBeUndefined();
+    expect(tagLabels([])).toEqual([]);
   });
 });

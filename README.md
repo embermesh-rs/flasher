@@ -82,13 +82,15 @@ Firmware is not built here and is not part of the Docker image. Each EmberMesh r
 signed `manifest.json` on GitHub.
 
 1. A same-origin caching proxy serves `GET /firmware/releases.json` (the GitHub "list releases"
-   answer for the firmware repository, newest 10) and `GET /firmware/<tag>/<asset>` (the bytes of a
-   release asset). It is configured in `deploy/`.
-2. The page reads `releases.json` and offers the releases that are published (not drafts), carry
+   answer for the firmware repository, newest 10), `GET /firmware/latest.json` (the newest final
+   release, which that list loses after ten pre-releases) and `GET /firmware/<tag>/<asset>` (the bytes
+   of a release asset). It is configured in `deploy/`.
+2. The page reads both and offers the releases that are published (not drafts), carry
    `manifest.json` and `manifest.json.sig`, and have a tag like `v1.19.0.1` or `v1.19.0.1-rc.5`.
    `firmware.json` (`{"exclude": [], "minimum": "v1.19.0.1-rc.5"}`) lists tags never to offer and the
    oldest tag the page accepts; the page also refuses a release whose signed manifest tag is
-   excluded or below the minimum. Releases are sorted by version. The list is not trusted: a wrong
+   excluded or below the minimum. Releases are sorted by version, and the newest final release is
+   selected first (the newest pre-release while there is no final). The list is not trusted: a wrong
    list can offer an older signed release, which is why the minimum is enforced in the page.
    Deleting a GitHub release does not revoke it; adding it to `exclude` (or raising `minimum`) and
    redeploying does.

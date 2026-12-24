@@ -36,9 +36,15 @@ if ! grep -qxF "Release tag: $TAG" "$FILES_DIR/VENDOR.md"; then
 fi
 echo "pushed=false" >> "$out"
 
-# Closed without merging means a reviewer said no to this tag; do not reopen it every hour.
-state="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state all \
-  --json state --jq '[.[].state] | if index("OPEN") then "OPEN" elif length > 0 then "DONE" else "NONE" end')"
+# Closed without merging means a reviewer said no to this tag; do not reopen it every hour. Only pull
+# requests from this repository count: --head filters by branch name alone, and anyone can open and
+# close one with this name from a fork.
+state="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state all --limit 1000 \
+  --json state,isCrossRepository | node -e '
+    const prs = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const own = prs.filter((p) => p.isCrossRepository === false).map((p) => p.state);
+    console.log(own.includes("OPEN") ? "OPEN" : own.length > 0 ? "DONE" : "NONE");
+  ')"
 if [ "$state" = "DONE" ]; then
   echo "A pull request for $branch was closed or merged; leaving it alone."
   exit 0

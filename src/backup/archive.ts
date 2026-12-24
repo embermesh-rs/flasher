@@ -40,6 +40,12 @@ export interface ParsedBackup {
   warning: string | null;
 }
 
+/** The app a backup holds. A node backed up while it had none gives an erased app.bin: that is no app. */
+export function savedApp(files: ReadonlyMap<BackupFileName, Uint8Array>): Uint8Array | undefined {
+  const app = files.get("app.bin");
+  return app?.some((x) => x !== 0xff) === true ? app : undefined;
+}
+
 function pad(n: number, w = 2): string {
   return String(n).padStart(w, "0");
 }

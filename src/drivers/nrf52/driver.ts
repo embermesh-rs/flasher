@@ -976,7 +976,7 @@ export class Nrf52 implements DeviceDriver {
    * is still there. A tool that cannot be fetched or verified is not matched, so the app stays
    * "foreign" (the safe reading).
    */
-  async #toolInApp(app: Uint8Array): Promise<"maint" | "wipe" | null> {
+  async toolInApp(app: Uint8Array): Promise<"maint" | "wipe" | null> {
     const holds = (bin: Uint8Array): boolean =>
       bin.length > 0 && bin.length <= app.length && bin.every((b, i) => app[i] === b);
     try {
@@ -1294,7 +1294,7 @@ export class Nrf52 implements DeviceDriver {
       let kind = this.#em_(() => this.#em.classifyApp(this.board.name, app), "E_APP", "app.bin");
       // em-web's classifier has no tool images to compare with: a maint or wipe tool in the app
       // area comes out "foreign". Compare with the verified tool packages here.
-      if (kind === "foreign") kind = (await this.#toolInApp(app)) ?? kind;
+      if (kind === "foreign") kind = (await this.toolInApp(app)) ?? kind;
 
       const usbText = seen ? `${hex4(seen.vid)}:${hex4(seen.pid)}` : null;
       const wasMaint =

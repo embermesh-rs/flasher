@@ -88,9 +88,27 @@ describe("version compare", () => {
     expect(versionParts("latest")).toBeNull();
     expect(compareVersions("1.9.0.1", "1.19.0.1")).toBe(-1);
     expect(compareVersions("1.19.0.2", "1.19.0.1")).toBe(1);
-    expect(compareVersions("1.19.0.1", "v1.19.0.1-rc.2")).toBe(0);
     expect(compareVersions("1.19.0", "1.19.0.1")).toBe(-1);
     expect(compareVersions("x", "1.0")).toBeNull();
+  });
+
+  it("orders candidates by number, and all of them before the final", () => {
+    expect(compareVersions("1.19.0.1-rc.8", "v1.19.0.1-rc.10")).toBe(-1);
+    expect(compareVersions("1.19.0.1-rc.10", "v1.19.0.1-rc.8")).toBe(1);
+    expect(compareVersions("1.19.0.1-rc.10", "v1.19.0.1")).toBe(-1);
+    expect(compareVersions("1.19.0.1", "v1.19.0.1-rc.10")).toBe(1);
+    expect(compareVersions("1.19.0.1-rc.8", "v1.19.0.1-rc.8")).toBe(0);
+    expect(compareVersions("1.19.0.2-rc.1", "v1.19.0.1")).toBe(1);
+    // Not a candidate: only the numbers count.
+    expect(compareVersions("1.19.0.1-dev", "v1.19.0.1")).toBe(0);
+  });
+
+  it("offers a candidate's node the next candidate and the final, but no candidate to a final", () => {
+    expect(updateAvailable(em("1.19.0.1-rc.8"), "v1.19.0.1-rc.10")).toBe(true);
+    expect(updateAvailable(em("1.19.0.1-rc.8"), "v1.19.0.1")).toBe(true);
+    expect(updateAvailable(em("1.19.0.1-rc.8"), "v1.19.0.1-rc.8")).toBe(false);
+    expect(updateAvailable(em("1.19.0.1"), "v1.19.0.2-rc.1")).toBe(false);
+    expect(updateHint(em("1.19.0.1"), "v1.19.0.2-rc.1")).toBeNull();
   });
 
   it("offers an update only for an older EmberMesh", () => {
@@ -107,8 +125,23 @@ describe("version compare", () => {
     expect(updateHint(em("1.18.0.1", "repeater"), "v1.19.0.1")).toBe(
       "Update available: this node runs EmberMesh 1.18.0.1, older than v1.19.0.1.",
     );
-    expect(updateHint(em("1.19.0.1"), "v1.19.0.1")).toBeNull();
+    expect(updateHint(em("1.19.0.2"), "v1.19.0.2")).toBeNull();
     expect(updateHint(em("1.18.0.1"), null)).toBeNull();
     expect(updateHint(undefined, "v1.19.0.1")).toBeNull();
+  });
+
+  it("says that a node with the final's number may run a candidate up to rc.7", () => {
+    const node = { ...em("1.19.0.1", "repeater"), build: "22 Dec 2026" };
+    const hint = updateHint(node, "v1.19.0.1");
+    expect(hint).toBe(
+      "This node runs EmberMesh 1.19.0.1, built 22 Dec 2026. Pre-releases up to rc.7 reported the same number as the final release. If you are not sure which one it is, installing v1.19.0.1 is safe.",
+    );
+    expect(hint).not.toMatch(/update/i);
+    expect(updateHint({ ...node, build: null }, "v1.19.0.1")).toContain("EmberMesh 1.19.0.1. Pre");
+    // It says it is a candidate, the release is one, or no candidate of that version was unmarked.
+    expect(updateHint({ ...node, version: "1.19.0.1-rc.8" }, "v1.19.0.1")).toMatch(/^Update/);
+    expect(updateHint(node, "v1.19.0.1-rc.7")).toBeNull();
+    expect(updateHint({ ...node, version: "1.19.0.2" }, "v1.19.0.2")).toBeNull();
+    expect(updateHint({ ...node, product: null }, "v1.19.0.1")).toBeNull();
   });
 });

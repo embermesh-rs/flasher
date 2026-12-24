@@ -36,7 +36,7 @@ export async function backup(
       body: `${PLAIN_BACKUP_WARNING}\n\nThe file is named PLAINTEXT. Keep it somewhere private.`,
     });
   }
-  const run = new Run("backup", d.board.name, ctx);
+  const run = new Run("backup", d.board, ctx);
   const nrf = isNrf(d);
   return run.exec(async () => {
     run.step("read", false);

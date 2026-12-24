@@ -60,7 +60,7 @@ export async function recover(
       typed: "RECOVER",
     });
     const writes = [{ file: "full.bin" as const, data: full }];
-    const run = new Run("recover", d.board.name, ctx);
+    const run = new Run("recover", d.board, ctx);
     await run.exec(async () => {
       run.step("erase chip", true);
       await d.eraseChip?.(ctx);

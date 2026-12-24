@@ -117,6 +117,9 @@ describe("app descriptor", () => {
       build: "2026-12-07",
       role: "room_server",
     });
+    // The images of the releases spell it with a hyphen, as the manifest does.
+    expect(parse("1.19.0.1", "embermesh-room-server")?.role).toBe("room_server");
+    expect(parse("1.19.0.1", "embermesh-g2-room-server-uplink")?.role).toBe("room_server");
     expect(parse("EmberMesh v1.19.0.1", "fw-esp")?.product).toBe("EmberMesh");
     expect(parse("1.19.0.1", "fw-esp")?.product).toBeNull();
     // The cargo defaults of today's images, and other firmware: not reported.

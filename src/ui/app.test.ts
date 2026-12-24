@@ -70,6 +70,7 @@ vi.mock("../backup/archive", async (original) => ({
 
 let doc: FakeDocument;
 let root: FakeElement;
+const windowListeners = new Map<string, (e: Event) => void>();
 const UNTESTED = "lilygo-tdeck";
 const TESTED = "xiao-esp32s3";
 
@@ -85,7 +86,10 @@ beforeEach(async () => {
   // Focus restoring asks whether the control is a text field; no fake one is.
   vi.stubGlobal("HTMLInputElement", FakeDocument);
   vi.stubGlobal("HTMLTextAreaElement", FakeDocument);
-  vi.stubGlobal("window", { addEventListener: () => undefined });
+  windowListeners.clear();
+  vi.stubGlobal("window", {
+    addEventListener: (type: string, fn: (e: Event) => void) => windowListeners.set(type, fn),
+  });
   vi.stubGlobal("location", { search: "" });
   const stored = new Map<string, string>();
   vi.stubGlobal("localStorage", {
@@ -112,6 +116,31 @@ beforeEach(async () => {
 afterEach(() => {
   vi.unstubAllGlobals();
 });
+
+/** As much of an nRF52 driver as opening a backup asks for. */
+function nrfDriver(board: unknown, toolInApp: () => Promise<string | null>): object {
+  const no = (): Promise<never> => Promise.reject(new Error("unused"));
+  return {
+    board,
+    connect: () => Promise.resolve({ firmware: "foreign", deviceId: null, facts: [] }),
+    close: fake.close,
+    identity: null,
+    mode: "app",
+    deviceId: null,
+    bondFromDrive: null,
+    bootInfo: null,
+    bootInfoText: null,
+    wroteData: false,
+    expectDevice: () => undefined,
+    learnDeviceId: no,
+    packageApp: no,
+    regionSha256: no,
+    waitBootloader: no,
+    toolInApp,
+  };
+}
+const stalledNrfDriver = (board: unknown): object =>
+  nrfDriver(board, () => new Promise(() => undefined));
 
 const q = (selector: string): FakeElement | null => root.querySelector(selector);
 const key = (k: string): FakeElement => {
@@ -329,6 +358,90 @@ describe("the banner of an unfinished bootloader update", () => {
     key("journal-finish").click();
     expect(q('[data-key="journal-finish"]')).not.toBeNull();
     expect(device().textContent).toContain("Seeed XIAO ESP32-S3");
+  });
+});
+
+describe("the backup of a node that had no app", () => {
+  it.each([
+    ["erased", 0xff, false],
+    ["there", 0x20, true],
+  ])("offers Everything only with an app in it: %s", async (_, byte, everything) => {
+    fake.openBackupFile.mockResolvedValue({ name: "a.tar", bytes: new Uint8Array(4) });
+    fake.parseBackup.mockResolvedValue({
+      meta: { device: "AA:BB:CC:DD:EE:FF" },
+      files: new Map([
+        ["app.bin", new Uint8Array(4).fill(byte)],
+        ["bond.bin", new Uint8Array(4)],
+      ]),
+      unencrypted: true,
+      warning: null,
+    });
+    await pick("lilygo-techo");
+    await connect();
+    key("tab-restore").click();
+    key("drop").click();
+    await flush();
+    await flush();
+    expect(actions().textContent.includes("Everything")).toBe(everything);
+    expect(actions().textContent.includes("This backup holds no app")).toBe(!everything);
+  });
+});
+
+describe("the backup of an nRF52 node that held a tool instead of an app", () => {
+  it.each([
+    ["maint", false],
+    [null, true],
+  ])("offers Everything only with an app in it: %s", async (tool, everything) => {
+    fake.createDriver.mockImplementation((board: unknown) =>
+      Promise.resolve(nrfDriver(board, () => Promise.resolve(tool))),
+    );
+    fake.openBackupFile.mockResolvedValue({ name: "a.tar", bytes: new Uint8Array(4) });
+    fake.parseBackup.mockResolvedValue({
+      meta: { device: "0123456789ABCDEF" },
+      files: new Map([
+        ["app.bin", new Uint8Array(4).fill(0x20)],
+        ["bond.bin", new Uint8Array(4)],
+      ]),
+      unencrypted: true,
+      warning: null,
+    });
+    await pick("lilygo-techo");
+    await connect();
+    key("tab-restore").click();
+    key("drop").click();
+    await flush();
+    await flush();
+    expect(actions().textContent.includes("Everything")).toBe(everything);
+    expect(actions().textContent.includes("This backup holds no app")).toBe(!everything);
+  });
+});
+
+describe("a backup opened while the release's tools do not arrive", () => {
+  it("is shown after 3 seconds, without telling a tool from an app", async () => {
+    fake.createDriver.mockImplementation((board: unknown) =>
+      Promise.resolve(stalledNrfDriver(board)),
+    );
+    fake.openBackupFile.mockResolvedValue({ name: "a.tar", bytes: new Uint8Array(4) });
+    fake.parseBackup.mockResolvedValue({
+      meta: { device: "0123456789ABCDEF" },
+      files: new Map([["app.bin", new Uint8Array(4).fill(0x20)]]),
+      unencrypted: true,
+      warning: null,
+    });
+    await pick("lilygo-techo");
+    await connect();
+    key("tab-restore").click();
+    vi.useFakeTimers();
+    try {
+      key("drop").click();
+      await vi.advanceTimersByTimeAsync(2900);
+      expect(actions().textContent).toContain("Not read yet");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(actions().textContent).not.toContain("Not read yet");
+      expect(actions().textContent).toContain("Everything");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -569,6 +682,69 @@ describe("a file of one's own", () => {
     await connect();
     key("src-local").click();
     expect(key("choose-local").textContent).toBe("Choose a firmware file");
+  });
+});
+
+describe("the release picker", () => {
+  const options = (): string[] =>
+    byId("release")
+      .all()
+      .map((o) => o.textContent);
+  const note = (): string => byId("release-note").textContent;
+
+  it("loads the newest final, not a newer pre-release, and does not call that one newer", async () => {
+    fake.loadReleaseTags.mockResolvedValue(["v1.0.0.2-rc.1", "v1.0.0.1", "v1.0.0.1-rc.2"]);
+    await mount();
+    expect(options()).toEqual([
+      "v1.0.0.2-rc.1 (pre-release)",
+      "v1.0.0.1 (latest)",
+      "v1.0.0.1-rc.2",
+    ]);
+    expect(byId("release").value).toBe("v1.0.0.1");
+    expect(note()).toBe("Released 2026-01-01.");
+
+    const choose = async (tag: string): Promise<void> => {
+      byId("release").value = tag;
+      byId("release").dispatch("change");
+      await flush();
+    };
+    await choose("v1.0.0.2-rc.1");
+    expect(note()).toBe("Released 2026-01-01.");
+    await choose("v1.0.0.1-rc.2");
+    expect(note()).toBe("Released 2026-01-01. A newer release is available (v1.0.0.1).");
+  });
+
+  it("loads the newest pre-release while there is no final", async () => {
+    fake.loadReleaseTags.mockResolvedValue(["v1.0.0.1-rc.2", "v1.0.0.1-rc.1"]);
+    await mount();
+    expect(options()).toEqual(["v1.0.0.1-rc.2 (latest)", "v1.0.0.1-rc.1"]);
+    expect(byId("release").value).toBe("v1.0.0.1-rc.2");
+  });
+});
+
+describe("leaving the page", () => {
+  const asks = (): boolean => {
+    const e = new Event("beforeunload", { cancelable: true });
+    windowListeners.get("beforeunload")?.(e);
+    return e.defaultPrevented;
+  };
+
+  it("asks first while a run is going on, and not before or after it", async () => {
+    let end: (v: unknown) => void = () => undefined;
+    fake.runAction.mockReturnValue(new Promise((done) => (end = done)));
+    await pick(TESTED);
+    await connect();
+    expect(asks()).toBe(false);
+    key("tab-backup").click();
+    type("pw1", "passphrase of node A");
+    type("pw2", "passphrase of node A");
+    key("go").click();
+    await flush();
+    expect(asks()).toBe(true);
+    end({ wrote: false });
+    await flush();
+    await flush();
+    expect(asks()).toBe(false);
   });
 });
 

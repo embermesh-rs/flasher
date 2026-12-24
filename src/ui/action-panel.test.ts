@@ -122,6 +122,32 @@ describe("action panel", () => {
     expect(box?.attrs.has("checked")).toBe(false);
   });
 
+  it("names the released roles it cannot install, as text, with a link to the release", () => {
+    const board: UiBoard = { ...BOARD, roles: ["companion"], notOffered: ["sensor", "<b>x</b>"] };
+    const at = (b: UiBoard, patch: Partial<UiState> = {}): FakeElement | null =>
+      render({ tab: "install", ...patch }, false, b, {
+        releaseTag: () => "v1.19.0.1",
+      }).querySelector('[data-key="not-offered"]');
+    const line = at(board);
+    expect(line?.textContent).toContain("cannot install yet: Sensor, <b>x</b>.");
+    const link = line?.querySelector('[data-key="not-offered-link"]');
+    expect(link?.attrs.get("href")).toBe(
+      "https://github.com/embermesh-rs/embermesh/releases/tag/v1.19.0.1",
+    );
+    expect(link?.attrs.get("rel")).toBe("noopener");
+    expect(at({ ...board, notOffered: [] })).toBeNull();
+    expect(at(board, { src: "local" })).toBeNull();
+    expect(at(BOARD)).toBeNull();
+  });
+
+  it("says Install with the role's name on the button", () => {
+    const board: UiBoard = { ...BOARD, roles: ["companion", "room-server"] };
+    const go = render({ tab: "install", role: "room-server" }, false, board).querySelector(
+      '[data-key="go"]',
+    );
+    expect(go?.textContent).toBe("Install room server");
+  });
+
   it("says up front that installing your own file needs a backup of this node", () => {
     const host = render({ tab: "install", src: "local" });
     expect(host.textContent).toContain(

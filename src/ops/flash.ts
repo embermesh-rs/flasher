@@ -814,7 +814,7 @@ export async function flash(
   });
   checkAbort(ctx);
   if (plan.note !== undefined) ctx.log("info", plan.note);
-  const run = new Run("flash", d.board.name, ctx);
+  const run = new Run("flash", d.board, ctx);
   await run.exec(async () => {
     if (nrf) {
       // maint runs from here on: on a refusal, a Stop or a failure the app goes back.

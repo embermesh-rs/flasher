@@ -3,9 +3,10 @@
 import type { BootKind } from "../catalog/types";
 import { buildBackup, type ArchiveCodec } from "../backup/archive";
 import { DeviceError, type DeviceDriver, type Identity, type RunCtx } from "../drivers/types";
+import { doublePressText } from "../drivers/nrf52/hints";
 import { unknownBootloaderText } from "../drivers/nrf52/shared-bootloader";
 import { messageOf } from "../drivers/util";
-import type { BackupFileName, BootInfo, Region } from "../wasm/types";
+import type { BackupFileName, BoardInfo, BootInfo, Region } from "../wasm/types";
 import { opsDeps } from "./deps";
 import { checkEspLabel, requireEspBoard } from "./esp-board";
 import {
@@ -121,6 +122,8 @@ export interface NrfDriver extends DeviceDriver {
    * the port chooser. False when none came (or the chooser was closed).
    */
   waitBootloader(ctx: RunCtx, o: { pick: boolean; purpose?: string }): Promise<boolean>;
+  /** Which of the release's tools an app area holds; null for an app (or a tool not at hand). */
+  toolInApp(app: Uint8Array): Promise<"maint" | "wipe" | null>;
 }
 
 /** The nRF54L15 driver (src/drivers/nrf54/driver.ts): identify gives the FICR id, null when locked. */
@@ -145,8 +148,19 @@ export function isNrf(d: DeviceDriver): d is NrfDriver {
     "regionSha256" in d &&
     typeof d.regionSha256 === "function" &&
     "waitBootloader" in d &&
-    typeof d.waitBootloader === "function"
+    typeof d.waitBootloader === "function" &&
+    "toolInApp" in d &&
+    typeof d.toolInApp === "function"
   );
+}
+
+/** nRF52: the node has no app of its own. Its app area is erased, or holds one of the tools. */
+export function hasNoApp(id: Pick<Identity, "firmware">): boolean {
+  return id.firmware === "blank" || holdsTool(id);
+}
+
+function holdsTool(id: Pick<Identity, "firmware">): boolean {
+  return id.firmware === "maint" || id.firmware === "wipe";
 }
 
 /** The device id: what identify said, else (nRF52) what maint reported since. */
@@ -252,6 +266,8 @@ export async function sessionBackupFor(
   if (!isNrf(d)) return null;
   const now = (await d.read(["app.bin"], ctx)).get("app.bin");
   if (now === undefined) return null;
+  // As takeBackup keeps it.
+  if (holdsTool(id)) now.fill(0xff);
   try {
     for (let i = s.backups.length - 1; i >= 0; i--) {
       const b = s.backups[i];
@@ -440,6 +456,8 @@ export async function takeBackup(
     if (deviceId === null) throw noId();
     if (nrf) checkBondWindow(d, files, ctx);
     await checkEspLabel(d, files.get("full.bin"));
+    // A tool in the app area is no app: kept as erased, or a restore would install it as the app.
+    if (holdsTool(id)) files.get("app.bin")?.fill(0xff);
     const b = makeBackup(d.board.name, deviceId, files);
     if (hasPartialData(deviceId)) {
       b.partial = true;
@@ -558,16 +576,47 @@ export async function saveBackup(
   }
 }
 
-function advice(op: JournalOp, state: DeviceError["state"]): string {
+/** What a failed run tells the person to run again, in the words of the page's tabs. */
+const RUN_AGAIN: Record<JournalOp, string> = {
+  flash: "Install",
+  backup: "Back up",
+  restore: "Restore",
+  erase: "Erase",
+  recover: "Recover",
+  otafix: "the bootloader update",
+};
+
+/** What to do after a cut-off write on an nRF52840: it has no Recover, its bootloader is the way in. */
+function interruptedNrf(board: string, op: JournalOp | null): string {
+  const next =
+    op === "otafix"
+      ? "connect and go on with the bootloader update on the Bootloader tab"
+      : op === "restore"
+        ? "run Restore again with your backup file"
+        : "use Install to put firmware on it, or Restore with your backup file";
+  return `The write was interrupted, so the device may not start. ${doublePressText(board)} so its USB drive appears, then ${next}.`;
+}
+
+/**
+ * What to do next for the state a device was left in. `op`: the run that left it so; null when
+ * there was none (connecting).
+ */
+export function stateAdvice(
+  state: DeviceError["state"],
+  board: Pick<BoardInfo, "name" | "chip">,
+  op: JournalOp | null,
+): string {
   switch (state) {
     case "untouched":
       return "Nothing on the device was changed; you can try again.";
     case "interrupted":
-      return `The write was interrupted, so the device may not start. Keep it connected and run ${op} again; if it will not respond, use Recover with your backup file.`;
+      return board.chip === "nRF52840"
+        ? interruptedNrf(board.name, op)
+        : `The write was interrupted, so the device may not start. Keep it connected and ${op === null ? "try" : `run ${RUN_AGAIN[op]}`} again; if it will not respond, use Recover with your backup file.`;
     case "in-maint":
       return "The device is in maintenance mode. Reconnect it and finish the restore, or put an app back.";
     case "in-bootloader":
-      return "The device is in its bootloader. Reconnect it and flash an app, or restore your backup.";
+      return "The device is in its bootloader. Reconnect it and install firmware, or restore your backup.";
   }
 }
 
@@ -575,14 +624,19 @@ function advice(op: JournalOp, state: DeviceError["state"]): string {
 export class Run {
   wrote = false;
   readonly #op: JournalOp;
-  readonly #board: string;
+  readonly #board: Pick<BoardInfo, "name" | "chip">;
   readonly #ctx: RunCtx;
   #device: string | null = null;
 
   readonly #boot: BootKind;
   #unsent = false;
 
-  constructor(op: JournalOp, board: string, ctx: RunCtx, boot: BootKind = "otafix") {
+  constructor(
+    op: JournalOp,
+    board: Pick<BoardInfo, "name" | "chip">,
+    ctx: RunCtx,
+    boot: BootKind = "otafix",
+  ) {
     this.#boot = boot;
     this.#op = op;
     this.#board = board;
@@ -605,7 +659,7 @@ export class Run {
       checkAbort(this.#ctx);
       this.wrote = true;
     }
-    const e: JournalEntry = { op: this.#op, board: this.#board, step };
+    const e: JournalEntry = { op: this.#op, board: this.#board.name, step };
     if (this.#device !== null) e.device = this.#device;
     if (this.#boot === "gdfu") e.boot = "gdfu";
     if (this.#unsent) e.unsent = true;
@@ -625,7 +679,7 @@ export class Run {
     if (
       before?.unsent === true &&
       before.op === this.#op &&
-      before.board === this.#board &&
+      before.board === this.#board.name &&
       this.#boot === "gdfu"
     ) {
       this.#unsent = true;
@@ -641,7 +695,7 @@ export class Run {
       }
       if (this.wrote && e instanceof DeviceError) {
         // Not logged here: the thrown error is what the caller reports, once.
-        const msg = `${e.message} ${advice(this.#op, e.state)}`;
+        const msg = `${e.message} ${stateAdvice(e.state, this.#board, this.#op)}`;
         throw new DeviceError(e.code, e.state, msg, { cause: e });
       }
       throw e;
