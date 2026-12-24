@@ -5,7 +5,8 @@
 //
 // A release is offered when it is published (not a draft), carries both manifest.json and
 // manifest.json.sig, and its tag has the form vA.B.C.D or vA.B.C.D-rc.N. Pre-releases count.
-// Newest first BY VERSION (not by publication time), at most MAX_TAGS. Tags in firmware.json's
+// Newest first BY VERSION (not by publication time), at most MAX_TAGS, always with the newest final
+// release among them. Tags in firmware.json's
 // "exclude" and tags below its "minimum" are never offered. The same rule (releaseRefusal) is
 // applied by the browser to the tag inside the signed manifest, because the list is not trusted.
 
@@ -50,6 +51,15 @@ export function compareTags(a, b) {
     : (va.rc ?? Infinity) < (vb.rc ?? Infinity)
       ? -1
       : 1;
+}
+
+/**
+ * Whether the tag is a final release: vA.B.C.D, without -rc.N. GitHub's pre-release flag has no say.
+ * @param {string} tag
+ */
+export function isFinalTag(tag) {
+  const v = parseTagVersion(tag);
+  return v !== null && v.rc === null;
 }
 
 /**
@@ -110,17 +120,21 @@ export function eligibleReleases(releases) {
 
 /**
  * The tags to offer: the candidates (newest first) minus the excluded ones and those below the
- * minimum, at most MAX_TAGS.
+ * minimum, at most MAX_TAGS. When that many pre-releases are newer than the newest final release,
+ * the final takes the last place: it is the one most people want.
  * @param {readonly Candidate[]} candidates
  * @param {readonly string[]} exclude
  * @param {string | undefined} [minimum]
  * @returns {string[]}
  */
 export function offeredTags(candidates, exclude, minimum) {
-  return candidates
+  const all = candidates
     .filter((c) => releaseRefusal(c.tag, { exclude, minimum }) === null)
-    .slice(0, MAX_TAGS)
     .map((c) => c.tag);
+  const out = all.slice(0, MAX_TAGS);
+  const final = all.find(isFinalTag);
+  if (final !== undefined && !out.includes(final)) out[MAX_TAGS - 1] = final;
+  return out;
 }
 
 /**

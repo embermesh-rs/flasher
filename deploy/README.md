@@ -61,9 +61,9 @@ Services and networks:
 | `fwproxy` | `backend`, `egress`      | nginx cache; never on `ingress_net`. `backend` is internal (no route out); `egress` reaches GitHub. |
 
 `fwproxy` runs read-only with `/tmp` on tmpfs, all capabilities dropped, no-new-privileges and a 128M limit.
-Its config is the Swarm config `fwproxy_conf_v1` (`deploy/fwproxy.conf`, mounted at
+Its config is the Swarm config `fwproxy_conf_v2` (`deploy/fwproxy.conf`, mounted at
 `/etc/nginx/conf.d/default.conf`). Swarm configs are immutable: to change the file, rename the config
-(`fwproxy_conf_v2`) in `stack.yml` and redeploy. The cache lives in the named volume `fwcache`.
+(`fwproxy_conf_v3`) in `stack.yml` and redeploy. The cache lives in the named volume `fwcache`.
 
 ## Firmware proxy
 
@@ -72,6 +72,7 @@ Routes (GET and HEAD only; Caddy answers other methods with 405):
 | Path                                                                    | Result                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `/firmware/releases.json`                                               | GitHub `releases?per_page=10` of `embermesh-rs/embermesh`, body unchanged. `Cache-Control: no-cache`; cached 5 minutes in its own zone; a stale copy is served when GitHub errors, times out, or answers 403, 429 or 5xx, but never older than about a day (the cache key carries the UTC date, and the zone drops unused entries after 1 day); 502 or 504 if nothing is cached.                                   |
+| `/firmware/latest.json`                                                 | GitHub `releases/latest` of `embermesh-rs/embermesh` (the newest final release), body unchanged, with the limits and cache of `releases.json`. 404 while there is no final release, cached 5 minutes too. The page works without it: it then offers only what `releases.json` lists.                                                                                                                               |
 | `/firmware/<tag>/manifest.json`, `manifest.json.sig`                    | The signed manifest and its signature. `Cache-Control: public, max-age=300`, cached 5 minutes (not immutable).                                                                                                                                                                                                                                                                                                     |
 | `/firmware/<tag>/<asset>`                                               | Bytes of the GitHub release asset. `<tag>` is `vN.N.N.N` or `vN.N.N.N-rc.N`. Allowed names only: `SHA256SUMS`, `embermesh-tools-<tag>.tar.gz`, `embermesh-nrf54-tools-<tag>.tar.gz` and `[a-z0-9_]+` followed by `.uf2`, `-ota.zip`, `.hex`, `.elf`, `.ota` or `-merged.bin`. `Cache-Control: public, max-age=31536000, immutable`. Content-Type by extension (`.json`, `.zip`, `.hex`, `.gz`, else octet-stream). |
 | anything else under `/firmware/` (including any other name under a tag) | 404, no upstream request.                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -97,7 +98,7 @@ The rate limit is per client IP, so the proxy must see the real one.
 
 - `fwproxy` trusts `X-Forwarded-For` only from the `backend` overlay subnet, pinned in `stack.yml` (`10.250.0.0/24`)
   and in `set_real_ip_from` in `fwproxy.conf`; Caddy is the only client there. If you change the subnet, change both
-  and rename the config (`fwproxy_conf_v2`).
+  and rename the config (`fwproxy_conf_v3`).
 - Caddy trusts `X-Forwarded-*` only from `TRUSTED_PROXIES` (space-separated CIDRs; the `Caddyfile` reads it from the
   environment, `stack.yml` passes it through from the deploy shell). Set it to the subnet of your ingress network.
   The default is empty: trust nobody.
@@ -116,7 +117,7 @@ hash check then fails closed. Remove the volume while the service is stopped (th
     docker volume rm flasher_fwcache      # on the node that runs fwproxy
     docker service scale flasher_fwproxy=1
 
-If the volume is in use, wait for the task to stop. `releases.json` refreshes by itself within 5 minutes.
+If the volume is in use, wait for the task to stop. `releases.json` and `latest.json` refresh by themselves within 5 minutes.
 
 To drop one entry only, delete its file inside the volume: entries record their key (`KEY: /firmware/<tag>/<asset>`
 near the top of the file), so `grep -rl 'KEY: /firmware/<tag>/<asset>' /var/cache/nginx/fw` in the container finds it

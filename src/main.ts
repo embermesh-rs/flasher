@@ -4,6 +4,7 @@
 import "./ui/styles.css";
 import { mountBackupViewer } from "./backup-viewer/page";
 import { mountApp, mountUnsupported } from "./ui/app";
+import { followRoute } from "./ui/leave-guard";
 import { skipLabel } from "./ui/skip";
 
 const root = document.getElementById("app");
@@ -22,8 +23,8 @@ if (skip !== null) {
     main.focus();
   });
 }
-addEventListener("hashchange", () => {
-  location.reload();
+addEventListener("hashchange", (ev) => {
+  followRoute(ev.oldURL);
 });
 if (location.hash === "#/backup") {
   mountBackupViewer(root);

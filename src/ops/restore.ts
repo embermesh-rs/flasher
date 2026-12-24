@@ -2,7 +2,7 @@
 // Order: safety backup, then ext, bond, lfs (identity last), SHA compare, then the app per r.app.
 // nRF52: the device id comes from maint, so with no id yet the device check follows the safety
 // backup; a node that will not start is restored the same way from a double-tapped bootloader.
-import { parseBackup, type ParsedBackup } from "../backup/archive";
+import { parseBackup, savedApp, type ParsedBackup } from "../backup/archive";
 import type { DeviceDriver, Identity, InstallImage, RunCtx } from "../drivers/types";
 import type { BackupFileName } from "../wasm/types";
 import {
@@ -12,6 +12,7 @@ import {
   ask,
   begin,
   deviceIdOf,
+  hasNoApp,
   isEsp,
   isNrf,
   isNrf54,
@@ -35,6 +36,15 @@ import type { RestoreRequest } from "./types";
 
 function sameDevice(a: string | null, b: string | null): boolean {
   return a !== null && b !== null && a.toUpperCase() === b.toUpperCase();
+}
+
+/** The app that a backup can put back. Erased flash is none, and neither is one of the tools. */
+export async function appToPutBack(
+  d: NrfDriver,
+  files: ReadonlyMap<BackupFileName, Uint8Array>,
+): Promise<Uint8Array | undefined> {
+  const app = savedApp(files);
+  return app === undefined || (await d.toolInApp(app)) !== null ? undefined : app;
 }
 
 /** Shared by restore and recover: parse, check the board, show the plaintext warning. */
@@ -91,7 +101,8 @@ async function confirmDevice(
 /**
  * nRF52: what to install after the data, checked before any write. "keep" puts back the app the
  * drive showed (the driver's reset does that), unless there is none (blank, or a tool image) and
- * the backup has one; "backup" is the backup's app.bin; an image is checked as for flash.
+ * the backup has one; "backup" is the backup's app.bin; an image is checked as for flash. Null, so
+ * data only, for a backup taken while the node had no app: its app.bin is erased flash or a tool.
  */
 async function nrfApp(
   d: NrfDriver,
@@ -101,10 +112,18 @@ async function nrfApp(
   ctx: RunCtx,
 ): Promise<InstallImage | null> {
   if (typeof app !== "string") return prepareNrfImage(d, app, null, true, ctx);
-  const saved = parsed.files.get("app.bin");
+  const saved = await appToPutBack(d, parsed.files);
+  const none = hasNoApp(id);
+  if (app === "keep" && !none) return null;
+  if (saved === undefined && parsed.files.has("app.bin")) {
+    ctx.log(
+      "warn",
+      `The backup was taken while the node had no app, so only the data is restored.${none ? " Install firmware afterwards: the node has no app now." : ""}`,
+    );
+    return null;
+  }
   if (app === "keep") {
-    const none = id.firmware === "blank" || id.firmware === "wipe" || id.firmware === "maint";
-    if (!none || saved === undefined) return null;
+    if (saved === undefined) return null;
     ctx.log("info", "The node has no app of its own, so the app in the backup is put back.");
   }
   if (saved === undefined) {
@@ -211,7 +230,7 @@ export async function restore(
       body: `This replaces ${writes.map((w) => w.file).join(", ")} on the device. A backup of what is there now is taken first and kept in this tab.`,
     });
 
-    const run = new Run("restore", d.board.name, ctx);
+    const run = new Run("restore", d.board, ctx);
     await run.exec(async () => {
       run.step("safety backup", false);
       const safety = await takeBackup(d, id, s, ctx);

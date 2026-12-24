@@ -46,7 +46,7 @@ function plan(b: UiBoard, tab: TabId, s: UiState): PlanStep[] {
   const esp = b.chip === "ESP32-S3";
   const role = s.role ?? b.defaultRole;
   const ext = b.ext !== null;
-  const roleLabel = (s.blFw ?? role).replace("_", " ");
+  const roleLabel = (s.blFw ?? role).replace("-", " ");
   const out: PlanStep[] = [];
   const add = (label: string, weight: number): void => {
     out.push([label, weight]);
@@ -272,7 +272,7 @@ export async function runDemo(run: DemoRun): Promise<DemoOutcome> {
     };
     view.log("info", `sha256 ${backup.hash}  ${name}`);
   }
-  const role = (s.role ?? board.defaultRole).replace("_", " ");
+  const role = (s.role ?? board.defaultRole).replace("-", " ");
   const closing =
     tab === "bootloader" && s.blFw === "none"
       ? "ok: OTAFIX 0.9.2 installed, node wiped and waiting in its bootloader"

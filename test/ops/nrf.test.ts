@@ -1,6 +1,7 @@
 // Every nRF52840 operation through the real Nrf52 driver and the real em-web, on the simulated
 // board (test/drivers/nrf52/fake-nrf.ts) with the tool images of test/ops/nrf-rig.ts.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildBackup, savedApp } from "../../src/backup/archive";
 import { setBoardData } from "../../src/catalog/board-data";
 import { localImage } from "../../src/catalog/manifest";
 import { WIPE_EXT_TEXT } from "../../src/drivers/nrf52/driver";
@@ -384,6 +385,132 @@ describe("nRF52 restore", () => {
     );
     expect(r.dfuNames()).toEqual(["maint", "app"]);
     appRunsAgain(r, app);
+  });
+});
+
+describe("nRF52 restore of a backup taken while the node had no app", () => {
+  /** Back up the node with an erased app area. */
+  async function noAppBackup(r: NrfRig): Promise<Uint8Array> {
+    r.fb.appArea.fill(0xff);
+    r.fb.doubleTap();
+    r.fb.serial.granted.add(r.fb.bootPort);
+    const files: Uint8Array[] = [];
+    const keepFile = (_n: string, b: Uint8Array): Promise<void> => {
+      files.push(b.slice());
+      return Promise.resolve();
+    };
+    await backup(r.driver(), { passphrase: PASS, save: keepFile }, r.session, r.ctx().ctx);
+    r.session.clear();
+    const file = files[0];
+    if (file === undefined) throw new Error("nothing saved");
+    return file;
+  }
+
+  it.each(["keep", "backup"] as const)(
+    "onto an empty node with app %s: the data goes back, and it says to install firmware",
+    async (app) => {
+      const r = await rig();
+      const before = r.regions();
+      const archive = await noAppBackup(r);
+      r.fb.appArea.fill(0xff);
+      r.fb.doubleTap();
+      for (const reg of r.fb.regions.values()) reg.fill(0xff);
+      const t = r.ctx();
+      await restore(
+        r.driver(),
+        { archive, passphrase: PASS, mode: "data-only", app, cloneIdentity: false },
+        r.session,
+        t.ctx,
+      );
+      expect(r.regions()).toEqual(before);
+      expect(t.logs.some((l) => l.text.includes("Install firmware afterwards"))).toBe(true);
+    },
+  );
+
+  describe.each(["maint", "wipe"] as const)("with the %s tool in the app area", (tool) => {
+    /** The tool over a longer app, whose end is still there. */
+    const toolArea = (r: NrfRig): Uint8Array => {
+      const area = new Uint8Array(r.fb.appArea.length).fill(0xff);
+      area.fill(0x42, 0, 60_000);
+      area.set(tool === "maint" ? r.fb.maintBin : r.wipeBin);
+      return area;
+    };
+    const inToolArea = (r: NrfRig): void => {
+      r.fb.appArea.set(toolArea(r));
+      r.fb.doubleTap();
+      r.fb.serial.granted.add(r.fb.bootPort);
+    };
+
+    it("a new backup holds no app", async () => {
+      const r = await rig();
+      inToolArea(r);
+      await r.backup(r.driver());
+      const app = r.session.backups[0]?.files.get("app.bin");
+      expect(app).toHaveLength(r.fb.appArea.length);
+      expect(app !== undefined && blank(app)).toBe(true);
+    });
+
+    it("that backup still counts for an install that needs one", async () => {
+      const r = await rig();
+      inToolArea(r);
+      await r.backup(r.driver());
+      inToolArea(r);
+      await flash(
+        r.driver(),
+        {
+          image: localImage("own.uf2", appUf2(r), true),
+          role: null,
+          keepData: true,
+        },
+        r.session,
+        r.ctx().ctx,
+      );
+      expect(r.fb.now).toBe("app");
+    });
+
+    it.each(["keep", "backup"] as const)(
+      "an older backup that holds the tool puts no app back (app %s)",
+      async (app) => {
+        const r = await rig();
+        const before = r.regions();
+        await r.backup(r.driver());
+        const mine = r.session.backups[0];
+        if (mine === undefined) throw new Error("no backup");
+        const files = new Map(mine.files).set("app.bin", toolArea(r));
+        const source = new TextEncoder().encode(em.boardText(RAK, "test", mine.deviceId));
+        const codec = {
+          ...em,
+          packArchive: (b: string, f: Record<string, Uint8Array>) =>
+            em.packArchive(b, { "board.txt": source, ...f }),
+        };
+        const old = { board: RAK, deviceId: mine.deviceId, files, passphrase: null };
+        const { bytes } = await buildBackup(codec, old);
+        r.fb.appArea.fill(0xff);
+        r.fb.doubleTap();
+        r.fb.serial.granted.add(r.fb.bootPort);
+        for (const reg of r.fb.regions.values()) reg.fill(0xff);
+        r.fb.dfus = [];
+        const t = r.ctx();
+        await restore(
+          r.driver(),
+          { archive: bytes, passphrase: null, mode: "data-only", app, cloneIdentity: false },
+          r.session,
+          t.ctx,
+        );
+        expect(r.regions()).toEqual(before);
+        // The maint tool of the restore itself, and nothing sent as the app.
+        expect(r.dfuNames()).toEqual(["maint"]);
+        expect(t.logs.some((l) => l.text.includes("Install firmware afterwards"))).toBe(true);
+      },
+    );
+  });
+
+  it("counts an app.bin of erased flash as no app", () => {
+    const erased = new Uint8Array(16).fill(0xff);
+    expect(savedApp(new Map([["app.bin", erased]]))).toBeUndefined();
+    expect(savedApp(new Map())).toBeUndefined();
+    const app = Uint8Array.from([...erased, 0]);
+    expect(savedApp(new Map([["app.bin", app]]))).toBe(app);
   });
 });
 
@@ -1495,6 +1622,10 @@ describe("nRF52 journal and resume", () => {
     );
     expect(e).toBeInstanceOf(DeviceError);
     expect((e as DeviceError).state).toBe("interrupted");
+    // These boards have no Recover tab: the bootloader drive is the way back.
+    expect(e.message).not.toContain("Recover");
+    expect(e.message).toContain("Double-press the reset button on the WisBlock base board");
+    expect(e.message).toContain("use Install to put firmware on it, or Restore");
     expect(JSON.parse(journal() ?? "null")).toEqual({
       op: "flash",
       board: "rak3401-1w",

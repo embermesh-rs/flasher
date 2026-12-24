@@ -130,7 +130,16 @@ export function parseAppDesc(b: Uint8Array): AppDesc | null {
   };
 }
 
-const ROLE_WORDS = ["room_server", "companion", "repeater", "sensor", "observer", "kiss"];
+/** A word in the project name, and the `get role` name it stands for (the first match counts). */
+const ROLE_WORDS: readonly (readonly [string, string])[] = [
+  ["room-server", "room_server"],
+  ["room_server", "room_server"],
+  ["companion", "companion"],
+  ["repeater", "repeater"],
+  ["sensor", "sensor"],
+  ["observer", "observer"],
+  ["kiss", "kiss"],
+];
 
 /**
  * What a descriptor says in EmberMesh's terms: a version only in EmberMesh's display form
@@ -143,7 +152,7 @@ export function descVersion(d: AppDesc): NodeVersion | null {
   if (!/^\d+\.\d+\.\d+\.\d+/.test(parsed.version)) return null;
   const project = cleanText(d.project)?.toLowerCase() ?? "";
   const ours = parsed.product === "EmberMesh" || project.includes("embermesh");
-  const role = ROLE_WORDS.find((r) => project.includes(r)) ?? null;
+  const role = ROLE_WORDS.find(([word]) => project.includes(word))?.[1] ?? null;
   const date = cleanText(d.date);
   return {
     product: ours ? "EmberMesh" : null,

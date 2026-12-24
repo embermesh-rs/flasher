@@ -3,7 +3,7 @@ import { BackupError } from "../backup/envelope";
 import { ManifestError } from "../catalog/manifest";
 import { ReleaseListError } from "../catalog/releases";
 import { DriverUnavailableError } from "../drivers";
-import { DeviceError, type DeviceState } from "../drivers/types";
+import { DeviceError } from "../drivers/types";
 import {
   WAITING_IN_BOOTLOADER,
   noAppText,
@@ -11,10 +11,11 @@ import {
   lowerFirst,
   nrfBoardHints,
 } from "../drivers/nrf52/hints";
-import { OpError } from "../ops/common";
+import { OpError, stateAdvice } from "../ops/common";
 import { otafixResumable } from "../ops/otafix";
 import { bootKindOf, type JournalEntry, type JournalOp } from "../ops/session";
 import { FsaError } from "../transport/fsa";
+import type { BoardInfo } from "../wasm/types";
 import { UserCancelledError } from "./userport";
 
 export interface Described {
@@ -23,17 +24,6 @@ export interface Described {
   text: string;
   code: string | null;
 }
-
-/** What to do next for each state a device can be left in (used where the op did not add it). */
-export const STATE_ADVICE: Record<DeviceState, string> = {
-  untouched: "Nothing on the device was changed; you can try again.",
-  interrupted:
-    "The write was interrupted, so the device may not start. Keep it connected and try again; if it will not respond, use Recover with your backup file.",
-  "in-maint":
-    "The device is in maintenance mode. Reconnect it and finish the restore, or put an app back.",
-  "in-bootloader":
-    "The device is in its bootloader. Reconnect it and flash an app, or restore your backup.",
-};
 
 /** An internal code in the text, like " (ESP_IDENTIFY_FAILED)" or "E_BOOT_INFO". */
 const CODE_IN_PARENS = /\s*\((?:[A-Z][A-Z0-9]*_)+[A-Z0-9]+\)/g;
@@ -61,10 +51,13 @@ function causedByCancel(e: unknown): boolean {
 
 /**
  * Turn a thrown value into text for the run log. `DeviceError`s thrown by an operation already
- * carry its advice for the device's state; pass `advise` for errors that did not pass through
- * one (connecting), so the state advice is added.
+ * carry its advice for the device's state; pass the `connecting` board for errors that did not pass
+ * through one, so the state advice is added.
  */
-export function describeError(e: unknown, advise = false): Described {
+export function describeError(
+  e: unknown,
+  connecting: Pick<BoardInfo, "name" | "chip"> | null = null,
+): Described {
   // A driver wraps the user's "Cancel" in its own error (with the cause attached): still a cancel.
   if (causedByCancel(e)) return { kind: "cancelled", text: "Cancelled.", code: null };
   if (e instanceof UserCancelledError) return { kind: "cancelled", text: "Cancelled.", code: null };
@@ -83,10 +76,8 @@ export function describeError(e: unknown, advise = false): Described {
     return { kind: "stopped", text: e.message, code: e.code };
   }
   if (e instanceof DeviceError) {
-    const text =
-      advise && !e.message.includes(STATE_ADVICE[e.state])
-        ? `${e.message} ${STATE_ADVICE[e.state]}`
-        : e.message;
+    const advice = connecting === null ? "" : stateAdvice(e.state, connecting, null);
+    const text = e.message.includes(advice) ? e.message : `${e.message} ${advice}`;
     return { kind: "failed", text: plain(text), code: e.code };
   }
   if (e instanceof DriverUnavailableError) {

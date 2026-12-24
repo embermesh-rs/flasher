@@ -124,6 +124,15 @@ describe("offeredTags", () => {
     expect(out[9]).toBe(t(1));
   });
 
+  it("keeps the newest final when the cap would drop it", () => {
+    const rcs = Array.from({ length: 12 }, (_, i) => rel(t(3, i + 1), i + 3));
+    const out = offeredTags(eligibleReleases([rel(t(1), 1), rel(t(2), 2), ...rcs]), []);
+    expect(out).toHaveLength(MAX_TAGS);
+    expect(out[0]).toBe(t(3, 12));
+    expect(out[8]).toBe(t(3, 4));
+    expect(out[9]).toBe(t(2));
+  });
+
   it("returns an empty list for nothing", () => {
     expect(offeredTags([], [])).toEqual([]);
     expect(offeredTags(cands(1), [t(1)])).toEqual([]);

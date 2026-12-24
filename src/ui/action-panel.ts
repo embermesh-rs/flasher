@@ -30,6 +30,7 @@ import {
   ROLE_BLURBS,
   ROLE_NAMES,
   TAB_NAMES,
+  roleName,
   type RoleId,
   type SavedBackup,
   type TabId,
@@ -128,6 +129,29 @@ function roleChoice(
       if (r === "none") tile.setAttribute("class", "opt opt-none");
       return tile;
     }),
+  );
+}
+
+/**
+ * What the release has for this board but the page cannot install, with a link to it; null when that
+ * is nothing. Names the manifest gives go in as text.
+ */
+function notOfferedLine(roles: readonly string[], tag: string | null): HTMLElement | null {
+  if (roles.length === 0 || tag === null) return null;
+  return h(
+    "p",
+    { class: "hint", "data-key": "not-offered" },
+    `This release also has firmware for this board that this page cannot install yet: ${roles.map(roleName).join(", ")}. `,
+    h(
+      "a",
+      {
+        href: `https://github.com/embermesh-rs/embermesh/releases/tag/${encodeURIComponent(tag)}`,
+        target: "_blank",
+        rel: "noopener",
+        "data-key": "not-offered-link",
+      },
+      "Find it in the release (GitHub, opens in a new tab)",
+    ),
   );
 }
 
@@ -678,6 +702,9 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
                 if (r !== "none") deps.update({ role: r });
               }),
             ),
+      s.src === "local" && !deps.demo
+        ? null
+        : notOfferedLine(board.notOffered ?? [], deps.releaseTag()),
       h(
         "div",
         { class: "field" },
@@ -791,7 +818,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
         ? "Install this file (unverified)"
         : nothing
           ? "Install"
-          : `Install ${role.replace("_", " ")}`;
+          : `Install ${role.replace("-", " ")}`;
   }
 
   if (tab === "backup") {
@@ -968,7 +995,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
         ? h(
             "p",
             { class: "lead" },
-            "Restores your identity, keys and contacts. The app stays as it is on the node; if the node has none, the app in the backup is put back.",
+            "Restores your identity, keys and contacts. The app stays as it is on the node. This backup holds no app: if the node has none, install firmware afterwards.",
           )
         : null,
       bk && !recovering && bk.parsed !== undefined && (!nrf52 || bk.hasApp === true)

@@ -61,6 +61,17 @@ describe("csv", () => {
     expect(csvField(-3.25)).toBe("-3.25");
     expect(csvField(true)).toBe("true");
   });
+  it("defuses a formula after what a spreadsheet may split at", () => {
+    expect(csvField("hi;=1+1")).toBe("hi;'=1+1");
+    expect(csvField("hi\t@SUM(1)")).toBe("hi\t'@SUM(1)");
+    expect(csvField('hi; "=1+1"')).toBe('"hi; ""\'=1+1"""');
+    expect(csvField("a\n=1+1;-2")).toBe("\"a\n'=1+1;'-2\"");
+    // Nothing to defuse.
+    expect(csvField("2-1=1; ok")).toBe("2-1=1; ok");
+    // Split at semicolons, no cell of an exported row is a formula.
+    const row = csvRow(["2026", 'hi;=HYPERLINK("http://x","y")']);
+    for (const cell of row.split(";")) expect(cell).not.toMatch(/^[ "]*[=+\-@]/);
+  });
   it("writes CRLF rows after a BOM", () => {
     expect(csvRow(["a", 1, false])).toBe("a,1,false");
     expect(csvText(["h"], [["x"], ["y,z"]])).toBe('﻿h\r\nx\r\n"y,z"\r\n');

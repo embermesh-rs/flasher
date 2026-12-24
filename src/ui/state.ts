@@ -4,7 +4,7 @@ import type { NodeVersion } from "../drivers/types";
 import type { Chip } from "../wasm/types";
 
 export type TabId = "install" | "backup" | "restore" | "erase" | "bootloader" | "recover";
-export type RoleId = "companion" | "repeater" | "room_server" | "sensor" | "kiss" | "observer";
+export type RoleId = "companion" | "repeater" | "room-server" | "sensor" | "kiss" | "observer";
 export type RegionKind = "sys" | "app" | "data" | "boot" | "free";
 export type Op = "read" | "write" | "erase";
 /** "untested": ships, but is not yet proven on real hardware (the picker and panels say so). */
@@ -71,6 +71,8 @@ export interface UiBoard {
   defaultRole: RoleId;
   /** Manifest path of the install image of each role, for display. */
   images: Partial<Record<RoleId, string>>;
+  /** Roles the release has for this board that the site cannot install, as the manifest spells them. */
+  notOffered?: readonly string[];
   /** Manifest path of the OTAFIX updater package, if the release has one. */
   otafixImage: string | null;
   /** The bootloader that package installs (from the signed manifest). */
@@ -237,17 +239,27 @@ export const TAB_NAMES: Record<TabId, string> = {
 export const ROLE_NAMES: Record<RoleId | "none", string> = {
   companion: "Companion",
   repeater: "Repeater",
-  room_server: "Room server",
+  "room-server": "Room server",
   sensor: "Sensor",
   kiss: "KISS modem",
   observer: "Observer",
   none: "No firmware",
 };
 
+/** A role of the manifest by name: one the site offers, or only knows, or its own word for it. */
+export function roleName(role: string): string {
+  const names: Readonly<Record<string, string>> = {
+    ...ROLE_NAMES,
+    "repeater-uplink": "Repeater with MQTT uplink",
+    "room-server-uplink": "Room server with MQTT uplink",
+  };
+  return Object.hasOwn(names, role) ? (names[role] ?? role) : role;
+}
+
 export const ROLE_BLURBS: Record<RoleId | "none", string> = {
   companion: "Phone app over BLE",
   repeater: "Relays mesh traffic",
-  room_server: "Shared message board",
+  "room-server": "Shared message board",
   sensor: "Telemetry node",
   kiss: "Radio modem for a host",
   observer: "Listens and reports to MQTT",

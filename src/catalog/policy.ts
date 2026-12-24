@@ -61,7 +61,7 @@ export function listedBoards(all: readonly BoardInfo[], espChecks = false): Boar
 export const ROLE_ORDER: readonly RoleId[] = [
   "companion",
   "repeater",
-  "room_server",
+  "room-server",
   "sensor",
   "kiss",
   "observer",
@@ -108,6 +108,27 @@ export function rolesFor(
 ): RoleId[] {
   const images = installImages(files, board);
   return ROLE_ORDER.filter((r) => images[r] !== undefined);
+}
+
+/** The kinds of file that are a role's firmware. */
+const ROLE_KINDS: readonly string[] = ["esp-merged", "esp-ota", "nrf-dfu", "nrf-uf2", "nrf54-hex"];
+
+/**
+ * The roles the release has firmware of for this board but the site does not offer, as the manifest
+ * spells them, in its order: a role this site does not know, or one without the file it installs
+ * from (on ESP32-S3 the OTA package).
+ */
+export function rolesNotOffered(
+  files: readonly ManifestFile[],
+  board: Pick<BoardInfo, "name" | "chip">,
+): string[] {
+  const offered: readonly string[] = rolesFor(files, board);
+  const out = new Set<string>();
+  for (const f of files) {
+    if (f.board !== board.name || f.role === null || !ROLE_KINDS.includes(f.kind)) continue;
+    if (!offered.includes(f.role)) out.add(f.role);
+  }
+  return [...out];
 }
 
 /**

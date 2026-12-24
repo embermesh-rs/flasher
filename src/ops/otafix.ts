@@ -458,7 +458,7 @@ export async function otafixUpdate(
       : await prepareNrfImage(d, r.install, null, r.after === "restore", ctx);
   await askPlainSave(r, ctx);
 
-  const run = new Run("otafix", d.board.name, ctx, kind);
+  const run = new Run("otafix", d.board, ctx, kind);
   await run.exec(async () => {
     // 2. Full backup (maint gives the device id; the bond store is cross-checked).
     run.step("backup", false);
@@ -629,7 +629,7 @@ export async function otafixFinish(
     data: Map<BackupFileName, Uint8Array> | null;
     earlier: Map<BackupFileName, Uint8Array> | null;
   } = { data: null, earlier: null };
-  const run = new Run("otafix", d.board.name, ctx, kind);
+  const run = new Run("otafix", d.board, ctx, kind);
   try {
     await run.exec(async () => {
       // An update is under way: a failure from here keeps the journal, so it can be finished.

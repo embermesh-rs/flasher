@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 import { BackupError } from "../backup/envelope";
 import { DriverUnavailableError } from "../drivers";
 import { DeviceError } from "../drivers/types";
-import { OpError } from "../ops/common";
+import { OpError, stateAdvice } from "../ops/common";
 import { ManifestError } from "../catalog/manifest";
 import { ReleaseListError } from "../catalog/releases";
 import { FsaError } from "../transport/fsa";
-import { describeError, journalNotice, plain, STATE_ADVICE } from "./errors";
+import { describeError, journalNotice, plain } from "./errors";
 import { UserCancelledError } from "./userport";
+
+const ESP = { name: "xiao-esp32s3", chip: "ESP32-S3" } as const;
+const NRF = { name: "heltec-t1", chip: "nRF52840" } as const;
 
 describe("describeError", () => {
   it("shows OpError text without its code, and keeps the code apart for the log", () => {
@@ -19,7 +22,7 @@ describe("describeError", () => {
   });
   it("never puts an internal code in the text", () => {
     const e = new DeviceError("ESP_IDENTIFY_FAILED", "untouched", "Identify: no answer.");
-    const d = describeError(e, true);
+    const d = describeError(e, ESP);
     expect(d.text).not.toMatch(/ESP_IDENTIFY_FAILED|[A-Z]+_[A-Z_]+/);
     expect(d.code).toBe("ESP_IDENTIFY_FAILED");
     expect(plain("Not applied. (E_BOOTLOADER)")).toBe("Not applied.");
@@ -56,22 +59,32 @@ describe("describeError", () => {
         cause: new UserCancelledError(),
       },
     );
-    expect(describeError(e, true)).toEqual({ kind: "cancelled", text: "Cancelled.", code: null });
+    expect(describeError(e, ESP)).toEqual({ kind: "cancelled", text: "Cancelled.", code: null });
   });
   it("shows a stop with the board waiting in its bootloader, with the way back, as stopped", () => {
     const msg = "Stopped. The rak3401-1w is waiting in its bootloader; nothing was written to it.";
-    const d = describeError(new DeviceError("WAITING_IN_BOOTLOADER", "in-bootloader", msg), true);
+    const d = describeError(new DeviceError("WAITING_IN_BOOTLOADER", "in-bootloader", msg), NRF);
     expect(d).toEqual({ kind: "stopped", text: msg, code: "WAITING_IN_BOOTLOADER" });
   });
   it("keeps the advice an op already added to a DeviceError", () => {
-    const msg = `Verify failed. ${STATE_ADVICE.interrupted}`;
-    const d = describeError(new DeviceError("ESP_VERIFY_FAILED", "interrupted", msg), true);
+    const msg = `Verify failed. ${stateAdvice("interrupted", ESP, null)}`;
+    const d = describeError(new DeviceError("ESP_VERIFY_FAILED", "interrupted", msg), ESP);
     expect(d.text).toBe(msg);
   });
   it("adds state advice to a DeviceError only when asked", () => {
     const e = new DeviceError("SERIAL_LOST", "untouched", "The device went away.");
     expect(describeError(e).text).toBe("The device went away.");
-    expect(describeError(e, true).text).toBe(`The device went away. ${STATE_ADVICE.untouched}`);
+    expect(describeError(e, ESP).text).toBe(
+      `The device went away. ${stateAdvice("untouched", ESP, null)}`,
+    );
+  });
+  it("names the way back that the board has after an interrupted write", () => {
+    const e = new DeviceError("SERIAL_LOST", "interrupted", "The port was lost.");
+    const nrf = describeError(e, NRF).text;
+    expect(nrf).not.toContain("Recover");
+    expect(nrf).toContain("Double-press the T1's power button quickly");
+    expect(nrf).toContain("use Install to put firmware on it, or Restore with your backup file");
+    expect(describeError(e, ESP).text).toContain("use Recover with your backup file");
   });
   it("hints at the passphrase for a failed decrypt", () => {
     expect(describeError(new BackupError("E_DECRYPT", "Could not decrypt.")).text).toMatch(

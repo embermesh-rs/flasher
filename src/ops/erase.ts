@@ -59,7 +59,7 @@ export async function erase(
     });
   }
   const nrf = isNrf(d);
-  const run = new Run("erase", d.board.name, ctx);
+  const run = new Run("erase", d.board, ctx);
   await run.exec(async () => {
     run.step("safety backup", false);
     const b = await takeBackup(d, id, s, ctx);
