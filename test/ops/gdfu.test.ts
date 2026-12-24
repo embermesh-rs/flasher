@@ -401,14 +401,25 @@ describe.skipIf(real === null)("the fake GDFU rules against em-web's", () => {
     ["unreadable stock", RAK, text("abc"), pin],
     ["unreadable replaced stock", RAK, text("abc", STOCK_ID), pin],
     ["same", RAK, text(V), pin],
-    ["same, dirty", RAK, text(`${V}-dirty`), pin],
     ["a candidate", RAK, text("gdfu-2026.12.3-rc1-em1"), pin],
     ["older", RAK, text("gdfu-2026.12.3"), pin],
     ["newer", RAK, text("gdfu-2026.12.3-em2"), pin],
     ["unreadable GDFU", RAK, text("gdfu-2026.12"), pin],
   ];
+  // Development builds. An em-web from before `+text` could be read answers these differently.
+  const buildCases: typeof cases = [
+    ["same, dirty", RAK, text(`${V}-dirty`), pin],
+    ["same, with build text", RAK, text(`${V}+wdt.80070bf8`), pin],
+    ["older, with build text", RAK, text("gdfu-2026.12.3+wdt.80070bf8"), pin],
+    ["empty build text", RAK, text(`${V}+`), pin],
+    ["a pin with build text", RAK, text("0.6.1"), { ...pin, version: `${V}+wdt` }],
+  ];
+  const readsBuildText = (): boolean =>
+    real !== null &&
+    answer(() => real.gdfuCheck(RAK, text("gdfu-2026.12.3+x"), JSON.stringify(pin), false)) !==
+      "E_GDFU_VERSION";
 
-  it.each(cases)("agree on %s", (_name, board, info, p) => {
+  const agree = (_name: string, board: string, info: string, p: object): void => {
     for (const reinstall of [false, true]) {
       const ask = (r: GdfuChecks): unknown =>
         answer(() => r.gdfuCheck(board, info, JSON.stringify(p), reinstall));
@@ -419,6 +430,11 @@ describe.skipIf(real === null)("the fake GDFU rules against em-web's", () => {
         r.gdfuAfterCheck(info, JSON.stringify(p));
       });
     if (real !== null) expect(after(fakeGdfu)).toEqual(after(real));
+  };
+  it.each(cases)("agree on %s", agree);
+  it.each(buildCases)("agree on %s", (...c) => {
+    // Asked here, not above: em-web is not loaded yet while the tests are collected.
+    if (readsBuildText()) agree(...c);
   });
 });
 
