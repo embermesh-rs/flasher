@@ -1,6 +1,6 @@
 // Erase: take a safety backup (kept in the session), then blank the chosen data files.
 // nRF52: the erase runs through maint, and reset puts the app back afterwards; after a Stop or a
-// failure once maint runs, the app is put back too (the data may then be partly erased).
+// failure once maint runs, the app is put back too, unless the data is only partly erased.
 import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import { messageOf } from "../drivers/util";
@@ -16,8 +16,8 @@ import {
   saveBackup,
   takeBackup,
 } from "./common";
-import { dataFiles, putBackAfter } from "./flash";
-import { setPartialData } from "./session";
+import { putBackAfter } from "./flash";
+import { clearForFinish } from "./session";
 import type { EraseRequest, SaveFile, Session } from "./types";
 
 /**
@@ -89,16 +89,20 @@ export async function erase(
       throw e;
     }
     run.step("erase", true);
+    // From the first sector on, what is gone was erased on purpose: no stopped update puts it back
+    // unasked, also when this run stops half-way.
+    clearForFinish(s, b.board, b.deviceId);
     try {
       await d.eraseData(r.files, ctx);
-      if (dataFiles(d).every((f) => r.files.includes(f))) setPartialData(b.deviceId, false);
     } catch (e) {
       if (!nrf) throw e;
       await putBackAfter(
         d,
         e,
-        "The data may be partly erased already; the backup in this tab has all of it.",
+        "Its data was not touched.",
         ctx,
+        "erase",
+        "The backup in this tab holds what was there: keep the tab open. If you reload the page or connect again first, Erase does not put the app back: use Install after it.",
       );
     }
     run.step("reset", false);

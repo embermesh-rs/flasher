@@ -196,6 +196,19 @@ Run the tests against an em-web build before you vendor it:
 EM_WEB_DIR=/path/to/em-web npm test
 ```
 
+**The images of the release.** On an nRF52840 the page takes a complete app as proof that the node's data
+is complete ([Unverified data](using.md#unverified-data-nrf52840)). It reads that from the image itself, so
+check each release that brings a new em-web: every app must prove itself, and the maint and wipe tools
+must be told from an app. Put the release's `*-ota.zip` files and `embermesh-tools-<tag>.tar.gz` in one
+folder, then:
+
+```sh
+EM_IMAGES_DIR=/path/to/folder npm test -- test/drivers/nrf52/release-images.test.ts
+```
+
+Without `EM_IMAGES_DIR` the test run says that no release images were checked. Boards that the vendored
+em-web does not have are left out, so vendor it first, or also set `EM_WEB_DIR`.
+
 ### Dependency advisories
 
 The `audit` workflow runs `npm audit` on every pull request and every Monday. A high or critical
@@ -301,7 +314,8 @@ and backups hold private keys, so write them to a private directory and delete t
 1. Firmware repo: tag an `-rc.<n>`; wait for the Release workflow; check the pre-release has
    `manifest.json`, `manifest.json.sig` and `embermesh-tools-<tag>.tar.gz`.
 2. Flasher repo, first time only: pin the keys in `src/config/keys.ts`.
-3. If the release changed em-web, run `node scripts/update-em-web.mjs <tag>` and commit the diff.
+3. If the release changed em-web, run `node scripts/update-em-web.mjs <tag>`, check the release's images
+   (section 2, "The images of the release") and commit the diff.
 4. Run `npm run lint && npm run typecheck && npm test && npm run build`.
 5. After the proxy's list cache expires (5 minutes), open the site, choose the release, check the badge
    says **Manifest signed**, and try a board on the bench.

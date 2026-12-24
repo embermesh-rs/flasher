@@ -231,10 +231,15 @@ the backup has usually saved something, so back up and then install right after,
 in between. If the page says the backup is older than what is on the node,
 take a new one.
 
+**On an nRF52840 that can't show that its data is complete**, **Keep identity and contacts** asks
+first: open the backup file you saved, go on with what is on the node, or cancel. See
+[Unverified data](#unverified-data-nrf52840).
+
 **A new node.** When a backup would be required (and the node is not an nRF54L15), Install shows
 **This is a new node: install without a backup**. Tick it and the page skips the backup. It asks
 once, before it writes, and says plainly what is at risk: anything on the node now, including any
-identity, contacts and settings, will not be saved and may be lost. If the node has no firmware at
+identity, contacts and settings, will not be saved and may be lost. (With **Keep identity and
+contacts**, a new nRF52840 also gets the question above. Go on: it has no data yet.) If the node has no firmware at
 all (blank), the confirmation says **This node has no firmware, so there's nothing to back up**. The
 box never starts ticked. The box is only on Install: OTAFIX, Restore, Recover and Erase keep their
 own rules. The other checks stay: the node's device ID, Keep identity against a file that would
@@ -336,6 +341,10 @@ On an nRF52840, the node runs the maint tool during the backup and then gets its
 last step fails, the page tells you the backup is saved and that you should reconnect the node and
 install firmware (or restore the backup).
 
+If the node can't show that its data is complete, the backup is still made. Its name then starts with
+`UNVERIFIED-`, and the page says why. Keep any backup file you saved earlier. See
+[Unverified data](#unverified-data-nrf52840).
+
 ## Restore
 
 Puts a backup back on the node it came from.
@@ -350,6 +359,9 @@ Puts a backup back on the node it came from.
    node no longer runs EmberMesh (for example it runs other firmware now), and on **Data only**
    otherwise.
 4. Choose **Restore** and confirm.
+
+If the file is an `UNVERIFIED-` one, or on an nRF52840 without a complete app lacks a part of the data,
+the page asks before it uses it. See [Unverified data](#unverified-data-nrf52840).
 
 Before it writes, the page takes a safety backup of the node as it is now and keeps it in the tab.
 That backup is lost when the tab closes. Save it if you want it: use **Back up** first.
@@ -380,6 +392,102 @@ write. Recover cannot clone: it only accepts a node's own backup.
 Neither kind is signed. A restore proves a file is intact, not that it came from you. See
 [security.md](security.md).
 
+## Unverified data (nRF52840)
+
+A node's data holds its identity key. If a run stops in the middle, the node may hold only a part of
+that data, and nothing in the data itself says so. So the page looks at the app. In every run of this
+page the app goes on last, after all of the data. A complete app that the page knows therefore stands for
+complete data. **Any other node has unverified data.** The page reads this from the node, not from a note
+in the browser: it is the same in a new tab or in another browser.
+
+**A run that stops while it writes or erases data leaves the node without an app.** The page puts none
+back then, also not in a later run in the same tab: with an app the node would look complete. The node
+waits in the maint tool or its bootloader, and the page says so. To finish, run the same action again (after
+a bootloader update, **Finish bootloader update**), or use **Restore** with your backup file. An
+[Erase](#erase) that you finish after a reload or a new connection does not put the app back. If you use
+**Install** and choose to go on with what is on the node, the app goes on over the data as it is.
+
+The page knows EmberMesh, MeshCore and ZephCore:
+
+- **EmberMesh**: the page finds its name in the app area and checks that the app is there up to its
+  end. This also works while the node is in its bootloader.
+- **MeshCore and ZephCore**: the page finds the name but can't read where the app ends. It counts them
+  as complete only when it saw the app run on this node, right before it read the drive. So unplug any
+  other node, let this one run its app, and choose **Connect** without double-pressing reset first. On a
+  XIAO nRF52840, LilyGo T-Echo, T1000-E, SenseCAP Solar or Wio Tracker L1 the browser does not list
+  MeshCore's port. There the page never sees MeshCore run, so its data always counts as unverified.
+  If such a node worked until now, with its own name and contacts, go on with what is on the node.
+
+The data is unverified when the app area is empty, holds the maintenance tool or the wipe tool, holds
+half an app, or holds an app or tool that the page doesn't know.
+
+What the page then does:
+
+- **Back up** works as always. The file name starts with `UNVERIFIED-`, and the page says why. The page
+  never takes such a backup for a good one.
+- **Finish bootloader update**, **Update bootloader** and **Install** with **Keep identity and
+  contacts** ask "Is the node's data complete?" before they change the data or the bootloader. You have
+  three ways on:
+  - **Open the backup file** you saved before the run that stopped. This is the best choice. To finish a
+    bootloader update, open the file that the update itself had you save: it is the newest. But if you
+    opened a backup file for that update, open the same file again, because the file that the update had
+    you save is then only a copy of the unverified node. The page checks that the file is from this node,
+    and that data goes on the node. **Install** may learn this only after its safety backup. If the file is
+    from another node, it stops there and the node's data stays as it was. The data that was on the node
+    before **Install** wrote the file's data is kept in this tab only.
+  - **Go on with what is on the node.** Choose this for a new node, or if you have no such file. If a
+    part of the data is missing, it stays missing, and the node may start with a new identity. From
+    then on the node has a complete app, so **it counts as proven and the page asks no more**. Keep
+    the older backup file in case something turns out to be missing.
+  - **Cancel.**
+- **Restore** puts the file's data on the node, so it needs no question about the node. If the file
+  lacks a part, the page says what happens to that part and asks.
+- **Start fresh** asks nothing about the data, because none goes back.
+
+**Finish** leaves the question out in one case. If this tab's own bootloader update made a full backup
+before it wiped the node, **Finish** in the same tab uses that backup. The same goes for the data you
+chose to go on with in that update or in an earlier **Finish**, unless the node was already empty. **Finish**
+does so only for the same node, and only while the node holds nothing that differs from the backup.
+
+**An `UNVERIFIED-` file can be restored.** The page first says that the file may hold only a part of the
+data, and lets you open another one. A mark inside the file says the same, so renaming it changes nothing.
+The mark also says why. If the page only could not see the app run when it made the file, and the node
+worked then, the file is good. If such a file holds no identity, the page suggests opening another one.
+
+**What the page can't tell.** The page can't see what other tools do. If you put an app on the node
+another way after a run stopped (a UF2 file copied by hand, or an update over Bluetooth or radio), the
+node looks complete with only a part of its data. Finish the run on this page instead. If another tool did
+put the data right, the page may still say that it is unfinished: choose **Disconnect**, then **Connect**.
+
+**Two nodes of one kind attached at once** look the same to the browser. So unplug every other node first.
+Otherwise the other node's app can make this node's unfinished data look complete. When the maintenance
+tool runs, the page compares the data on the port with what the drive showed. If they differ, it stops and
+says that the drive belongs to another node. It can't tell two nodes apart when:
+
+- the install runs no tool,
+- the run ends before the page could compare them, or
+- the drive shows no data. That is so for a new node, and also for a MeshCore repeater, room server or
+  sensor: their data is where the drive's file does not reach.
+
+If the page then has only the drive to go by, it asks **Is this the right node?** before it sends an app. It
+does not ask when it saw this node's app running before, so a port or a drive that you then choose by hand has
+to be this node's. It also does not ask before the node's old app goes back, once the data of a backup file is
+on the node. A single node gets this question too, once in a run: a new node, a MeshCore repeater found
+in its bootloader, or any node found in its bootloader when the install runs no tool. If no other node is
+attached, choose **Only this node is attached**.
+
+**Older versions of this page** put the app back after a run that stopped, also over data that was only partly
+erased or written. Such a node looks complete here. If a run on an older version of the page stopped on your
+node and something is missing since, restore the backup file you saved before that run.
+
+Another program that has no name and fills the space of an older app may be taken for that app. A UF2
+file whose copy stopped over an older EmberMesh app may look complete. After a copy that stopped, copy
+the whole file again first.
+
+**ESP32-S3 and nRF54L15** have no such check. A restore of the data leaves their app in place, so the app
+says nothing about the data. If a restore stops there, run it again with the same backup file. A new
+backup made in between may hold only a part of the data, and the page can't warn you.
+
 ## Open a T-Deck backup
 
 The T-Deck writes its backups to the SD card as a `.AGE` file, encrypted with a passphrase of eight
@@ -397,7 +505,10 @@ leading `'` so a spreadsheet does not run it as a formula.
 ## Erase
 
 A factory erase of the node's data. The node gets a new identity and forgets its contacts and paired
-phones. The app stays, so the node starts again straight away.
+phones. The app stays, so the node starts again straight away. If an erase stops half-way on an nRF52840, the
+node has no app. Run **Erase** again to finish. That puts the app back only while the page is still
+connected as before. After a reload or a new connection the page no longer has the app: finish the erase, then
+use **Install**, or restore a backup that holds an app.
 
 1. Choose the **Erase** tab.
 2. Tick what to erase: **Bluetooth bonds**, **/lfs** (identity and settings), and **External
@@ -449,7 +560,9 @@ already runs the pinned version or newer, the page says there is nothing to do. 
 no package for your bootloader, the tab says so. See [GDFU](#gdfu) for what is different about it.
 
 **This wipes the node.** The new bootloader needs a full erase after the bootloader goes in. Bonds, `/lfs` and
-external flash are cleared. The page takes a backup first and will not start without one.
+external flash are cleared. The page takes a backup first and will not start without one. If the node
+can't show that its data is complete, the page asks for the backup file you saved before it writes
+anything. See [Unverified data](#unverified-data-nrf52840).
 
 **Keep the node on USB power until it finishes. Never unplug it.** If power is lost while the
 bootloader is being written, the node needs an SWD debug probe to recover.
@@ -515,12 +628,15 @@ To finish:
 3. It now offers **Finish bootloader update**. It checks the drive
    reports the new version and backs up the node again. Then it sends the wipe tool, checks the
    data areas are blank, writes your data back and installs the app you choose. If the backup from
-   before the update is still in the tab and the node's data is already gone, your data comes from it. Finish is offered only when the node runs no app.
+   before the update is still in the tab, and the node holds nothing that differs from it, your data
+   comes from that backup. Otherwise the page asks for a backup file before the wipe: the one you opened for
+   the update, or, if you opened none, the one you saved. See
+   [Unverified data](#unverified-data-nrf52840). Finish is offered only when the node runs no app.
 
 If the page was closed after the updater went on, the banner at the top says the bootloader update
 did not finish and offers **Finish bootloader update**. It opens the Bootloader tab for that board;
-then connect and start it. If the node had already been wiped when the page closed, finish, then use
-**Restore** with the backup file you saved.
+then connect and start it. The page asks for a backup file, so have it at hand: the one you opened for the
+update, or, if you opened none, the one you saved.
 
 A GDFU node with no working app waits for a radio update in the same way. Finish its update or
 install firmware soon. A node with OTAFIX and no working app (for example after an install that was
@@ -531,7 +647,8 @@ Your choices:
 
 - **Also download the backup as a file**: required. The update can stop part way (at the
   double-press, or after the wipe), and the file is the way back if you close the tab. To finish a
-  stopped update you may open that file on the Restore tab instead.
+  stopped update, open that file when the page asks for it, or on the Restore tab before you start. If you
+  opened a backup file for the update, open that one instead.
 - **After the wipe**: **Put my identity and contacts back** (from the backup in step 2) or **Start
   fresh**.
 - **Then install**: a role, or **No firmware**. With **No firmware** the node ends blank in its
@@ -682,7 +799,8 @@ What to do:
    firmware back.
 
 If the node shows as running the maint tool ("a backup was interrupted"), connect, then finish the
-restore or install an app.
+restore or install an app. The page can't tell then whether the node's data is complete, so it asks for
+your backup file. See [Unverified data](#unverified-data-nrf52840).
 
 A backup held only in a tab is gone once the tab closes. Keep your saved backup file. If the banner
 says a backup did not finish, nothing on the node was changed: connect and run it again.
@@ -771,6 +889,32 @@ the tab may be of another node with the same firmware.
 
 **The page says the maint tool is running.** An earlier run stopped half-way. Connect and finish the
 restore, or install an app.
+
+**"Is the node's data complete?"** The page found no complete app that it knows on the nRF52840.
+
+- Did a run on this page stop before it was finished? Then open the backup file you saved.
+- Is the node new, or did it work until now with its own name and contacts? Then go on with what is on
+  the node.
+- Does it run other firmware, such as Meshtastic? Then cancel and choose **Start fresh**. EmberMesh may not
+  be able to use its data.
+- Does it run MeshCore or ZephCore, and does the browser list its port? Then the page can see for itself:
+  cancel, unplug any other node, restart this one so that its app runs, and begin again.
+
+See [Unverified data](#unverified-data-nrf52840).
+
+**"The drive you opened belongs to another node."** Two nodes of one kind were attached: the drive was of one
+and the port of the other. Nothing was written to the node's data, but the node on the port now
+holds the maintenance tool in place of its app. Unplug the other node, connect this one and run the same
+action again. Then install firmware if the node has no app.
+
+**"Is this the right node?"** The page is about to send an app, but it could not check that the drive you
+opened, or the port you chose, belongs to this node. Unplug every other node of the same kind, then choose
+**Only this node is attached**. A new node or a MeshCore repeater can get this question on its own. If you
+choose **Send no app**, the node waits in its bootloader: unplug the other nodes and run the action again.
+After a backup or an erase, restore the backup or install firmware instead.
+
+**"This page is open in another tab with a node connected."** Only one tab at a time works on an nRF52840.
+Disconnect there, or close that tab.
 
 **The node does not transmit after install.** A new node needs a radio preset before it sends. See
 "After flashing" in the firmware repository's `docs/flashing.md`.

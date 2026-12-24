@@ -1,5 +1,6 @@
 // Operations contract (FLASHER-DESIGN.md, "Operations"). Implementations live in src/ops/*.ts.
 import type { VerifiedImage } from "../catalog/manifest";
+import type { NoProof } from "../drivers/nrf52/app-proof";
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import type { BackupFileName } from "../wasm/types";
 
@@ -12,13 +13,25 @@ export interface SessionBackup {
   files: Map<BackupFileName, Uint8Array>;
   savedSha256: string | null;
   /**
-   * Read while the node's data was not whole (session.ts `setPartialData`): it is a copy of what
-   * was there, never the node's data to put back.
+   * Read from an nRF52840 without a complete app the page can name, and why: it may hold only a
+   * part of the node's data. A copy of what was there, never taken as the good one.
    */
-  partial?: true;
+  unverified?: NoProof;
+  /**
+   * The full backup of a bootloader update that went on past it in this tab and has not ended:
+   * "Finish bootloader update" may put it back (session.ts `backupForFinish`). An unverified one
+   * only when the user chose to go on with exactly this data.
+   */
+  forFinish?: true;
 }
 export interface Session {
   backups: SessionBackup[];
+  /**
+   * The backup file whose data a stopped run (bootloader update, Install or Restore) was to put on
+   * the node, in place of a backup marked `forFinish`: "Finish bootloader update" asks for it by
+   * this name.
+   */
+  fileForFinish?: { board: string; deviceId: string; name: string } | null;
   current(board: string, deviceId: string | null): SessionBackup | null;
 }
 
@@ -48,6 +61,8 @@ export type RestoreRequest = {
   mode: "full" | "data-only";
   app: "backup" | "keep" | ImageSource;
   cloneIdentity: boolean;
+  /** The file's name, which may say that it is UNVERIFIED. */
+  name?: string;
 };
 export type EraseRequest = { files: BackupFileName[] };
 export type RecoverRequest = { archive: Uint8Array; passphrase: string | null };

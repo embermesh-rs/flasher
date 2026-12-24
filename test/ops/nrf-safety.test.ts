@@ -3,6 +3,7 @@
 // authorises writes once maint shows it is this node's; a board swapped while connected is read
 // again; the OTAFIX updater goes as a bootloader image; unsaved backups stay in the tab.
 import { describe, expect, it, vi } from "vitest";
+import { useFastClock } from "../fast-clock";
 import { localImage } from "../../src/catalog/manifest";
 import type { RunCtx } from "../../src/drivers/types";
 import { DeviceError } from "../../src/drivers/types";
@@ -20,6 +21,7 @@ import { PASS, journal, useOps } from "./setup";
 vi.mock("../../src/config/keys", async () => (await import("./keys-mock")).mock);
 
 useOps();
+useFastClock();
 
 async function rig(): Promise<NrfRig> {
   const r = new NrfRig();
@@ -108,7 +110,7 @@ describe("S1: a backup of node A does not authorise writes on node B", () => {
       ),
     );
     expect(e.code).toBe("E_NO_BACKUP");
-    expect(r.fb.requests.map((q) => q.cmd)).toEqual([1, 5]); // INFO, then back to the bootloader
+    expect(r.fb.requests.map((q) => q.cmd)).toEqual([1, 4, 4, 5]); // INFO, then back to the bootloader
     expect(r.dfuNames()).toEqual(["maint", "app"]); // no UF2 app: the original went back
     appRunsAgain(r, app);
     expect(d.deviceId).toBeNull();
@@ -168,7 +170,7 @@ describe("S1: a backup of node A does not authorise writes on node B", () => {
       ),
     );
     expect(e.code).toBe("E_NO_BACKUP");
-    expect(r.fb.requests.map((q) => q.cmd)).toEqual([1, 5]); // maint was asked, nothing written
+    expect(r.fb.requests.map((q) => q.cmd)).toEqual([1, 4, 4, 5]); // maint was asked, nothing written
     appRunsAgain(r, original);
   });
 
@@ -341,34 +343,66 @@ describe("S4: unsaved backups stay in the tab", () => {
 });
 
 describe("R2: after maint starts writing", () => {
-  it("erase: a Stop part way puts the app back and says the data may be partly erased", async () => {
+  // A node with a complete app counts as one with complete data (docs/using.md, "Unverified data").
+  it("erase: a Stop part way puts no app back over half the data, and says how to finish", async () => {
     const r = await rig();
-    const app = r.fb.appArea.slice();
     const t = abortWhen(r, (p) => p.step === "Erasing lfs.bin" && p.done >= 1);
     const e = await failure(erase(r.driver(), { files: ["lfs.bin"] }, r.session, t.ctx));
     expect(e.code).toBe("E_ABORTED");
-    expect(e.message).toContain("app was put back");
-    expect(e.message).toContain("partly");
+    expect(e.message).toBe(
+      "Stopped at your request. The data on the node is only partly written or erased. With its app the node would look complete, so the app was not put back. The board is waiting in the maint tool. Run Erase again to finish, or use Restore with your backup file. The backup in this tab holds what was there: keep the tab open. If you reload the page or connect again first, Erase does not put the app back: use Install after it.",
+    );
     expect(writes(r)).toBeGreaterThan(0);
+    expect(r.fb.runsMaint()).toBe(true);
+    expect(r.dfuNames()).toEqual(["maint"]);
+  });
+
+  it("erase: run again in the same tab, it finishes and the app goes back", async () => {
+    const r = await rig();
+    const app = r.fb.appArea.slice();
+    const d = r.driver();
+    const t = abortWhen(r, (p) => p.step === "Erasing lfs.bin" && p.done >= 1);
+    await failure(erase(d, { files: ["lfs.bin"] }, r.session, t.ctx));
+    await erase(d, { files: ["lfs.bin"] }, r.session, r.ctx().ctx);
+    expect(
+      r
+        .regions()
+        .get(2)
+        ?.every((x) => x === 0xff),
+    ).toBe(true);
     appRunsAgain(r, app);
   });
 
-  it("flash Start fresh: a failed erase puts the app back", async () => {
+  it("flash Start fresh: a failed erase puts no app back over half the data", async () => {
     const r = await rig();
-    await r.backup(r.driver());
-    const app = r.fb.appArea.slice();
+    const d = r.driver();
+    await r.backup(d);
+    r.fb.dfus = [];
     r.fb.loseWrites = 1000; // every WRITE_SECTOR is lost
     const e = await failure(
-      flash(
-        r.driver(),
-        { image: r.images.app, role: "companion", keepData: false },
-        r.session,
-        r.ctx().ctx,
-      ),
+      flash(d, { image: r.images.app, role: "companion", keepData: false }, r.session, r.ctx().ctx),
     );
     expect(e.code).toBe("E_INTERRUPTED");
-    expect(e.message).toContain("partly erased");
-    appRunsAgain(r, app);
+    expect(e.message).toContain("so the app was not put back");
+    expect(e.message).toContain("Run Install again to finish, or use Restore");
+    expect(e.message).toContain("Your session backup has what was there.");
+    expect(r.fb.runsMaint()).toBe(true);
+    // Nor by anything that runs next in this tab.
+    r.fb.loseWrites = 0;
+    await r.backup(d);
+    expect(r.dfuNames()).toEqual(["maint"]);
+  });
+
+  it("flash Start fresh without a backup: says that there is none, and what still helps", async () => {
+    const r = await rig();
+    r.fb.loseWrites = 1000;
+    const fresh = { image: r.images.app, role: null, keepData: false, skipBackup: true };
+    const e = await failure(flash(r.driver(), fresh, r.session, r.ctx().ctx));
+    expect(e.code).toBe("E_INTERRUPTED");
+    expect(e.message).toContain(
+      "The board is waiting in the maint tool. Run Install again to finish. This run made no backup. If you have a backup file of this node, you can use Restore with it instead.",
+    );
+    expect(e.message).not.toContain("session backup");
   });
 
   it("restore: a Stop before the first data write puts the app back, nothing written", async () => {
@@ -408,7 +442,8 @@ describe("R2: after maint starts writing", () => {
     );
     expect(e).toBeInstanceOf(DeviceError);
     expect((e as DeviceError).state).toBe("in-maint");
-    expect(e.message).toContain("finish the restore");
+    expect(e.message).toContain("finish the restore, or use Install.");
+    expect(t.logs.some((l) => l.text.includes("so none was put back"))).toBe(true);
     expect(r.fb.now).toBe("maint");
     expect(JSON.parse(journal() ?? "null")).toMatchObject({ op: "restore", step: "write" });
   });

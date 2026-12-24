@@ -25,14 +25,17 @@
 // Every image is checked before the first write.
 //
 // `otafixFinish` picks a run that stopped after step 4 back up: the new bootloader must already be
-// on the drive; a backup is taken again, the data to put back is the file the user opens, else
-// the earlier backup of this node still in the tab, else the one just taken; then steps 7 to 10.
+// on the drive; a backup is taken again, then steps 7 to 10. The data to put back is the file the
+// user opened, else the stopped run's own backup in this tab, else the user is asked (unproven.ts):
+// a node with a stopped update has no app, so nothing on it proves that its data is complete.
 import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { VerifiedImage } from "../catalog/manifest";
 import { gdfuPin } from "../catalog/policy";
 import type { BootKind, GdfuBootloader, OtafixBootloader } from "../catalog/types";
+import type { AppVerdict } from "../drivers/nrf52/app-proof";
 import {
   GDFU_RISK_TEXT,
+  UNPLUG_OTHERS_TEXT,
   bootKindOfVersion,
   doublePressText,
   lowerFirst as lower,
@@ -54,27 +57,41 @@ import {
   ask,
   begin,
   checkAbort,
+  deviceIdOf,
+  hasNoApp,
   isNrf,
   leaveNrf,
   saveBackup,
   takeBackup,
+  unproven,
   type NrfDriver,
 } from "./common";
 import { nrfZip, prepareNrfImage, refuseUnverified } from "./flash";
 import { gdfuNotApplied, gdfuVerdict } from "./gdfu-rules";
 import { opsDeps } from "./deps";
 import { otafixNotApplied, otafixVerdict } from "./otafix-rules";
-import { openBackup } from "./restore";
 import {
+  backupForFinish,
   bootKindOf,
-  completeBackup,
-  hasPartialData,
+  clearForFinish,
+  fileForFinish,
+  isWiped,
   journalRead,
-  setPartialData,
+  markForFinish,
   sha256Hex,
   type JournalEntry,
 } from "./session";
-import type { OtafixRequest, SaveFile, Session } from "./types";
+import type { OtafixRequest, SaveFile, Session, SessionBackup } from "./types";
+import {
+  askForData,
+  checkFile,
+  dropBackup,
+  fromNode,
+  holdsAllOf,
+  nameForFinish,
+  openBackup,
+  type OpenedFile,
+} from "./unproven";
 
 /** The base request plus the board's wipe package and an optional save of the backup. */
 export type OtafixRequestNrf = OtafixRequest & {
@@ -92,7 +109,7 @@ export type OtafixRequestNrf = OtafixRequest & {
  */
 export type OtafixFinishRequestNrf = OtafixRequestNrf & {
   /** The backup file saved by the stopped run, to put the data back from. */
-  archive?: { bytes: Uint8Array; passphrase: string | null };
+  archive?: { bytes: Uint8Array; passphrase: string | null; name?: string };
 };
 
 /** Journal steps of an OTAFIX run before the updater was sent: nothing to finish. */
@@ -140,22 +157,25 @@ export function otafixFinishOffered(
 
 /**
  * Whether a drive read offers "Finish bootloader update" for `kind`. `current`: the drive shows
- * that kind's pinned bootloader. The node must run no app (blank, or a tool image) and the journal
- * must not name a stopped run of another device or bootloader. A board that is offered no new
- * update (`offersUpdate` false) also needs the journal's own stopped run.
+ * that kind's pinned bootloader. The node must hold no whole app (`app`; null: not known now, as
+ * after a second cut, and then the journal alone says), and the journal must not name a stopped run
+ * of another device or bootloader. A board that is offered no new update
+ * (`offersUpdate` false) also needs the journal's own stopped run, and so does a node whose app
+ * may well be complete: most of those have nothing to finish.
  */
 export function otafixFinishOnDrive(
   e: JournalEntry | null,
   board: string,
-  firmware: string,
+  app: AppVerdict | null,
   current: boolean,
   offersUpdate: boolean,
   deviceId: string | null = null,
   kind: BootKind = "otafix",
 ): boolean {
-  if (!current || !["blank", "wipe", "maint"].includes(firmware)) return false;
+  if (!current || app?.proven === true) return false;
   const stopped = otafixResumable(e, board, deviceId, kind);
-  if (!offersUpdate) return stopped;
+  if (app === null) return stopped;
+  if (!offersUpdate || app.why === "not-seen-running" || app.why === "unknown") return stopped;
   return stopped || e === null || e.op !== "otafix" || e.board !== board;
 }
 
@@ -240,12 +260,33 @@ function present(d: DeviceDriver): BackupFileName[] {
   return DATA_ORDER.filter((n) => have.includes(n));
 }
 
+/** Where the data is that goes back when a stopped run is finished: `opened` is a file's name. */
+type Held = "tab" | "saved" | { opened: string };
+
+function heldText(held: Held): string {
+  if (held === "tab") return "Your backup is held in this tab, so keep the tab open.";
+  if (held === "saved") return "Your backup is held in this tab and in the file you saved.";
+  const file = held.opened === "" ? "the backup file" : `${held.opened}, the file`;
+  return `Keep ${file} you opened: the page asks for it again.`;
+}
+
+/** The same for what `markForFinish` was given. `b`: the backup in this tab; `file`: opened now. */
+function heldAt(
+  from: SessionBackup | string | null,
+  file: OpenedFile | null,
+  b: SessionBackup,
+): Held {
+  if (typeof from === "string") return { opened: from };
+  if (file !== null) return { opened: file.name };
+  return b.savedSha256 !== null ? "saved" : "tab";
+}
+
 /** The run stopped while the node waits for an update on its own link: safe, finished later. */
-function paused(d: NrfDriver, boot: BootKind, saved: boolean): OpError {
+function paused(d: NrfDriver, boot: BootKind, held: Held): OpError {
   const name = d.board.name;
   return new OpError(
     "E_OTAFIX_PAUSED",
-    `Stopped with the new bootloader installed. ${noAppText(name, boot)} To finish later: ${lower(doublePressText(name))} so its USB drive appears, press Connect, then choose "Finish bootloader update" on the Bootloader tab. Your backup is held in this tab${saved ? " and in the file you saved" : ", so keep the tab open"}.`,
+    `Stopped with the new bootloader installed. ${noAppText(name, boot)} To finish later: ${lower(doublePressText(name))} so its USB drive appears, press Connect, then choose "Finish bootloader update" on the Bootloader tab. ${heldText(held)}`,
   );
 }
 
@@ -264,7 +305,7 @@ async function bringBackUsb(
   d: NrfDriver,
   what: string,
   boot: BootKind,
-  saved: boolean,
+  held: Held,
   ctx: RunCtx,
 ): Promise<void> {
   if (await d.waitBootloader(ctx, { pick: false })) return;
@@ -280,12 +321,12 @@ async function bringBackUsb(
     } catch {
       checkAbort(ctx);
       // Closed: the node is safe where it is. (No cause: a dialog cancel would read as "Cancelled.")
-      throw paused(d, boot, saved);
+      throw paused(d, boot, held);
     }
     checkAbort(ctx);
     const back = await d.waitBootloader(ctx, {
       pick: true,
-      purpose: `Choose the ${name}'s bootloader port in the list, then press Connect. If it is not listed, close this list and try ${reset ? "the double-press " : ""}again.`,
+      purpose: `Choose the ${name}'s bootloader port in the list, then press Connect. ${UNPLUG_OTHERS_TEXT} If it is not listed, close this list and try ${reset ? "the double-press " : ""}again.`,
     });
     if (back) return;
     const again = await ctx.ui.confirm({
@@ -294,7 +335,7 @@ async function bringBackUsb(
       action: "Try again",
     });
     checkAbort(ctx);
-    if (!again) throw paused(d, boot, saved);
+    if (!again) throw paused(d, boot, held);
   }
 }
 
@@ -306,19 +347,16 @@ async function wipeAndInstall(
     wipe: InstallImage;
     app: InstallImage | null;
     after: "restore" | "fresh";
-    data: Map<BackupFileName, Uint8Array>;
-    deviceId: string;
-    saved: boolean;
+    data: ReadonlyMap<BackupFileName, Uint8Array>;
+    held: Held;
     boot: BootKind;
   },
   ctx: RunCtx,
 ): Promise<void> {
   // 7. Wipe; it resets into UF2 mode, or the user brings USB back.
   run.step("wipe", true);
-  // From here until the data is back, or is shown to be gone, what the node holds is not its data.
-  setPartialData(o.deviceId, true);
   await d.install(o.wipe, ctx);
-  await bringBackUsb(d, "The wipe tool has run.", o.boot, o.saved, ctx);
+  await bringBackUsb(d, "The wipe tool has run.", o.boot, o.held, ctx);
 
   // 8. Blank check through maint.
   run.step("check blank", true);
@@ -330,7 +368,7 @@ async function wipeAndInstall(
     if (sums.get(f) !== blank) {
       throw new OpError(
         "E_NOT_BLANK",
-        `${f} is not blank after the wipe. The node is in the maint tool; your backup is in this tab.`,
+        `${f} is not blank after the wipe. The node is in the maint tool. ${heldText(o.held)}`,
       );
     }
   }
@@ -343,16 +381,16 @@ async function wipeAndInstall(
       return data === undefined ? [] : [{ file: f, data }];
     });
     await d.writeData(writes, ctx);
-    if (writes.length === files.length) setPartialData(o.deviceId, false);
-  } else setPartialData(o.deviceId, false);
+  }
 
   // 10. The app, or the wipe tool again.
   if (o.app !== null) {
     run.step("install", true);
-    await d.install(o.app, ctx);
+    // Checked blank above, and the data that was to go back is there.
+    await d.install(o.app, ctx, { settled: true });
   } else {
     run.step("wipe again", true);
-    await d.install(o.wipe, ctx);
+    await d.install(o.wipe, ctx, { settled: true });
     if (await d.waitBootloader(ctx, { pick: false })) {
       ctx.log(
         "info",
@@ -458,17 +496,24 @@ export async function otafixUpdate(
       : await prepareNrfImage(d, r.install, null, r.after === "restore", ctx);
   await askPlainSave(r, ctx);
 
+  /** The backup file opened instead of the node's own data, when that is unproven. */
+  let file: OpenedFile | null = null;
   const run = new Run("otafix", d.board, ctx, kind);
-  await run.exec(async () => {
+  const work = async (): Promise<void> => {
     // 2. Full backup (maint gives the device id; the bond store is cross-checked).
     run.step("backup", false);
     const b = await takeBackup(d, id, s, ctx);
     run.setDevice(b.deviceId);
+    const doubt = unproven(d, id);
     try {
-      if (b.partial === true && r.after === "restore") throw partialData();
+      if (doubt !== null && r.after === "restore") {
+        const wiped = isWiped(b);
+        const o = { step: "update", why: doubt, deviceId: b.deviceId, wiped } as const;
+        file = await askForData(d, o, ctx);
+      }
       if (r.save !== undefined) {
         run.step("save backup", false);
-        await saveBackup(b, r.passphrase ?? null, r.save, id.source, ctx);
+        await saveOwn(b, r, r.save, id.source, ctx);
       }
       // 3. Power.
       await ask(ctx, {
@@ -479,7 +524,13 @@ export async function otafixUpdate(
       await leaveNrf(d, ctx);
       throw e;
     }
-    const saved = b.savedSha256 !== null;
+    // Unproven data counts once the user goes on with it. To start fresh is no word on it, and an
+    // empty node has none: a file opened before (`used`) then stays the way back.
+    const used = fileForFinish(s, b.board, b.deviceId);
+    const good = doubt === null || (r.after === "restore" && !isWiped(b));
+    const from = file !== null ? nameForFinish(d, file, used) : good ? b : used;
+    markForFinish(s, b.board, b.deviceId, from);
+    const held = heldAt(from, file, b);
 
     // 4. The updater (the driver waits out the MBR's copy of the new bootloader).
     run.setUnsent(reinstall);
@@ -489,7 +540,7 @@ export async function otafixUpdate(
 
     // 5. With the app gone the new bootloader waits for an update: the user brings USB back.
     run.step(hasReset(d) ? "double-press reset" : "open the bootloader drive", true);
-    await bringBackUsb(d, "The new bootloader is installed.", kind, saved, ctx);
+    await bringBackUsb(d, "The new bootloader is installed.", kind, held, ctx);
 
     // 6. The new bootloader's drive.
     run.step("check bootloader", true);
@@ -497,10 +548,7 @@ export async function otafixUpdate(
     const nowText = d.bootInfoText;
     const why = nowText === null ? "The bootloader drive was not read." : notApplied(nowText, u);
     if (why !== null) {
-      throw new OpError(
-        "E_BOOTLOADER",
-        `${why} The node is in its bootloader; your backup is in this tab.`,
-      );
+      throw new OpError("E_BOOTLOADER", `${why} The node is in its bootloader. ${heldText(held)}`);
     }
     const installed = `Bootloader is now ${d.bootInfo?.version ?? pinned.version}.`;
     if (u.kind === "gdfu") {
@@ -534,14 +582,30 @@ export async function otafixUpdate(
       );
     }
 
-    const data = b.files;
-    await wipeAndInstall(
-      d,
-      run,
-      { wipe, app, after: r.after, data, deviceId: b.deviceId, saved, boot: kind },
-      ctx,
-    );
-  });
+    const data = file?.files ?? b.files;
+    await wipeAndInstall(d, run, { wipe, app, after: r.after, data, held, boot: kind }, ctx);
+    clearForFinish(s, b.board, b.deviceId);
+  };
+  try {
+    await run.exec(work);
+  } finally {
+    dropBackup(file);
+  }
+}
+
+/** Save what the node held as a file; an erased one is nothing to keep. */
+async function saveOwn(
+  b: SessionBackup,
+  r: OtafixRequestNrf,
+  save: SaveFile,
+  source: string,
+  ctx: RunCtx,
+): Promise<void> {
+  if (b.unverified !== undefined && isWiped(b)) {
+    ctx.log("info", "The node holds no data, so no backup file is saved.");
+    return;
+  }
+  await saveBackup(b, r.passphrase ?? null, save, source, ctx);
 }
 
 /**
@@ -592,16 +656,16 @@ export async function otafixFinish(
   );
   const info = d.bootInfoText;
   if (info === null) throw new OpError("E_BOOTLOADER", "The bootloader drive was not read.");
-  const why = notApplied(info, u);
-  if (why !== null) {
+  const other = notApplied(info, u);
+  if (other !== null) {
     throw new OpError(
       "E_BOOTLOADER",
-      `${why} This node does not have the new bootloader yet; use "Update the bootloader" instead.`,
+      `${other} This node does not have the new bootloader yet; use "Update the bootloader" instead.`,
     );
   }
-  // Evidence of a stopped run: the app area holds no app (blank, or one of the tools). A node that
-  // runs an app is not "finished": that would wipe and roll back a working node.
-  if (id.firmware !== "blank" && id.firmware !== "wipe" && id.firmware !== "maint") {
+  // A node with a complete app is not "finished": that would wipe a node that works.
+  const why = unproven(d, id);
+  if (why === null) {
     throw new OpError(
       "E_REFUSED",
       `This ${d.board.name} runs an app, so it has no stopped bootloader update to finish. Nothing was written.`,
@@ -619,134 +683,97 @@ export async function otafixFinish(
       ? (prior.device ?? null)
       : null;
   // The file is opened (and its passphrase checked) before anything is written.
-  const file =
+  let file: OpenedFile | null =
     r.archive === undefined
       ? null
-      : await openBackup(d, r.archive.bytes, r.archive.passphrase, ctx);
+      : {
+          ...(await openBackup(d, r.archive.bytes, r.archive.passphrase, ctx)),
+          name: r.archive.name ?? "",
+        };
 
-  // Copies of the data to put back, owned (and zeroed) here.
-  const held: {
-    data: Map<BackupFileName, Uint8Array> | null;
-    earlier: Map<BackupFileName, Uint8Array> | null;
-  } = { data: null, earlier: null };
+  /** Everything up to the wipe: checks the node, backs it up, and settles which data goes back. */
+  const settle = async (
+    run: Run,
+  ): Promise<{ data: ReadonlyMap<BackupFileName, Uint8Array>; held: Held }> => {
+    const devId = (await d.learnDeviceId(ctx)).toUpperCase();
+    if (priorDevice !== null && priorDevice !== devId) {
+      throw new OpError(
+        "E_DEVICE_MISMATCH",
+        `The unfinished bootloader update was on device ${priorDevice}, but this is ${devId}. Nothing was wiped. To finish this node, open this page in a new tab. Choose Disconnect here first.`,
+      );
+    }
+    run.setDevice(devId);
+    if (file !== null && !fromNode(file, devId)) {
+      throw new OpError(
+        "E_DEVICE_MISMATCH",
+        `This backup is from device ${file.meta.device ?? "unknown"}, but this is ${devId}. Nothing was wiped. Open the backup of this node, or finish without a file.`,
+      );
+    }
+
+    run.step("finish backup", false);
+    const now = await takeBackup(d, id, s, ctx);
+    const mine = backupForFinish(s, d.board.name, devId);
+    const own = mine !== null && holdsAllOf(mine, now) ? mine : null;
+    const used = fileForFinish(s, d.board.name, devId);
+
+    // The file, this run's own backup, or what the user says.
+    const back = r.after === "restore";
+    if (back) {
+      const o = { step: "finish", why, deviceId: devId } as const;
+      if (file !== null) file = await checkFile(d, file, file.name, o, ctx);
+      else if (own === null) file = await askForData(d, { ...o, wiped: isWiped(now), used }, ctx);
+    }
+    const kept = own ?? now;
+    if (r.save !== undefined && kept.savedSha256 === null) {
+      run.step("finish save backup", false);
+      await saveOwn(kept, r, r.save, id.source, ctx);
+    }
+    // Before the wipe: once it has run, an older backup that did not fit the node fits it again.
+    // To start fresh puts nothing back, not from a file open on the Restore tab either, and an
+    // empty node has nothing to give: neither takes the place of what was known before.
+    const opened = back ? file : null;
+    const from =
+      opened !== null
+        ? nameForFinish(d, opened, used)
+        : (own ?? (back && !isWiped(now) ? now : used));
+    markForFinish(s, d.board.name, devId, from);
+    const held = heldAt(from, opened, kept);
+    if (!back) return { data: kept.files, held };
+    if (opened !== null) {
+      ctx.log("info", "The data goes back from the backup file you opened.");
+      return { data: opened.files, held };
+    }
+    ctx.log(
+      "info",
+      `The data goes back from ${own !== null ? "the backup this update took in this tab" : "what is on the node now"}.`,
+    );
+    if (isWiped(kept)) {
+      ctx.log(
+        "warn",
+        `The node had already been wiped, so there is nothing to put back. To get your identity and contacts back, use Restore with ${used === null || used === "" ? "the backup file you opened for the bootloader update" : used} once this finishes.${used === null ? " If you opened none, use the one that the update had you save." : ""}`,
+      );
+    }
+    return { data: kept.files, held };
+  };
+
   const run = new Run("otafix", d.board, ctx, kind);
   try {
     await run.exec(async () => {
       // An update is under way: a failure from here keeps the journal, so it can be finished.
       if (priorDevice !== null) run.setDevice(priorDevice);
       run.step("finish", true);
-      // The device id first, so the backup this node had in the tab is copied before a new one
-      // (which may replace it) is taken.
-      const devId = (await d.learnDeviceId(ctx)).toUpperCase();
-      if (priorDevice !== null && priorDevice !== devId) {
-        throw new OpError(
-          "E_DEVICE_MISMATCH",
-          `The unfinished bootloader update was on device ${priorDevice}, but this is ${devId}. Nothing was wiped.`,
-        );
+      let use: Awaited<ReturnType<typeof settle>>;
+      try {
+        use = await settle(run);
+      } catch (e) {
+        // An app that may be complete goes back in the place of the maint tool.
+        if (!hasNoApp(id)) await leaveNrf(d, ctx);
+        throw e;
       }
-      run.setDevice(devId);
-      const earlier = completeBackup(s, d.board.name, devId);
-      held.earlier = earlier === null ? null : copyFiles(earlier.files);
-      const partial = hasPartialData(devId);
-      if (partial && r.after === "restore" && file === null && earlier === null) {
-        throw partialData();
-      }
-      let saved = file !== null || (earlier !== null && earlier.savedSha256 !== null);
-
-      run.step("finish backup", false);
-      const b = await takeBackup(d, id, s, ctx);
-      const nowBlank = present(d).every((f) => isBlank(b.files.get(f)));
-      // Of a node that is wiped or holds only a part of its data, a new file would pass for its
-      // backup: the complete one is what gets saved, unless it is in a file already.
-      const gone = partial || (nowBlank && earlier !== null);
-      const toSave = !gone ? b : saved ? null : (earlier ?? b);
-      if (r.save !== undefined && toSave !== null) {
-        run.step("finish save backup", false);
-        await saveBackup(toSave, r.passphrase ?? null, r.save, id.source, ctx);
-        saved = true;
-      } else if (toSave === null) {
-        ctx.log("info", "No new backup file: your complete backup is in a file already.");
-      }
-
-      // The earlier backup in the tab is used only when the node's data is gone (the run stopped
-      // after the wipe) or partial; while the data is still there, it is what goes back.
-      const fromTab = held.earlier;
-      if (file !== null) {
-        const from = (file.meta.device ?? "").toUpperCase();
-        if (from !== b.deviceId.toUpperCase()) {
-          throw new OpError(
-            "E_DEVICE_MISMATCH",
-            `This backup is from device ${file.meta.device ?? "unknown"}, but this is ${b.deviceId}. Nothing was wiped. Open the backup of this node, or finish without a file.`,
-          );
-        }
-        if (!partial) {
-          // The file is opened because the node's data is not to be trusted, and any backup of it
-          // in this tab may be as incomplete: none of them goes back in its place later.
-          for (const x of s.backups) {
-            if (x.board === b.board && x.deviceId === b.deviceId) x.partial = true;
-          }
-        }
-        held.data = copyFiles(file.files);
-        ctx.log("info", "The data goes back from the backup file you opened.");
-      } else if ((nowBlank || partial) && held.earlier !== null) {
-        held.data = held.earlier;
-        held.earlier = null;
-        ctx.log("info", "The data goes back from the backup taken earlier in this tab.");
-      } else {
-        held.data = copyFiles(b.files);
-        ctx.log("info", "The data goes back from the backup just taken.");
-      }
-      if (file !== null || held.data === fromTab) {
-        // What was just read is not what goes back. Of a node known to be partial it is worth
-        // nothing; otherwise it stays in the tab, but never as this node's complete backup.
-        b.partial = true;
-        if (partial && b.savedSha256 === null) {
-          s.backups.splice(0, s.backups.length, ...s.backups.filter((x) => x !== b));
-          for (const f of b.files.values()) f.fill(0);
-        }
-      }
-      const data = held.data;
-      if (r.after === "restore" && present(d).every((f) => isBlank(data.get(f)))) {
-        ctx.log(
-          "warn",
-          "The data to put back is blank: the node had already been wiped. To put your identity and contacts back, use Restore with the backup file you saved once this finishes.",
-        );
-      }
-
-      await wipeAndInstall(
-        d,
-        run,
-        {
-          wipe,
-          app,
-          after: r.after,
-          data,
-          deviceId: b.deviceId,
-          saved,
-          boot: kind,
-        },
-        ctx,
-      );
+      await wipeAndInstall(d, run, { wipe, app, after: r.after, ...use, boot: kind }, ctx);
+      clearForFinish(s, d.board.name, deviceIdOf(d, id));
     });
   } finally {
-    if (file !== null) for (const f of file.files.values()) f.fill(0);
-    if (held.data !== null) for (const f of held.data.values()) f.fill(0);
-    if (held.earlier !== null) for (const f of held.earlier.values()) f.fill(0);
+    dropBackup(file);
   }
-}
-
-/** Refused: the only data at hand is what a stopped run left on the node. */
-function partialData(): OpError {
-  return new OpError(
-    "E_PARTIAL_DATA",
-    "An earlier run stopped before all of this node's data was back, so the node holds only a part of it. Nothing was wiped. Open the backup file you saved before that to finish the update, or put the data back with Restore first.",
-  );
-}
-
-function copyFiles(m: Map<BackupFileName, Uint8Array>): Map<BackupFileName, Uint8Array> {
-  return new Map([...m].map(([k, v]) => [k, v.slice()]));
-}
-
-function isBlank(b: Uint8Array | undefined): boolean {
-  return b === undefined || b.every((x) => x === 0xff);
 }

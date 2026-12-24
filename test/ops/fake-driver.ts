@@ -41,6 +41,9 @@ export class FakeUi implements UserPort {
     this.asked.push(r);
     return Promise.resolve(!this.decline.some((t) => r.title.includes(t)));
   }
+  chooseData(): Promise<never> {
+    return Promise.reject(new Error("no question about the data expected"));
+  }
   titles(): string[] {
     return this.asked.map((a) => a.title);
   }

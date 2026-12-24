@@ -1,6 +1,7 @@
 // A bootloader Board-ID em-web does not know: a typed word before any write, and release images
 // only. Through the real driver and em-web on the simulated board.
 import { describe, expect, it, vi } from "vitest";
+import { useFastClock } from "../fast-clock";
 import { nrfBoardHints } from "../../src/drivers/nrf52/hints";
 import { OpError } from "../../src/ops/common";
 import { erase } from "../../src/ops/erase";
@@ -14,6 +15,7 @@ import { PASS, useOps } from "./setup";
 vi.mock("../../src/config/keys", async () => (await import("./keys-mock")).mock);
 
 useOps();
+useFastClock();
 
 const UNKNOWN_ID = "Some-Unlisted-Board-v1";
 
@@ -115,6 +117,7 @@ describe("a bootloader Board-ID the page does not know", () => {
   it("needs a typed word before an install, in the one confirm", async () => {
     const r = await rig();
     r.fb.appArea.fill(0xff);
+    r.fb.dataAnswers = [{ from: "hand" }];
     r.decline = ["Install firmware"];
     expect(await code(install(r))).toBe("E_CANCELLED");
     expect(r.confirms).toEqual([{ title: "Install firmware", typed: "UNKNOWN" }]);
@@ -125,6 +128,7 @@ describe("a bootloader Board-ID the page does not know", () => {
   it("installs a release image once confirmed", async () => {
     const r = await rig();
     r.fb.appArea.fill(0xff);
+    r.fb.dataAnswers = [{ from: "hand" }];
     await install(r);
     expect(r.dfuNames()).toEqual(["release-app"]);
   });
@@ -132,6 +136,7 @@ describe("a bootloader Board-ID the page does not know", () => {
   it("asks for no word with a known Board-ID", async () => {
     const r = await rig(STOCK_ID);
     r.fb.appArea.fill(0xff);
+    r.fb.dataAnswers = [{ from: "hand" }];
     r.decline = ["Install firmware"];
     await code(install(r));
     r.decline = ["Erase data"];

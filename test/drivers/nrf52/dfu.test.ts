@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { useFastClock } from "../../fast-clock";
 import {
   DFU_TIMING,
   DFU_UPDATE_MODE_APP,
@@ -17,6 +18,8 @@ import { crc16 } from "../../../src/drivers/nrf52/dfupkg";
 import { DeviceError, type RunCtx } from "../../../src/drivers/types";
 import type { PortIO } from "../../../src/transport/serial";
 import vectors from "./vectors.json";
+
+useFastClock();
 
 const hex = (s: string): Uint8Array => Uint8Array.from(Buffer.from(s, "hex"));
 const toHex = (b: Uint8Array): string => Buffer.from(b).toString("hex");
@@ -223,6 +226,7 @@ function makeCtx(signal: AbortSignal = new AbortController().signal) {
       pickDrive: () => Promise.reject(new Error("unused")),
       instruct: () => Promise.reject(new Error("unused")),
       confirm: () => Promise.reject(new Error("unused")),
+      chooseData: () => Promise.reject(new Error("unused")),
     },
   };
   return { ctx, progress, logs };
@@ -382,7 +386,7 @@ describe("dfuSend", () => {
   );
 
   it("the default write bound applies when the timing leaves it out", async () => {
-    vi.useFakeTimers();
+    vi.setTimerTickMode("manual");
     try {
       const fake = new FakeBootloader({ stallWriteFrom: 0 });
       const noBound: Partial<DfuTiming> = { ...FAST };
@@ -397,7 +401,7 @@ describe("dfuSend", () => {
       const e = await p;
       expect(e.code).toBe("DFU_TIMEOUT");
     } finally {
-      vi.useRealTimers();
+      vi.setTimerTickMode("nextTimerAsync");
     }
   });
 

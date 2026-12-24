@@ -7,6 +7,7 @@ import { setBoardData } from "../catalog/board-data";
 import { uiGdfu } from "../catalog/boards";
 import { setOtafixEnabled } from "../catalog/policy";
 import type { ManifestFile } from "../catalog/types";
+import type { AppVerdict } from "../drivers/nrf52/app-proof";
 import { bootKindOfVersion, GDFU_RISK_TEXT } from "../drivers/nrf52/hints";
 import { setOpsDeps } from "../ops/deps";
 import type { JournalEntry } from "../ops/session";
@@ -75,7 +76,9 @@ const text = (version: string): string =>
 /** A drive as the driver reads it: its real text through the real em-web parser. */
 function node(version: string, firmware: BootNode["firmware"] = "embermesh"): BootNode {
   const t = text(version);
-  return { firmware, drive: { info: realEm.parseBootInfo(t), text: t }, deviceId: null };
+  const app: AppVerdict =
+    firmware === "blank" ? { proven: false, why: "blank" } : { proven: true, name: "EmberMesh" };
+  return { firmware, app, drive: { info: realEm.parseBootInfo(t), text: t }, deviceId: null };
 }
 
 function offered(n: BootNode, journal: JournalEntry | null = null): UiBoard {
@@ -207,7 +210,7 @@ describe("which bootloader is offered", () => {
   });
 
   it("finishes a run found without a drive as the journalled bootloader", () => {
-    const n: BootNode = { firmware: "unknown", drive: null, deviceId: null };
+    const n: BootNode = { firmware: "unknown", app: null, drive: null, deviceId: null };
     const g = offered(n, { op: "otafix", board: RAK, step: "wipe", boot: "gdfu" });
     expect(g.gdfu?.finish).toBe(true);
     expect(g.lockedBoot).toBe("gdfu");

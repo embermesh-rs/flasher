@@ -291,6 +291,7 @@ describe("restore and recover", () => {
         mode: "full",
         app: "backup",
         cloneIdentity: false,
+        name: bk.name,
       },
     });
   });
@@ -589,7 +590,7 @@ describe("bootloader", () => {
     );
     const req = calls[0]?.req as Record<string, unknown>;
     expect(calls[0]?.op).toBe("otafixFinish");
-    expect(req["archive"]).toEqual({ bytes, passphrase: "secret pass" });
+    expect(req["archive"]).toEqual({ bytes, passphrase: "secret pass", name: "b" });
   });
 
   it("refuses when the release has no OTAFIX or wipe package for the board", async () => {

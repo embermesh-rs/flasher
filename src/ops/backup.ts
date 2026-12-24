@@ -58,9 +58,14 @@ export async function backup(
       try {
         await d.reset(cleanupCtx(ctx));
       } catch (e) {
+        // After "Send no app", or an app that was cut off, the node has left the tool.
+        const where =
+          d.leftWithoutApp === "bootloader" || (isNrf(d) && d.mode === "bootloader")
+            ? "waits in its bootloader"
+            : "is still in the maint tool";
         ctx.log(
           "warn",
-          `The backup is saved, but the app could not be put back: ${messageOf(e)} The node is still in the maint tool; reconnect it and install firmware (or restore this backup) to finish.`,
+          `The backup is saved, but the app could not be put back: ${messageOf(e)} The node ${where}; reconnect it and install firmware (or restore this backup) to finish.`,
         );
       }
     }

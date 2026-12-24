@@ -28,12 +28,12 @@ export async function launch() {
   return chromium.launch();
 }
 
-/** A fresh context: viewport, colour scheme, DPR 1; optional init scripts. */
+/** A fresh context: viewport, colour scheme, DPR 1 (or SHOT_DPR); optional init scripts. */
 export async function newPage(browser, { vp = "desktop", theme = "light", init = [] } = {}) {
   const ctx = await browser.newContext({
     viewport: VIEWPORTS[vp],
     colorScheme: theme,
-    deviceScaleFactor: 1,
+    deviceScaleFactor: Number(process.env.SHOT_DPR ?? 1),
   });
   const page = await ctx.newPage();
   for (const s of init) await page.addInitScript(s);

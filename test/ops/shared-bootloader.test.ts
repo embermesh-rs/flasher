@@ -1,6 +1,7 @@
 // The shared-identity warning reaches the confirm before the first write, through the real driver
 // and em-web on the simulated board.
 import { describe, expect, it, vi } from "vitest";
+import { useFastClock } from "../fast-clock";
 import { sharedBootloaderWarning } from "../../src/drivers/nrf52/shared-bootloader";
 import { OpError } from "../../src/ops/common";
 import { erase } from "../../src/ops/erase";
@@ -12,6 +13,7 @@ import { useOps } from "./setup";
 vi.mock("../../src/config/keys", async () => (await import("./keys-mock")).mock);
 
 useOps();
+useFastClock();
 
 const CASES = [
   {
@@ -59,6 +61,7 @@ describe("shared bootloader identity in the confirm", () => {
   it.each(CASES)("$board: in the install's confirm", async (c) => {
     const r = await rig(c);
     r.fb.appArea.fill(0xff);
+    r.fb.dataAnswers = [{ from: "hand" }];
     r.decline = ["Install firmware"];
     await expect(
       flash(

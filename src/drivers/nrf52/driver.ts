@@ -10,11 +10,16 @@
 //   Adafruit's Arduino core (239a:80xx, stock MeshCore) answers the touch with the bootloader's
 //   serial-only mode, which has no drive: the user is asked to double-press reset for it.
 // - read: app.bin from the drive; the other files through maint, entered once per driver session
-//   (DFU maint, INFO checked against the host layout, which also gives the device id).
+//   (DFU maint, INFO checked against the host layout, which also gives the device id). The first
+//   INFO after a drive read also compares the drive with the port (`#checkDrive`). Without that
+//   proof that they are one node, `#dfu` alone decides whether an app goes on unasked.
 // - writeData / eraseData: WRITE_SECTOR of changed sectors only, then a SHA-256 compare.
 // - install: from wherever the board is, get to the bootloader and DFU the package.
 // - reset: put an app back (the last one installed, else the app read from the drive) when the
 //   app area was replaced; otherwise ask for a reset button press to leave the bootloader.
+//
+// An app goes on last, after all data: a node with a complete app counts as one with complete data
+// (app-proof.ts). `#dfu` alone sends apps, and it sends none while `#unfinished` holds a file.
 //
 // DeviceError state: "untouched" while the app runs (or nothing was done yet), "in-bootloader"
 // once the bootloader port is in hand, "in-maint" while maint runs (data writes included: the
@@ -36,7 +41,7 @@ import {
   type SerialLike,
   type TouchOptions,
 } from "../../transport/serial";
-import { ADAFRUIT_VID, boardUsb, isAdafruitApp, type BoardUsb } from "../../transport/usb-ids";
+import { boardUsb, isAdafruitApp, listsArduinoApps, type BoardUsb } from "../../transport/usb-ids";
 import type {
   BackupFile,
   BackupFileName,
@@ -51,12 +56,15 @@ import {
   type DeviceState,
   type Identity,
   type InstallImage,
+  type InstallOptions,
   type RunCtx,
   type WriteOptions,
 } from "../types";
 import { boardLabel, emCode, isAborted, messageOf, restate, sha256Hex } from "../util";
 import { firmwareText } from "../node-version";
+import { judgeApp, type AppVerdict } from "./app-proof";
 import { queryAppVersion, type AppQueryOptions } from "./app-query";
+import { drivePrint, showsData, type DrivePrint } from "./drive-print";
 import { DFU_BAUD, dfuDurationMs, dfuSend, type DfuPackage, type DfuTiming } from "./dfu";
 import { NRF52840_UNLOCK_REV, makeInitPacket, parseInitPacket, readDfuZip } from "./dfupkg";
 import {
@@ -68,6 +76,7 @@ import {
   leaveBootloaderText,
   lowerFirst as lower,
   restartText,
+  UNPLUG_OTHERS_TEXT,
   WAITING_IN_BOOTLOADER,
   waitingInBootloaderText,
 } from "./hints";
@@ -88,16 +97,12 @@ export interface Nrf52Em extends MaintCodec {
   parseBootInfo(text: string): BootInfo;
   checkBootInfo(board: string, info: BootInfo): "match" | "unknown";
   appFromCurrentUf2(board: string, current: Uint8Array): Uint8Array;
-  bondFromCurrentUf2(board: string, current: Uint8Array): Uint8Array;
-  classifyApp(board: string, app: Uint8Array): "embermesh" | "maint" | "wipe" | "foreign" | "blank";
   maintCheckInfo(board: string, infoPayload: Uint8Array, expectDevice: string | null): MaintChecked;
 }
 
 /** Where the driver gets the board's maint tool package (a manifest entry of kind maint-dfu). */
 export interface Nrf52Tools {
   maint(board: string): Promise<VerifiedImage>;
-  /** The board's wipe tool package (kind wipe-dfu); without it a wipe tool in the app area reads as foreign. */
-  wipe?(board: string): Promise<VerifiedImage>;
 }
 
 export interface Nrf52Options {
@@ -126,6 +131,15 @@ export interface Nrf52Options {
   /** Timing of the version query at Connect (app-query.ts); `false` skips it. */
   versionQuery?: Pick<AppQueryOptions, "budgetMs" | "quietMs"> | false;
 }
+
+/** The code of the error for a drive that is not of the node on the port. */
+export const OTHER_NODES_DRIVE = "OTHER_NODES_DRIVE";
+const OTHER_NODES_DRIVE_TEXT =
+  "The drive you opened belongs to another node. Unplug the other node and start again.";
+
+/** Added to a refusal over unfinished data: what this page saw stop, another tool may have mended. */
+const REPAIRED_TEXT =
+  "If another tool has put the node right since, choose Disconnect, then Connect, and start again.";
 
 /** Said while the wipe tool erases a board's external flash (a press then would spoil it). */
 export const WIPE_EXT_TEXT = "Wiping the external flash, about 15 s. Don't press anything.";
@@ -167,6 +181,8 @@ function isArduinoApp(port: SerialPort): boolean {
 interface UsbSeen {
   vid: number | undefined;
   pid: number | undefined;
+  /** The port the app or the maint tool had. */
+  port: SerialPort;
 }
 
 export class Nrf52 implements DeviceDriver {
@@ -198,6 +214,8 @@ export class Nrf52 implements DeviceDriver {
    * user chose by hand once the id was known is not, and the wipe and the updater refuse it.
    */
   #bootTrusted = false;
+  /** The user's word in this run that only the right node is attached (`#askNode`); null: not asked. */
+  #rightNode: boolean | null = null;
   /**
    * The bootloader port in hand was only found: already in its bootloader, the one remembered port
    * that fitted. Nothing ties it to the drive that was checked (see #refuseAmbiguous).
@@ -221,17 +239,34 @@ export class Nrf52 implements DeviceDriver {
   #bootInfoText: string | null = null;
   #identity: Identity | null = null;
   #app: Uint8Array | null = null;
-  /** The bond window as CURRENT.UF2 showed it at identify (null: the drive does not cover it). */
-  #driveBond: Uint8Array | null = null;
+  /**
+   * What the drive read at identify showed of the node's data, until the maint tool on the port has
+   * reported the same (`#checkDrive`). Null: compared already, or changed since.
+   */
+  #print: DrivePrint | null = null;
+  /**
+   * Nothing shows that the drive read last is of the node on the port. What shows it: data, not
+   * erased, that is the same on both (`#checkDrive`), or its app seen running here. What the drive
+   * says may else be true of another node only, so `#dfu` sends no app on its word unasked.
+   */
+  #driveUntied = false;
   #appRestorable = false;
+  /** Exactly the bytes of #app were seen running as an app (app-proof.ts `judgeApp`). */
+  #appRan = false;
   /** The FICR id maint reported since the drive was last read (never carried across a re-read). */
   #deviceId: string | null = null;
   /** The id the next maint INFO must report (`expectDevice`), not yet confirmed by maint. */
   #expectId: string | null = null;
   #maintPkg: (DfuPackage & { sdReq: number[] }) | null = null;
   #appPkg: DfuPackage | null = null;
-  /** The last writeData/eraseData issued a WRITE_SECTOR (the data may have changed). */
-  #wroteData = false;
+  /**
+   * The data files a run began to change and did not finish: all files of the run from its first
+   * WRITE_SECTOR on, and all of the board's once the wipe tool was sent. A file leaves when it is
+   * written or erased in full. A failure, a Stop, another run or a new identify takes none out.
+   */
+  readonly #unfinished = new Set<BackupFileName>();
+  /** The device id of the node that #unfinished is about, if it was known. */
+  #unfinishedOn: string | null = null;
   /**
    * How far into the app area the board may hold data (bytes from the app base): the app the drive
    * showed, raised by every image sent since (maint, wipe, an interrupted DFU), set to the new app's
@@ -278,17 +313,9 @@ export class Nrf52 implements DeviceDriver {
     return this.#deviceId;
   }
 
-  /**
-   * A copy of the bond store as the bootloader's CURRENT.UF2 showed it at identify, for the
-   * backup's cross-check against maint's bond.bin; null when the drive file does not cover it.
-   */
-  get bondFromDrive(): Uint8Array | null {
-    return this.#driveBond?.slice() ?? null;
-  }
-
-  /** Whether the last writeData or eraseData got as far as writing a sector. */
-  get wroteData(): boolean {
-    return this.#wroteData;
+  /** Whether a run left the node's data half written or half erased: then no app goes on. */
+  get dataUnfinished(): boolean {
+    return this.#unfinished.size > 0;
   }
 
   /** What INFO_UF2.TXT said at identify. */
@@ -335,7 +362,7 @@ export class Nrf52 implements DeviceDriver {
             this.#usb.bootloader,
             ctx,
             o.purpose ??
-              `Choose the ${boardLabel(this.board.name)}'s bootloader port in the list, then press Connect.`,
+              `Choose the ${boardLabel(this.board.name)}'s bootloader port in the list, then press Connect. ${UNPLUG_OTHERS_TEXT}`,
             this.#tapMs,
           )
         : await waitBack(this.#usb.bootloader, this.#autoWaitMs(ctx), {
@@ -435,13 +462,17 @@ export class Nrf52 implements DeviceDriver {
     if (!this.#bootFound) return;
     const known = this.#deviceId ?? this.#expectId;
     if (known !== null && serialNumberOf(port)?.toUpperCase() === known.toUpperCase()) return;
-    const rivals = (await this.#serial().getPorts()).filter(
-      (p) => p !== port && matchesFilters(p, this.#usb.bootloader) && !isArduinoApp(p),
-    );
-    if (rivals.length === 0) return;
+    if ((await this.#otherBootloaders(port)).length === 0) return;
     throw this.#err(
       "DEVICE_AMBIGUOUS",
       `More than one board that could be the ${boardLabel(this.board.name)} is in its bootloader, and the browser cannot tell which one was checked. Nothing was sent. Unplug the other board and run this again.`,
+    );
+  }
+
+  /** The other attached ports the page may use that are a bootloader of this kind. */
+  async #otherBootloaders(own: SerialPort | null): Promise<SerialPort[]> {
+    return (await this.#serial().getPorts()).filter(
+      (p) => p !== own && matchesFilters(p, this.#usb.bootloader) && !isArduinoApp(p),
     );
   }
 
@@ -576,7 +607,7 @@ export class Nrf52 implements DeviceDriver {
       this.#maintPort = maint;
       const info = maint.getInfo();
       await this.#maintToBootloader(ctx);
-      return { vid: info.usbVendorId, pid: info.usbProductId };
+      return { vid: info.usbVendorId, pid: info.usbProductId, port: maint };
     }
     // The chooser lists the app and bootloader ports: the port Connect used (an app on Adafruit's
     // Arduino core is only matched by the bootloader's vendor filter) is reused when it is the one
@@ -589,12 +620,12 @@ export class Nrf52 implements DeviceDriver {
     const port =
       granted ??
       (await ctx.ui.pickPort({
-        purpose: `${choose ? "More than one node is attached: choose the one you want to work on. " : ""}Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. ${this.#otherFirmwareText()}\n\n${this.#waitText()}`,
+        purpose: `${choose ? "More than one node is attached: choose the one you want to work on. " : ""}Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. ${UNPLUG_OTHERS_TEXT}\n\n${this.#otherFirmwareText()}\n\n${this.#waitText()}`,
         filters,
       }));
     this.#checkAbort(ctx);
     const info = port.getInfo();
-    const seen: UsbSeen = { vid: info.usbVendorId, pid: info.usbProductId };
+    const seen: UsbSeen = { vid: info.usbVendorId, pid: info.usbProductId, port };
     if (await this.#isBootloader(port, ctx)) {
       this.#atBootloader(port, picked);
       this.#bootFound = !picked;
@@ -631,7 +662,7 @@ export class Nrf52 implements DeviceDriver {
       this.#getPort(
         this.#usb.bootloader,
         ctx,
-        `The ${boardLabel(this.board.name)} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, ${lower(doublePressText(this.board.name))}.`,
+        `The ${boardLabel(this.board.name)} restarted into its bootloader. Choose its bootloader port in the list, then press Connect. If none appears, ${lower(doublePressText(this.board.name))}. ${UNPLUG_OTHERS_TEXT}`,
       ),
     );
     this.#atBootloader(boot, this.#picked);
@@ -642,11 +673,7 @@ export class Nrf52 implements DeviceDriver {
   /** What the port chooser says about a node running firmware other than EmberMesh. */
   #otherFirmwareText(): string {
     const press = lower(doublePressText(this.board.name));
-    // A vendor-only Adafruit filter lists the ports of apps on Adafruit's Arduino core too.
-    const listsArduino = this.#usb.bootloader.some(
-      (f) => f.usbVendorId === ADAFRUIT_VID && f.usbProductId === undefined,
-    );
-    return listsArduino
+    return listsArduinoApps(this.#usb)
       ? `If it runs other firmware built on Adafruit's Arduino core (such as MeshCore), its port is listed too: choose it. If it shows no port at all, ${press} so its bootloader appears, then choose that port.`
       : `If it runs other firmware, or shows no port at all, it is not listed: ${press} so its bootloader appears, then choose that port.`;
   }
@@ -673,7 +700,7 @@ export class Nrf52 implements DeviceDriver {
       this.#getPort(
         this.#drivePortFilters(),
         ctx,
-        `Choose the ${boardLabel(name)}'s bootloader port in the list (it came with ${driveText(name)}), then press Connect.`,
+        `Choose the ${boardLabel(name)}'s bootloader port in the list (it came with ${driveText(name)}), then press Connect. ${UNPLUG_OTHERS_TEXT}`,
         this.#tapMs,
       ),
     );
@@ -760,7 +787,7 @@ export class Nrf52 implements DeviceDriver {
       (await this.#getPort(
         this.#usb.maint,
         ctx,
-        "Choose the maintenance tool's port in the list, then press Connect. It is the port the board shows while the backup tool runs in place of the app. Unplug other nodes of the same kind first: the browser cannot tell them apart.",
+        `Choose the maintenance tool's port in the list, then press Connect. It is the port the board shows while the backup tool runs in place of the app. ${UNPLUG_OTHERS_TEXT}`,
       ));
     await this.#noteOthers(port);
     const done = { asked: false };
@@ -820,7 +847,7 @@ export class Nrf52 implements DeviceDriver {
     return this.#getPort(
       this.#usb.bootloader,
       ctx,
-      `Choose the ${boardLabel(this.board.name)}'s bootloader port in the list, then press Connect.`,
+      `Choose the ${boardLabel(this.board.name)}'s bootloader port in the list, then press Connect. ${UNPLUG_OTHERS_TEXT}`,
     );
   }
 
@@ -844,7 +871,62 @@ export class Nrf52 implements DeviceDriver {
 
   // ---- DFU ---------------------------------------------------------------------------------
 
-  async #dfu(pkg: DfuPackage, label: DfuLabel, ctx: RunCtx): Promise<void> {
+  /**
+   * Before an app goes on while the page can't tell that this is its node: the bootloader port was
+   * chosen by hand after maint had proved the device, or (`untied`) the drive was never compared
+   * with the port. Asked once in a run, however often its cleanup tries. `putBack`: it is the
+   * node's old app, which another run would no longer find on the node.
+   */
+  async #askNode(ctx: RunCtx, untied: boolean, putBack: boolean): Promise<void> {
+    const board = boardLabel(this.board.name);
+    this.#rightNode ??= await ctx.ui.confirm({
+      title: "Is this the right node?",
+      body: `${
+        untied
+          ? "The page could not check that the drive you opened belongs to the node on this port. Another node's app would make unfinished data look complete."
+          : `The app goes to the bootloader port you chose by hand. The page can't tell whether that is the ${board} this run began with. Another node would get the wrong app.`
+      }\n\n${UNPLUG_OTHERS_TEXT}`,
+      action: "Only this node is attached",
+      cancel: "Send no app",
+    });
+    this.#checkAbort(ctx);
+    if (this.#rightNode) return;
+    throw this.#err(
+      "DEVICE_UNVERIFIED",
+      `No app was sent, because ${
+        untied
+          ? "the page could not check that the drive you opened belongs to the node on this port"
+          : "the bootloader port was chosen by hand"
+      }. The ${board} waits in its bootloader. Unplug other nodes of the same kind${putBack ? ", then restore the backup or install firmware" : " and run this again"}.`,
+    );
+  }
+
+  /**
+   * After a run that left data unfinished the drive shows a complete app, put on since by another
+   * tab or tool. Once the node on the port is shown to be the one it is on, its data is complete.
+   */
+  async #proveRepaired(ctx: RunCtx): Promise<void> {
+    const print = this.#identity?.app?.proven === true ? this.#print : null;
+    if (!this.dataUnfinished || print === null || !showsData(print)) return;
+    await this.#session(ctx, () => Promise.resolve());
+  }
+
+  async #dfu(
+    pkg: DfuPackage,
+    label: DfuLabel,
+    ctx: RunCtx,
+    { settled = false, byDrive = false }: InstallOptions = {},
+    putBack = false,
+  ): Promise<void> {
+    if (label === "app" && !settled) {
+      await this.#proveRepaired(ctx);
+      if (this.dataUnfinished) {
+        throw this.#err(
+          "DATA_UNFINISHED",
+          `The data on the node is only partly written or erased, so no app was sent to it. ${REPAIRED_TEXT}`,
+        );
+      }
+    }
     const port = await this.#toBootloader(ctx);
     if ((label === "wipe" || label === "bootloader") && !this.#bootTrusted) {
       // Between maint (which proved the device) and this write the port was chosen by hand: it
@@ -855,7 +937,16 @@ export class Nrf52 implements DeviceDriver {
       );
     }
     await this.#refuseAmbiguous(port);
+    if (label === "app") {
+      // The one place every app goes through, and the one condition. On the word of the drive an
+      // app needs the drive to be this node's. For any other, maint must have answered here since
+      // the drive was read: then the data under the app is what the run put or found on this node.
+      const untied = this.#driveUntied && (byDrive || this.#deviceId === null);
+      if (untied || !this.#bootTrusted) await this.#askNode(ctx, untied, putBack);
+    }
     await this.#noteOthers(port);
+    // The app or the wipe tool changes the data, so it can't be compared with the drive any more.
+    if (label !== "maint") this.#giveUpPrint();
     const padded = label === "app" ? this.#coverPrevious(pkg) : null;
     const send = padded ?? pkg;
     if (padded !== null) {
@@ -899,43 +990,57 @@ export class Nrf52 implements DeviceDriver {
           this.#bootPort = null;
           // Part of the image may be on the board now.
           if (label !== "bootloader") this.#appEnd = Math.max(this.#appEnd, send.bin.length);
+          // Or all of it, with only the last answer lost: then it runs.
+          if (label === "wipe" && !settled) this.#leaveUnfinished(this.#dataFiles());
         }
         throw this.#restate(e, "DFU_FAILED", `Sending ${label}`);
       }
     } finally {
       padded?.bin.fill(0);
     }
-    if (label === "app") this.#appEnd = dataEnd(pkg.bin);
-    else if (label !== "bootloader") this.#appEnd = Math.max(this.#appEnd, pkg.bin.length);
+    if (label === "wipe" && !settled) this.#leaveUnfinished(this.#dataFiles());
+    else if (label === "app" || settled) this.#unfinished.clear();
     this.#broken = false;
     this.#appAreaChanged = true;
     this.#bootPort = null;
     this.#wiping = false;
-    await this.#waitGone(port, ctx);
-    switch (label) {
-      case "app":
-        this.#mode = "app";
-        break;
-      case "maint":
-        this.#mode = "maint";
-        this.#maintPort = null;
-        break;
-      case "wipe":
-        // The wipe image erases the data and returns to the bootloader by itself; with external
-        // flash that erase takes longer than the usual grace period (about 15 s for 2 MiB).
-        this.#mode = "bootloader";
-        this.#wiping = this.board.ext !== null;
-        this.#forgetDriveBond();
-        break;
-      case "bootloader":
-        // The board resets and the MBR copies the new bootloader into place: leave it alone for
-        // that. It then waits for an update on its own link (OTAFIX: Bluetooth, GDFU: LoRa), so the port comes
-        // back only once the user double-presses reset (waitBootloader). The drive must be read
-        // again.
-        this.#atBootloader(null);
-        await sleep(this.#copyMs, ctx.signal, this.#state);
-        break;
+    if (label === "app") this.#appEnd = dataEnd(pkg.bin);
+    else if (label !== "bootloader") this.#appEnd = Math.max(this.#appEnd, pkg.bin.length);
+    // The node runs what was sent from here on, also when a Stop ends the wait below.
+    if (label === "app") {
+      this.#mode = "app";
+      // Not the app on the drive any more.
+      this.#driveUntied = false;
+    } else if (label === "maint") {
+      this.#mode = "maint";
+      this.#maintPort = null;
     }
+    try {
+      await this.#waitGone(port, ctx);
+    } catch (e) {
+      // The app goes on last, so there is nothing left to stop, and nothing to put back.
+      if (label !== "app") throw e;
+    }
+    if (label === "wipe") {
+      // The wipe image erases the data and returns to the bootloader by itself; with external
+      // flash that erase takes longer than the usual grace period (about 15 s for 2 MiB).
+      this.#mode = "bootloader";
+      this.#wiping = this.board.ext !== null;
+    } else if (label === "bootloader") {
+      // The board resets and the MBR copies the new bootloader into place: leave it alone for
+      // that. It then waits for an update on its own link (OTAFIX: Bluetooth, GDFU: LoRa), so the port comes
+      // back only once the user double-presses reset (waitBootloader). The drive must be read
+      // again.
+      this.#atBootloader(null);
+      await sleep(this.#copyMs, ctx.signal, this.#state);
+    }
+  }
+
+  /** The data the drive showed can't be compared with the port any more: if it never was, no proof. */
+  #giveUpPrint(): void {
+    if (this.#print === null) return;
+    this.#print = null;
+    this.#driveUntied = true;
   }
 
   /**
@@ -967,39 +1072,6 @@ export class Nrf52 implements DeviceDriver {
       bin.fill(0);
       throw this.#restate(e, "DFU_PACKAGE", "Padding the app");
     }
-  }
-
-  /**
-   * Whether `app` (the whole app area) is the maint or the wipe tool: it starts with that tool's
-   * whole app bin, so the tool is what the board boots. What follows does not count: the
-   * bootloader erases only the pages it writes, so the rest of a longer app that the tool replaced
-   * is still there. A tool that cannot be fetched or verified is not matched, so the app stays
-   * "foreign" (the safe reading).
-   */
-  async toolInApp(app: Uint8Array): Promise<"maint" | "wipe" | null> {
-    const holds = (bin: Uint8Array): boolean =>
-      bin.length > 0 && bin.length <= app.length && bin.every((b, i) => app[i] === b);
-    try {
-      if (holds((await this.#maintPackage()).bin)) return "maint";
-    } catch {
-      // No maint tool available: not matched.
-    }
-    try {
-      if (this.#tools.wipe !== undefined) {
-        const img = await this.#tools.wipe(this.board.name);
-        if (
-          VerifiedImage.is(img) &&
-          img.entry.kind === "wipe-dfu" &&
-          img.entry.board === this.board.name
-        ) {
-          const z = readDfuZip(img.bytes);
-          if (z.kind === "application" && holds(z.bin)) return "wipe";
-        }
-      }
-    } catch {
-      // No wipe tool available: not matched.
-    }
-    return null;
   }
 
   async #maintPackage(): Promise<DfuPackage & { sdReq: number[] }> {
@@ -1093,10 +1165,14 @@ export class Nrf52 implements DeviceDriver {
     return pkg;
   }
 
-  /** The drive's bond window no longer shows the device once data was written or wiped. */
-  #forgetDriveBond(): void {
-    this.#driveBond?.fill(0);
-    this.#driveBond = null;
+  /** The board's data files (all but the app). */
+  #dataFiles(): BackupFileName[] {
+    return this.board.backupFiles.map((f) => f.name).filter((n) => n !== "app.bin");
+  }
+
+  #leaveUnfinished(files: readonly BackupFileName[]): void {
+    for (const f of files) this.#unfinished.add(f);
+    this.#unfinishedOn = (this.#deviceId ?? this.#expectId)?.toUpperCase() ?? null;
   }
 
   // ---- maint session -----------------------------------------------------------------------
@@ -1110,7 +1186,7 @@ export class Nrf52 implements DeviceDriver {
     this.#maintPort ??= await this.#getPort(
       this.#usb.maint,
       ctx,
-      `Choose the maintenance tool's port in the list, then press Connect. The ${boardLabel(this.board.name)} now runs the backup tool in place of its app. Unplug other nodes of the same kind first: the browser cannot tell them apart.`,
+      `Choose the maintenance tool's port in the list, then press Connect. The ${boardLabel(this.board.name)} now runs the backup tool in place of its app. ${UNPLUG_OTHERS_TEXT}`,
     );
     return this.#maintPort;
   }
@@ -1134,6 +1210,70 @@ export class Nrf52 implements DeviceDriver {
       }
     }
     return out;
+  }
+
+  /**
+   * The first talk with maint after a drive was read: the node on the port must hold the data that
+   * the drive showed. Otherwise the drive was another node's, and so are the app read from it and
+   * what was judged by it: none of that is used any more, and no app goes to this node.
+   */
+  async #checkDrive(
+    c: MaintClient,
+    regions: ReadonlyMap<BackupFileName, MaintRegion>,
+    ctx: RunCtx,
+  ): Promise<void> {
+    const print = this.#print;
+    if (print === null) return;
+    for (const [name, part] of print) {
+      const region = regions.get(name);
+      if (region === undefined) continue;
+      if ((await c.sha(region, 0, part.len)) === part.sha256) continue;
+      this.#disownDrive();
+      throw this.#err(OTHER_NODES_DRIVE, OTHER_NODES_DRIVE_TEXT);
+    }
+    this.#print = null;
+    // Erased data is the same on any node without data in reach of the drive: that proves nothing.
+    const proves = showsData(print);
+    if (proves) this.#driveUntied = false;
+    // The node decides: a complete app was put on it since, by another tab or another tool.
+    if (proves && this.#identity?.app?.proven === true) this.#unfinished.clear();
+    if (!print.has("lfs.bin")) {
+      ctx.log(
+        print.size === 0 ? "warn" : "info",
+        `The bootloader drive's CURRENT.UF2 does not reach the node's identity and contacts, so ${print.size === 0 ? "the drive and the port could not be cross-checked: they may be two nodes" : "only the Bluetooth pairings were cross-checked between the drive and the port"}.`,
+      );
+    }
+  }
+
+  /**
+   * Before the app read from the drive goes back: the comparison that a run which ended early left
+   * out, while maint still runs. What stands in its way is only logged, for `#dfu` then asks.
+   */
+  async #compareNow(ctx: RunCtx): Promise<void> {
+    if (this.#print === null || this.#mode !== "maint" || !this.#appRestorable) return;
+    try {
+      await this.#session(ctx, () => Promise.resolve());
+    } catch (e) {
+      this.#checkAbort(ctx);
+      ctx.log("warn", messageOf(e));
+    }
+  }
+
+  /** The drive read last is not of the node on the port: forget all that came from it. */
+  #disownDrive(): void {
+    this.#print = null;
+    this.#driveUntied = true;
+    this.#app?.fill(0);
+    this.#app = null;
+    this.#appRestorable = false;
+    this.#appRan = false;
+    this.#appPkg?.bin.fill(0);
+    this.#appPkg = null;
+    this.#identity = null;
+    this.#bootInfo = null;
+    this.#bootInfoText = null;
+    this.#deviceId = null;
+    this.#expectId = null;
   }
 
   /** Open maint, check INFO (device id included once known), and run `fn`. */
@@ -1169,6 +1309,8 @@ export class Nrf52 implements DeviceDriver {
           } finally {
             payload.fill(0);
           }
+          const regions = this.#regions(checked);
+          await this.#checkDrive(c, regions, ctx);
           // The device must be the one identified (or the one the caller expects), whatever port
           // or double-tap brought maint back. A different chip is refused before anything else.
           const want = this.#deviceId ?? this.#expectId;
@@ -1180,7 +1322,6 @@ export class Nrf52 implements DeviceDriver {
               `maint reports device ${checked.deviceId}, but ${want} was expected: a different board answered.`,
             );
           }
-          const regions = this.#regions(checked);
           if (this.#deviceId === null) {
             ctx.log(
               "info",
@@ -1188,6 +1329,13 @@ export class Nrf52 implements DeviceDriver {
             );
           }
           this.#deviceId = checked.deviceId;
+          // Another node than the one a run left unfinished.
+          if (
+            this.#unfinishedOn !== null &&
+            this.#unfinishedOn !== checked.deviceId.toUpperCase()
+          ) {
+            this.#unfinished.clear();
+          }
           return await fn(c, checked, regions);
         } finally {
           c.dispose();
@@ -1241,13 +1389,23 @@ export class Nrf52 implements DeviceDriver {
    */
   async identify(ctx: RunCtx): Promise<Identity> {
     this.#checkAbort(ctx);
+    // A new run: the answer given in the last one says nothing of what is attached now.
+    this.#rightNode = null;
     if (this.#identity !== null && this.#mode === "maint" && this.#deviceId !== null) {
       try {
         await this.#session(ctx, () => Promise.resolve());
       } catch (e) {
         throw this.#restate(e, "IDENTIFY_FAILED", "Identify");
       }
-      return this.#identityNow();
+      // The tool holds the app area now, whatever was there when the drive was read. With no app to
+      // put back, the node has none.
+      const id = this.#identityNow();
+      const gone = this.#appPkg === null && (this.#app === null || !this.#appRestorable);
+      return {
+        ...id,
+        ...(gone ? { firmware: "maint" } : {}),
+        app: { proven: false, why: "maint" },
+      };
     }
     try {
       const seen = await this.#reachBootloaderForIdentify(ctx);
@@ -1256,14 +1414,14 @@ export class Nrf52 implements DeviceDriver {
       const drive = await this.#orWaiting(
         ctx,
         ctx.ui.pickDrive({
-          purpose: `Open the drive that appeared on your computer (${driveText(name)}). The flasher only reads its two files, to confirm the board.\n\nNo drive? ${doublePressText(name)}, then choose it.`,
+          purpose: `Open the drive that appeared on your computer (${driveText(name)}). The flasher only reads its two files, to confirm the board.\n\n${UNPLUG_OTHERS_TEXT}\n\nNo drive? ${doublePressText(name)}, then choose it.`,
         }),
       );
       this.#checkAbort(ctx);
       let info: BootInfo;
       let known: "match" | "unknown";
       let app: Uint8Array;
-      let bond: Uint8Array | null = null;
+      let print: DrivePrint;
       try {
         info = this.#em_(
           () => this.#em.parseBootInfo(drive.infoUf2),
@@ -1280,26 +1438,43 @@ export class Nrf52 implements DeviceDriver {
           "E_UF2",
           "CURRENT.UF2",
         );
-        if (this.board.backupFiles.some((f) => f.name === "bond.bin")) {
-          try {
-            bond = this.#em.bondFromCurrentUf2(this.board.name, drive.currentUf2);
-          } catch (e) {
-            // E_UF2: the drive's CURRENT.UF2 does not cover the bond store (the backup warns).
-            if (emCode(e) !== "E_UF2") throw e;
-          }
-        }
+        print = await drivePrint(
+          drive.currentUf2,
+          this.board.backupFiles.filter((f) => f.space === "flash" && f.name !== "app.bin"),
+        );
       } finally {
         drive.currentUf2.fill(0);
       }
-      let kind = this.#em_(() => this.#em.classifyApp(this.board.name, app), "E_APP", "app.bin");
-      // em-web's classifier has no tool images to compare with: a maint or wipe tool in the app
-      // area comes out "foreign". Compare with the verified tool packages here.
-      if (kind === "foreign") kind = (await this.toolInApp(app)) ?? kind;
-
       const usbText = seen ? `${hex4(seen.vid)}:${hex4(seen.pid)}` : null;
       const wasMaint =
         seen !== null &&
         this.#usb.maint.some((f) => f.usbVendorId === seen.vid && f.usbProductId === seen.pid);
+
+      // The same board shows the same drive unless this driver changed its app area.
+      const before = this.#app;
+      const sameDrive =
+        before !== null &&
+        !this.#appAreaChanged &&
+        this.#bootInfoText === drive.infoUf2 &&
+        sameBytes(before, app);
+      // These very bytes were running here: just now, or before this driver left the board in its
+      // bootloader. With a second node attached the port may be another one's since.
+      this.#appRan =
+        (seen !== null && !wasMaint && (await this.#onlyNode(seen.port))) ||
+        (sameDrive && this.#appRan && !(await this.#otherNodes()));
+      let verdict: AppVerdict = wasMaint
+        ? { proven: false, why: "maint" }
+        : judgeApp(app, this.board.app.addr, this.#appRan);
+      // Erased data is the same on every blank node, so it can't tie this drive to the port.
+      if (
+        verdict.proven &&
+        print.size > 0 &&
+        !showsData(print) &&
+        (await this.#otherBootloaders(this.#bootPort)).length > 0
+      ) {
+        verdict = { proven: false, why: "not-seen-running", name: verdict.name };
+      }
+      const kind = verdict.proven ? null : verdict.why;
       const wasEmbermesh =
         seen !== null &&
         seen.vid === EMBERMESH_VID &&
@@ -1326,14 +1501,8 @@ export class Nrf52 implements DeviceDriver {
         firmware = "unknown";
         appFact = "Present, not identified (the board was already in its bootloader)";
       }
+      if (kind === "cut-off") appFact = "Only half written (an earlier run did not finish)";
 
-      // The same board shows the same drive unless this driver changed its app area.
-      const before = this.#app;
-      const sameDrive =
-        before !== null &&
-        !this.#appAreaChanged &&
-        this.#bootInfoText === drive.infoUf2 &&
-        sameBytes(before, app);
       if (before !== null && !this.#appAreaChanged && !sameDrive) {
         ctx.log(
           "warn",
@@ -1352,11 +1521,15 @@ export class Nrf52 implements DeviceDriver {
       this.#expectId = null;
       this.#app?.fill(0);
       this.#app = app;
-      this.#driveBond?.fill(0);
-      this.#driveBond = bond;
+      this.#print = print;
+      this.#driveUntied = !this.#appRan;
       // A DFU this driver cut short left a half-written app on the drive: never put that back.
       this.#appRestorable =
-        !this.#broken && firmware !== "blank" && firmware !== "maint" && firmware !== "wipe";
+        !this.#broken &&
+        firmware !== "blank" &&
+        firmware !== "maint" &&
+        firmware !== "wipe" &&
+        kind !== "cut-off";
       this.#appPkg?.bin.fill(0);
       this.#appPkg = null;
       this.#appAreaChanged = false;
@@ -1401,6 +1574,7 @@ export class Nrf52 implements DeviceDriver {
         deviceId: this.#deviceId,
         firmware,
         facts,
+        app: verdict,
         source: `web flasher; bootloader=${info.version}; board-id=${info.boardId}; model=${info.model}`,
         ...(known === "unknown" ? { unknownBootloader: info.boardId } : {}),
       };
@@ -1427,7 +1601,7 @@ export class Nrf52 implements DeviceDriver {
       const port =
         granted ??
         (await ctx.ui.pickPort({
-          purpose: `Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. ${this.#otherFirmwareText()}\n\n${this.#waitText()}`,
+          purpose: `Choose the ${boardLabel(this.board.name)}'s serial port in the browser's list, then press Connect. ${UNPLUG_OTHERS_TEXT} Connecting reads which port it is and asks the firmware for its version: the board is not restarted and nothing is written. ${this.#otherFirmwareText()}\n\n${this.#waitText()}`,
           filters: [...this.#usb.app, ...this.#usb.maint, ...this.#usb.bootloader],
         }));
       this.#checkAbort(ctx);
@@ -1510,6 +1684,33 @@ export class Nrf52 implements DeviceDriver {
       return null;
     }
     return this.#appToBootloader(ctx);
+  }
+
+  /**
+   * Whether the node whose app ran on `was` is the only one the drive just read can belong to, as
+   * far as the browser shows: its port went away with the restart, the bootloader's port does not
+   * name another device, and no other node of this kind was or is attached.
+   */
+  async #onlyNode(was: SerialPort): Promise<boolean> {
+    const now = await this.#serial().getPorts();
+    if (now.includes(was)) return false;
+    const boot = this.#bootPort;
+    const ran = serialNumberOf(was)?.toUpperCase();
+    const here = boot === null ? undefined : serialNumberOf(boot)?.toUpperCase();
+    if (ran !== undefined && here !== undefined && ran !== here) return false;
+    return !this.#others.some((p) => p !== boot && this.#isKin(p)) && !(await this.#otherNodes());
+  }
+
+  /** Whether a port may be a node of this kind, whatever it runs. */
+  #isKin(p: SerialPort): boolean {
+    const { app, maint, bootloader } = this.#usb;
+    return matchesFilters(p, [...app, ...maint, ...bootloader]);
+  }
+
+  /** Whether another node of this kind is attached, as far as the browser shows. */
+  async #otherNodes(): Promise<boolean> {
+    const now = await this.#serial().getPorts();
+    return now.some((p) => p !== this.#bootPort && this.#isKin(p));
   }
 
   /** What the last identify (and maint since) said, or null before the first identify. */
@@ -1603,6 +1804,11 @@ export class Nrf52 implements DeviceDriver {
     });
     if (items.length === 0) return;
     await this.#sync(items, "Writing", ctx, o.skipPreRead === true);
+    if (o.settled === true) {
+      this.#unfinished.clear();
+      // The data is the file's now, so no app can make it look like more than it is.
+      this.#driveUntied = false;
+    }
   }
 
   async eraseData(files: BackupFileName[], ctx: RunCtx): Promise<void> {
@@ -1621,8 +1827,7 @@ export class Nrf52 implements DeviceDriver {
     ctx: RunCtx,
     erased = false,
   ): Promise<void> {
-    this.#wroteData = false;
-    this.#forgetDriveBond();
+    const files = items.map((x) => x.f.name);
     try {
       await this.#writableSession(ctx, async (c, regions) => {
         for (const { f, data } of items) {
@@ -1651,7 +1856,7 @@ export class Nrf52 implements DeviceDriver {
               {
                 between: () => {
                   between();
-                  this.#wroteData = true; // a WRITE_SECTOR follows
+                  this.#leaveUnfinished(files); // a WRITE_SECTOR follows
                 },
                 wrote: (n) => {
                   ctx.progress({ step, done: n, total: sectors });
@@ -1669,6 +1874,7 @@ export class Nrf52 implements DeviceDriver {
           }
         }
       });
+      for (const f of files) this.#unfinished.delete(f);
     } catch (e) {
       throw this.#restate(e, "WRITE_FAILED", verb);
     }
@@ -1696,7 +1902,7 @@ export class Nrf52 implements DeviceDriver {
     }
   }
 
-  async install(img: InstallImage, ctx: RunCtx): Promise<void> {
+  async install(img: InstallImage, ctx: RunCtx, o: InstallOptions = {}): Promise<void> {
     if (img.kind !== "nrf-dfu") {
       throw this.#err("BAD_IMAGE", `An nRF52840 cannot install a ${img.kind} image.`);
     }
@@ -1716,7 +1922,7 @@ export class Nrf52 implements DeviceDriver {
       }
     }
     try {
-      await this.#dfu({ bin: img.bin, dat: img.dat }, img.label, ctx);
+      await this.#dfu({ bin: img.bin, dat: img.dat }, img.label, ctx, o);
     } catch (e) {
       throw this.#restate(e, "INSTALL_FAILED", "Install");
     }
@@ -1760,31 +1966,40 @@ export class Nrf52 implements DeviceDriver {
         this.#leftUnwritten = true;
         return;
       }
-      const pkg = await this.#appToRestore();
+      await this.#compareNow(ctx);
+      this.#giveUpPrint();
+      const pkg = this.dataUnfinished ? null : await this.#appToRestore();
       if (pkg === null) {
         this.#noAppLeft = this.#mode === "maint" ? "maint" : "bootloader";
+        const where = this.#mode === "maint" ? "in the maint tool" : "in its bootloader";
         ctx.log(
           "warn",
-          `There is no app to put back, so the board stays ${this.#mode === "maint" ? "in the maint tool" : "in its bootloader"}. Install firmware to finish.`,
+          this.dataUnfinished
+            ? `The data on the node is only partly written or erased. With an app the node would look complete, so none was put back. The node stays ${where}. To finish a bootloader update, choose "Finish bootloader update" on the Bootloader tab. After anything else, run the same action again, or use Restore with your backup file. ${REPAIRED_TEXT}`
+            : `There is no app to put back, so the board stays ${where}. Install firmware to finish.`,
         );
         return;
       }
       ctx.log("info", "Putting the app back.");
-      await this.#dfu(pkg, "app", ctx);
+      await this.#dfu(pkg, "app", ctx, { byDrive: true }, true);
     } catch (e) {
+      if (e instanceof DeviceError && e.code === "DEVICE_UNVERIFIED")
+        this.#noAppLeft = "bootloader";
       throw this.#restate(e, "RESET_FAILED", "Reset");
     }
   }
 
   close(): Promise<void> {
     this.#appEnd = 0;
+    this.#unfinished.clear();
     this.#deviceId = null;
     this.#expectId = null;
     this.#identity = null;
     this.#app?.fill(0);
     this.#app = null;
-    this.#driveBond?.fill(0);
-    this.#driveBond = null;
+    this.#print = null;
+    this.#driveUntied = false;
+    this.#rightNode = null;
     this.#appPkg?.bin.fill(0);
     this.#appPkg = null;
     this.#bootPort = null;

@@ -1,15 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  backupForFinish,
+  clearForFinish,
   JOURNAL_KEY,
-  PARTIAL_KEY,
-  completeBackup,
-  hasPartialData,
   journalClear,
   journalRead,
   journalWrite,
   makeBackup,
   newSession,
-  setPartialData,
   sha256Hex,
 } from "../../src/ops/session";
 import type { SessionBackup } from "../../src/ops/types";
@@ -59,15 +57,18 @@ describe("session", () => {
     expect(a.files.get("lfs.bin")).toEqual(new Uint8Array([1]));
   });
 
-  it("a partial backup replaces no complete one, and is never the complete backup", () => {
+  it("an unverified backup, or one of a wiped node, replaces no good one", () => {
     const s = newSession();
     const whole = makeBackup("b", "a1", new Map([["lfs.bin", new Uint8Array([1])]]));
     whole.savedSha256 = "f".repeat(64);
-    const partial = (): SessionBackup => ({ ...makeBackup("b", "a1", new Map()), partial: true });
+    const unverified = (): SessionBackup => ({
+      ...makeBackup("b", "a1", new Map()),
+      unverified: "maint",
+    });
     s.add(whole);
-    const older = partial();
+    const older = unverified();
     s.add(older);
-    const newer = partial();
+    const newer = unverified();
     s.add(newer);
     // Not saved, so it may be the only copy of what was there.
     expect(s.backups).toEqual([whole, older, newer]);
@@ -76,28 +77,26 @@ describe("session", () => {
     s.add(wiped);
     expect(s.backups).toEqual([whole, newer, wiped]);
     expect(whole.files.get("lfs.bin")).toEqual(new Uint8Array([1]));
-    expect(completeBackup(s, "b", "A1")).toBe(whole);
-    expect(completeBackup(s, "b", "A2")).toBeNull();
     const whole2 = makeBackup("b", "a1", new Map());
     s.add(whole2);
     expect(s.backups).toEqual([newer, wiped, whole2]);
   });
 
-  it("notes nodes whose data is not whole; bad storage reads as none", () => {
-    const st = new MemStorage();
-    setPartialData("a1", true, st);
-    setPartialData("A1", true, st);
-    setPartialData("B2", true, st);
-    expect(hasPartialData("A1", st)).toBe(true);
-    setPartialData("A1", false, st);
-    expect(hasPartialData("a1", st)).toBe(false);
-    expect(hasPartialData("b2", st)).toBe(true);
-    setPartialData("B2", false, st);
-    expect(st.getItem(PARTIAL_KEY)).toBeNull();
-    for (const bad of ["{", "null", "5", '{"A1":1}']) {
-      st.setItem(PARTIAL_KEY, bad);
-      expect(hasPartialData("A1", st)).toBe(false);
-    }
+  it("finds the backup of a stopped update by its node, until that update is over", () => {
+    const s = newSession();
+    const plain = makeBackup("b", "a1", new Map());
+    const mine: SessionBackup = { ...makeBackup("b", "a1", new Map()), forFinish: true };
+    const other: SessionBackup = { ...makeBackup("b", "c3", new Map()), forFinish: true };
+    for (const b of [mine, plain, other]) s.add(b);
+    expect(backupForFinish(s, "b", "A1")).toBe(mine);
+    expect(backupForFinish(s, "b", "B2")).toBeNull();
+    expect(backupForFinish(s, "x", "A1")).toBeNull();
+    clearForFinish(s, "b", "A1");
+    expect(backupForFinish(s, "b", "A1")).toBeNull();
+    expect(backupForFinish(s, "b", "C3")).toBe(other);
+    // The node is not known: every one of the board.
+    clearForFinish(s, "b", null);
+    expect(backupForFinish(s, "b", "C3")).toBeNull();
   });
 
   it("clear zeroes buffers and empties", () => {

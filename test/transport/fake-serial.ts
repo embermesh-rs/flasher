@@ -130,6 +130,7 @@ export function makeCtx(
       pickDrive: () => Promise.reject(new Error("unused")),
       instruct: () => Promise.reject(new Error("unused")),
       confirm: () => Promise.reject(new Error("unused")),
+      chooseData: () => Promise.reject(new Error("unused")),
     },
   };
 }

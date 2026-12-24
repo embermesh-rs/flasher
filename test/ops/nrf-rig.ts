@@ -2,8 +2,8 @@
 // use), the real Nrf52 driver, the real em-web, and signed release images. On top of the fake
 // board this adds what the tool images do when they run: the OTAFIX updater rewrites the
 // bootloader (INFO_UF2.TXT shows the new version) and drops to it; the wipe tool erases the data
-// regions and drops to the bootloader. The drive's CURRENT.UF2 covers [app base, 0xED000) like
-// the Adafruit bootloader's, so the bond store is in it.
+// regions and drops to the bootloader. The drive's CURRENT.UF2 is as measured: it holds all of the
+// bond store and the first 22 of the 32 sectors of /lfs.
 import type { VerifiedImage } from "../../src/catalog/manifest";
 import type { GdfuBootloader, OtafixBootloader } from "../../src/catalog/types";
 import { Nrf52, type Nrf52Options } from "../../src/drivers/nrf52/driver";
@@ -13,14 +13,20 @@ import { newSession, type MemorySession } from "../../src/ops/session";
 import type { BoardInfo } from "../../src/wasm/types";
 import * as em from "../../vendor/em-web/em_web.js";
 import { FakeBoard, currentUf2, dfuZip, type BoardOptions } from "../drivers/nrf52/fake-nrf";
+import { APP_TEXT, emImage } from "../drivers/nrf52/images";
 import { asSerial } from "../transport/fake-serial";
 import { PASS } from "./setup";
 import { verified } from "./verified";
 
 export const RAK = "rak3401-1w";
 const RAK_BOOT = { bootVid: 0x239a, bootPid: 0x00b3 };
-/** Where the Adafruit bootloader's CURRENT.UF2 ends (its user flash end). */
-const DRIVE_END = 0xed000;
+/**
+ * What CURRENT.UF2 covers, from the SoftDevice on, and the family id in it, which differs between
+ * boards: measured on T-Echo, Heltec T1 and RAK3401 with OTAFIX 0.9.2.
+ */
+const DRIVE_START = 0x1000;
+const DRIVE_END = 0xea000;
+const DRIVE_FAMILY = 0x239a0029;
 
 export function infoText(
   version: string,
@@ -56,8 +62,11 @@ function pattern(n: number, seed: number): Uint8Array {
   return Uint8Array.from({ length: n }, (_, i) => (i * seed + 11) & 0xff);
 }
 
+/** What lies below the app, as far as the drive shows it. */
+const SOFTDEVICE = pattern(0x2_6000, 53);
+
 export function startsWith(area: Uint8Array, img: Uint8Array): boolean {
-  return img.every((b, i) => area[i] === b);
+  return Buffer.compare(img, area.subarray(0, img.length)) === 0;
 }
 
 export const OPTS = (b: FakeBoard): Nrf52Options => ({
@@ -102,8 +111,8 @@ export interface RigOptions {
 export class NrfRig {
   readonly fb: FakeBoard;
   readonly session: MemorySession = newSession();
-  readonly appBin = pattern(40_000, 7);
-  readonly wipeBin = pattern(12_000, 29);
+  readonly appBin: Uint8Array;
+  readonly wipeBin: Uint8Array;
   readonly updaterBin = pattern(16_000, 41);
   /** What the user typed or answered, per confirm. */
   readonly confirms: { title: string; typed?: string }[] = [];
@@ -121,6 +130,8 @@ export class NrfRig {
   wipeErases = true;
   /** CURRENT.UF2 covers the bond store (false: only the app area, like a short drive). */
   fullDrive = true;
+  /** Where CURRENT.UF2 ends, with `fullDrive`. */
+  driveEnd = DRIVE_END;
   /** Flip a byte of the bond store as CURRENT.UF2 shows it. */
   tamperBond = false;
   /**
@@ -148,6 +159,8 @@ export class NrfRig {
     const b = info ?? em.boards().find((x) => x.name === RAK);
     if (b === undefined) throw new Error("no board");
     this.fb = new FakeBoard(b, { ...RAK_BOOT, ...o.board });
+    this.appBin = emImage(b.app.addr, 40_000, 7, APP_TEXT);
+    this.wipeBin = emImage(b.app.addr, 12_000, 29);
     this.#model = o.model ?? "RAK4631";
     this.gdfu = o.gdfu === true;
     const sd = this.gdfu ? SD : undefined;
@@ -197,20 +210,24 @@ export class NrfRig {
         // A double reset: OTAFIX asks for UF2 mode, so the drive and the port come back.
         this.inBle = false;
         fb.doubleTap();
-      }
+      } else if (fb.now === "serial") fb.doubleTap(); // An Arduino-core app's touch: no drive yet.
       return Promise.resolve();
     };
     fb.ui.pickDrive = () => {
       fb.drives++;
       if (fb.now !== "boot") return Promise.reject(new Error("no drive"));
-      const base = fb.board.app.addr;
-      const flat = new Uint8Array((this.fullDrive ? DRIVE_END : base + fb.appArea.length) - base);
+      const base = DRIVE_START;
+      const app = fb.board.app.addr;
+      const flat = new Uint8Array(
+        (this.fullDrive ? this.driveEnd : app + fb.appArea.length) - base,
+      );
       flat.fill(0xff);
-      flat.set(fb.appArea, 0);
+      flat.set(SOFTDEVICE.subarray(0, app - base), 0);
+      flat.set(fb.appArea, app - base);
       if (this.fullDrive) {
         for (const [code, r] of fb.regions) {
-          if (code === 3) continue;
           const at = (fb.regionBase.get(code) ?? 0) - base;
+          if (code === 3 || at >= flat.length) continue;
           flat.set(r.subarray(0, Math.min(r.length, flat.length - at)), at);
         }
         const bond = fb.board.backupFiles.find((f) => f.name === "bond.bin");
@@ -219,7 +236,8 @@ export class NrfRig {
           flat[at] = (flat[at] ?? 0) ^ 0xff;
         }
       }
-      return Promise.resolve({ infoUf2: fb.infoText, currentUf2: currentUf2(flat, base) });
+      const uf2 = currentUf2(flat, base, DRIVE_FAMILY);
+      return Promise.resolve({ infoUf2: fb.infoText, currentUf2: uf2 });
     };
     fb.ui.confirm = (r) => {
       this.bodies.push(r.body);
@@ -278,7 +296,7 @@ export class NrfRig {
     return new Nrf52(
       this.fb.board,
       em,
-      { maint: () => Promise.resolve(maint), wipe: () => Promise.resolve(this.images.wipe) },
+      { maint: () => Promise.resolve(maint) },
       { ...OPTS(this.fb), ...o },
     );
   }

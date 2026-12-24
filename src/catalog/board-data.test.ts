@@ -108,7 +108,7 @@ describe("a board only em-web knows", () => {
   it("has a driver that takes it", () => {
     setBoardData([NRF_BOARD, ESP_BOARD]);
     const none = () => Promise.reject(new Error("no tool"));
-    expect(new Nrf52(NRF_BOARD, em, { maint: none, wipe: none }).board.name).toBe(ZED);
+    expect(new Nrf52(NRF_BOARD, em, { maint: none }).board.name).toBe(ZED);
     const esp = { boards: () => [ESP_BOARD], espTableKind: standInTableKind([ESP_BOARD]) };
     expect(new Esp32s3(ESP_BOARD, { ...esp, espChecks: standInChecks }).board.name).toBe(ESP);
   });

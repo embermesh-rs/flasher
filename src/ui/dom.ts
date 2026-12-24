@@ -128,3 +128,17 @@ export function fold(
   details.open = seen.get(key) ?? open;
   return details;
 }
+
+/**
+ * A passphrase field: type="text" masked by CSS (class "secret"), because Chrome's password
+ * manager offers to save anything of type="password" and autocomplete="off" does not stop it.
+ */
+export function secretAttrs(): Record<string, string> {
+  return {
+    type: "text",
+    class: "secret",
+    autocomplete: "off",
+    autocapitalize: "off",
+    spellcheck: "false",
+  };
+}

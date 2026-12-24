@@ -3,6 +3,7 @@
 import type { BootKind } from "../catalog/types";
 import { buildBackup, type ArchiveCodec } from "../backup/archive";
 import { DeviceError, type DeviceDriver, type Identity, type RunCtx } from "../drivers/types";
+import { noProofText, type AppVerdict } from "../drivers/nrf52/app-proof";
 import { doublePressText } from "../drivers/nrf52/hints";
 import { unknownBootloaderText } from "../drivers/nrf52/shared-bootloader";
 import { messageOf } from "../drivers/util";
@@ -14,7 +15,7 @@ import {
   journalRead,
   journalWrite,
   type JournalEntry,
-  hasPartialData,
+  clearForFinish,
   makeBackup,
   replacedBy,
   sha256Hex,
@@ -36,7 +37,6 @@ export type OpErrorCode =
   | "E_BAD_BACKUP"
   | "E_BAD_REQUEST"
   | "E_UNSTABLE_READ"
-  | "E_BOND_MISMATCH"
   | "E_BOOTLOADER"
   | "E_NOT_BLANK"
   | "E_PLAN_OVERWRITES_DATA"
@@ -53,9 +53,7 @@ export type OpErrorCode =
   /** ESP32-S3: the board check has nothing to judge, though em-web can judge it. */
   | "E_ESP_UNCHECKED"
   /** The bootloader update stopped at the user's request with the new bootloader in place. */
-  | "E_OTAFIX_PAUSED"
-  /** A stopped run left only a part of the data, and nothing holds all of it. */
-  | "E_PARTIAL_DATA";
+  | "E_OTAFIX_PAUSED";
 
 /** A refusal made by an operation itself, before or between device writes. */
 export class OpError extends Error {
@@ -101,12 +99,10 @@ export interface NrfDriver extends DeviceDriver {
   readonly mode?: "unknown" | "app" | "bootloader" | "maint";
   /** What the last identify said (with the device id once maint ran), or null before one. */
   readonly identity: Identity | null;
-  /** The bond store as CURRENT.UF2 showed it at identify (a copy), or null. */
-  readonly bondFromDrive: Uint8Array | null;
   /** INFO_UF2.TXT as parsed at identify. */
   readonly bootInfo: BootInfo | null;
-  /** Whether the last writeData/eraseData got as far as writing a sector. */
-  readonly wroteData: boolean;
+  /** Whether a run left the node's data half written or half erased: the driver sends no app then. */
+  readonly dataUnfinished: boolean;
   /** INFO_UF2.TXT as text, as read at identify. */
   readonly bootInfoText: string | null;
   /** The device the next maint INFO must report (a different chip is refused there). */
@@ -122,8 +118,6 @@ export interface NrfDriver extends DeviceDriver {
    * the port chooser. False when none came (or the chooser was closed).
    */
   waitBootloader(ctx: RunCtx, o: { pick: boolean; purpose?: string }): Promise<boolean>;
-  /** Which of the release's tools an app area holds; null for an app (or a tool not at hand). */
-  toolInApp(app: Uint8Array): Promise<"maint" | "wipe" | null>;
 }
 
 /** The nRF54L15 driver (src/drivers/nrf54/driver.ts): identify gives the FICR id, null when locked. */
@@ -135,10 +129,9 @@ export function isNrf(d: DeviceDriver): d is NrfDriver {
   return (
     d.board.chip === "nRF52840" &&
     "deviceId" in d &&
-    "bondFromDrive" in d &&
     "bootInfo" in d &&
     "bootInfoText" in d &&
-    "wroteData" in d &&
+    "dataUnfinished" in d &&
     "expectDevice" in d &&
     typeof d.expectDevice === "function" &&
     "learnDeviceId" in d &&
@@ -148,19 +141,32 @@ export function isNrf(d: DeviceDriver): d is NrfDriver {
     "regionSha256" in d &&
     typeof d.regionSha256 === "function" &&
     "waitBootloader" in d &&
-    typeof d.waitBootloader === "function" &&
-    "toolInApp" in d &&
-    typeof d.toolInApp === "function"
+    typeof d.waitBootloader === "function"
   );
 }
 
-/** nRF52: the node has no app of its own. Its app area is erased, or holds one of the tools. */
-export function hasNoApp(id: Pick<Identity, "firmware">): boolean {
-  return id.firmware === "blank" || holdsTool(id);
+/**
+ * nRF52840: why this node's data is unproven, or null when it is proven. The answer is identify's
+ * (nrf52/app-proof.ts `judgeApp`): only a complete app that the page can name is proof. Null for
+ * the other chips, whose drivers cannot tell.
+ */
+export function unproven(
+  d: DeviceDriver,
+  id: Identity,
+): Extract<AppVerdict, { proven: false }> | null {
+  if (!isNrf(d)) return null;
+  const v = id.app ?? { proven: false, why: "unknown" };
+  return v.proven ? null : v;
 }
 
-function holdsTool(id: Pick<Identity, "firmware">): boolean {
-  return id.firmware === "maint" || id.firmware === "wipe";
+/** nRF52: the node has no app of its own: its app area is erased, or holds a tool or half an app. */
+export function hasNoApp(id: Pick<Identity, "firmware" | "app">): boolean {
+  return id.firmware === "blank" || holdsNoWholeApp(id);
+}
+
+function holdsNoWholeApp(id: Pick<Identity, "firmware" | "app">): boolean {
+  if (id.firmware === "maint" || id.firmware === "wipe") return true;
+  return id.app?.proven === false && id.app.why === "cut-off";
 }
 
 /** The device id: what identify said, else (nRF52) what maint reported since. */
@@ -267,7 +273,7 @@ export async function sessionBackupFor(
   const now = (await d.read(["app.bin"], ctx)).get("app.bin");
   if (now === undefined) return null;
   // As takeBackup keeps it.
-  if (holdsTool(id)) now.fill(0xff);
+  if (holdsNoWholeApp(id)) now.fill(0xff);
   try {
     for (let i = s.backups.length - 1; i >= 0; i--) {
       const b = s.backups[i];
@@ -301,7 +307,7 @@ export async function confirmBackupDevice(
   const refuse = (cause?: unknown): OpError =>
     new OpError(
       "E_NO_BACKUP",
-      "Back up this device first: the backups in this tab are of other nodes with the same app (their device ids differ). Nothing was written; the app was put back.",
+      `Back up this device first: the backups in this tab are of other nodes with the same app (their device ids differ). Nothing was written${(d.leftWithoutApp ?? null) === null ? "; the app was put back" : ""}.`,
       cause === undefined ? undefined : { cause },
     );
   const app = candidate.files.get("app.bin");
@@ -332,7 +338,7 @@ export async function confirmBackupDevice(
 /**
  * Put `b` in the session. Older backups of the same board and device are dropped (and zeroed)
  * only when they were saved to a file; an unsaved one may be the only copy of what the node held
- * before an earlier write, so it stays in the tab. A partial or wiped one replaces no complete one
+ * before an earlier write, so it stays in the tab. An unverified or wiped one replaces no good one
  * (session.ts `replacedBy`).
  */
 export function addBackup(s: Session, b: SessionBackup): void {
@@ -454,16 +460,17 @@ export async function takeBackup(
   try {
     const deviceId = deviceIdOf(d, id);
     if (deviceId === null) throw noId();
-    if (nrf) checkBondWindow(d, files, ctx);
     await checkEspLabel(d, files.get("full.bin"));
-    // A tool in the app area is no app: kept as erased, or a restore would install it as the app.
-    if (holdsTool(id)) files.get("app.bin")?.fill(0xff);
+    // A tool or half an app is no app: kept as erased, or a restore would install it as the app.
+    if (holdsNoWholeApp(id)) files.get("app.bin")?.fill(0xff);
     const b = makeBackup(d.board.name, deviceId, files);
-    if (hasPartialData(deviceId)) {
-      b.partial = true;
+    const why = unproven(d, id);
+    if (why === null) clearForFinish(s, b.board, b.deviceId);
+    else {
+      b.unverified = why.why;
       ctx.log(
         "warn",
-        "An earlier run stopped before all of this node's data was back, so this backup holds only a part of it. Keep the backup file you saved before that.",
+        `This backup is UNVERIFIED: it may hold only a part of the node's data. ${noProofText(why)} Keep any backup file you saved earlier.`,
       );
     }
     addBackup(s, b);
@@ -472,30 +479,6 @@ export async function takeBackup(
     for (const f of files.values()) f.fill(0);
     await leaveNrf(d, ctx);
     throw e;
-  }
-}
-
-/** nRF52: the bond store in CURRENT.UF2 must equal what maint read as bond.bin. */
-function checkBondWindow(d: NrfDriver, files: Map<BackupFileName, Uint8Array>, ctx: RunCtx): void {
-  const bond = files.get("bond.bin");
-  if (bond === undefined) return;
-  const drive = d.bondFromDrive;
-  if (drive === null) {
-    ctx.log(
-      "warn",
-      "The bootloader drive's CURRENT.UF2 does not cover the bond store, so bond.bin could not be cross-checked against it.",
-    );
-    return;
-  }
-  try {
-    if (!bytesEqual(drive, bond)) {
-      throw new OpError(
-        "E_BOND_MISMATCH",
-        "The bond store read through the maint tool differs from the one on the bootloader drive (CURRENT.UF2). The backup was not kept. Check the cable and try again.",
-      );
-    }
-  } finally {
-    drive.fill(0);
   }
 }
 
@@ -519,8 +502,9 @@ export function cleanupCtx(ctx: RunCtx): RunCtx {
 /**
  * nRF52: after a refusal, a Stop or a failure once maint may have run, put the app back so the
  * node is not left in the maint tool. Runs with a fresh context (a Stop does not stop it), and
- * only once per call site's error. Best effort: true when the app is back, false (logged) when it
- * could not be put back; the original error is what the caller reports.
+ * only once per call site's error. Best effort: true when the app is back, or the driver had none
+ * to put back or holds it back (`leftWithoutApp`); false (logged) when it could not be put back.
+ * The original error is what the caller reports.
  */
 export async function leaveNrf(d: DeviceDriver, ctx: RunCtx): Promise<boolean> {
   if (!isNrf(d)) return true;
@@ -533,6 +517,11 @@ export async function leaveNrf(d: DeviceDriver, ctx: RunCtx): Promise<boolean> {
   }
 }
 
+/** What an unverified backup's file name starts with. */
+export const UNVERIFIED_NAME = "UNVERIFIED-";
+/** What the `source` line in its board.txt starts with. */
+export const UNVERIFIED_MARK = "unverified=";
+
 /** Seal a session backup and hand it to `save`; records the saved file's hash. */
 export async function saveBackup(
   b: SessionBackup,
@@ -542,6 +531,9 @@ export async function saveBackup(
   ctx: RunCtx,
 ): Promise<void> {
   const deps = opsDeps();
+  // Never to be taken for the node's good backup later: said in its name, and inside it (first in
+  // the line, which em-backup cuts at 200 characters) for when it is renamed.
+  const from = b.unverified === undefined ? source : `${UNVERIFIED_MARK}${b.unverified}; ${source}`;
   // Whatever step was running (the reads) is over: the save dialog waits for the user, and its
   // time is not the read's.
   ctx.endStep?.();
@@ -550,7 +542,7 @@ export async function saveBackup(
     ...deps.em,
     packArchive: (board, files) =>
       deps.em.packArchive(board, {
-        "board.txt": new TextEncoder().encode(deps.em.boardText(board, source, b.deviceId)),
+        "board.txt": new TextEncoder().encode(deps.em.boardText(board, from, b.deviceId)),
         ...files,
       }),
   };
@@ -566,8 +558,7 @@ export async function saveBackup(
     deps.envelope,
   );
   try {
-    // Never to be taken for the node's backup when the files are looked through later.
-    const name = b.partial === true ? `PARTIAL-${built.name}` : built.name;
+    const name = b.unverified === undefined ? built.name : `${UNVERIFIED_NAME}${built.name}`;
     const chosen = await save(name, built.bytes);
     b.savedSha256 = await sha256Hex(built.bytes);
     ctx.log("info", `Saved ${typeof chosen === "string" ? chosen : name}, sha256 ${b.savedSha256}`);
@@ -577,7 +568,7 @@ export async function saveBackup(
 }
 
 /** What a failed run tells the person to run again, in the words of the page's tabs. */
-const RUN_AGAIN: Record<JournalOp, string> = {
+export const RUN_AGAIN: Record<JournalOp, string> = {
   flash: "Install",
   backup: "Back up",
   restore: "Restore",
@@ -590,12 +581,15 @@ const RUN_AGAIN: Record<JournalOp, string> = {
 function interruptedNrf(board: string, op: JournalOp | null): string {
   const next =
     op === "otafix"
-      ? "connect and go on with the bootloader update on the Bootloader tab"
+      ? 'connect and choose "Finish bootloader update" on the Bootloader tab. If the tab does not offer it, the new bootloader is not on yet: start the update again'
       : op === "restore"
         ? "run Restore again with your backup file"
         : "use Install to put firmware on it, or Restore with your backup file";
   return `The write was interrupted, so the device may not start. ${doublePressText(board)} so its USB drive appears, then ${next}.`;
 }
+
+const FINISH_UPDATE =
+  'Connect it again and choose "Finish bootloader update" on the Bootloader tab. If the tab does not offer it, start the update again.';
 
 /**
  * What to do next for the state a device was left in. `op`: the run that left it so; null when
@@ -614,8 +608,10 @@ export function stateAdvice(
         ? interruptedNrf(board.name, op)
         : `The write was interrupted, so the device may not start. Keep it connected and ${op === null ? "try" : `run ${RUN_AGAIN[op]}`} again; if it will not respond, use Recover with your backup file.`;
     case "in-maint":
-      return "The device is in maintenance mode. Reconnect it and finish the restore, or put an app back.";
+      if (op === "otafix") return `The device is in maintenance mode. ${FINISH_UPDATE}`;
+      return "The device is in maintenance mode. Reconnect it and finish the restore, or use Install.";
     case "in-bootloader":
+      if (op === "otafix") return `The device is in its bootloader. ${FINISH_UPDATE}`;
       return "The device is in its bootloader. Reconnect it and install firmware, or restore your backup.";
   }
 }

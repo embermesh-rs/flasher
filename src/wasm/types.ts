@@ -213,10 +213,6 @@ export declare function parseBootInfo(text: string): BootInfo;
 export declare function checkBootInfo(board: string, info: BootInfo): "match" | "unknown";
 // exact app.bin size
 export declare function appFromCurrentUf2(board: string, current: Uint8Array): Uint8Array;
-export declare function classifyApp(
-  board: string,
-  app: Uint8Array,
-): "embermesh" | "maint" | "wipe" | "foreign" | "blank";
 /** The board's bond.bin (exact size) out of CURRENT.UF2; E_UF2 when the window is not covered. */
 export declare function bondFromCurrentUf2(board: string, current: Uint8Array): Uint8Array;
 

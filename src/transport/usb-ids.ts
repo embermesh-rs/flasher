@@ -101,6 +101,14 @@ export function isAdafruitApp(vid: number | undefined, pid: number | undefined):
   return vid === ADAFRUIT_VID && pid !== undefined && pid >= 0x8000;
 }
 
+/**
+ * Whether the browser's chooser lists the port of an app on Adafruit's Arduino core (such as stock
+ * MeshCore) for this board: only its vendor-only bootloader filter matches those.
+ */
+export function listsArduinoApps(usb: Pick<BoardUsb, "bootloader">): boolean {
+  return usb.bootloader.some((x) => x.usbVendorId === ADAFRUIT_VID && x.usbProductId === undefined);
+}
+
 function f(id: UsbId): SerialPortFilter {
   return { usbVendorId: id.vid, usbProductId: id.pid };
 }

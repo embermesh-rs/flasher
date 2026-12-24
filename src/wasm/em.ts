@@ -29,7 +29,6 @@ export const {
   checkBootInfo,
   appFromCurrentUf2,
   bondFromCurrentUf2,
-  classifyApp,
   otafixCheck,
   otafixAfterCheck,
   maintEncode,

@@ -4,6 +4,7 @@ import { uiGdfu } from "../catalog/boards";
 import { otafixEnabled, otafixFor } from "../catalog/policy";
 import { GDFU_BANDS, type ManifestFile } from "../catalog/types";
 import { bootKindOfVersion } from "../drivers/nrf52/hints";
+import type { AppVerdict } from "../drivers/nrf52/app-proof";
 import type { Identity } from "../drivers/types";
 import { opsDeps } from "../ops/deps";
 import { gdfuNotApplied, gdfuVerdict } from "../ops/gdfu-rules";
@@ -15,6 +16,8 @@ import type { GdfuOffer, UiBoard } from "./state";
 
 export interface BootNode {
   firmware: Identity["firmware"];
+  /** What the drive's app area holds; null when no identify has read it. */
+  app: AppVerdict | null;
   /** The drive, when an identify has read it. */
   drive: { info: BootInfo; text: string } | null;
   deviceId: string | null;
@@ -36,7 +39,7 @@ export function offerBootloader(
   node: BootNode,
   j: JournalEntry | null,
 ): void {
-  const { firmware, drive, deviceId } = node;
+  const { firmware, app, drive, deviceId } = node;
   const board = out.id;
   const rules = opsDeps().em.gdfu !== null;
   const releasePin = out.otafixPin;
@@ -81,7 +84,7 @@ export function offerBootloader(
     const v = otafixVerdict(board, text, pin);
     const current = !v.ok && v.current;
     // The new bootloader is in, but the update stopped before the app went back on.
-    const finish = otafixFinishOnDrive(j, board, firmware, current, offersUpdate, deviceId);
+    const finish = otafixFinishOnDrive(j, board, app, current, offersUpdate, deviceId);
     if (offersUpdate || finish) {
       out.otafixImage = entry.path;
       out.otafixPin = pin;
@@ -107,7 +110,7 @@ export function offerBootloader(
     p.offer = offerOf(board, text, p.pin);
     current ||= gdfuNotApplied(text, p.pin) === null;
   }
-  g.finish = otafixFinishOnDrive(j, board, firmware, current, true, deviceId, "gdfu");
+  g.finish = otafixFinishOnDrive(j, board, app, current, true, deviceId, "gdfu");
   if (g.finish && stoppedKind === "gdfu") out.lockedBoot = "gdfu";
   out.gdfu = g;
 }

@@ -2,9 +2,10 @@
 // rules are faked (test/ops/fake-gdfu.ts) and everything else is real. With an em-web that has the
 // rules (EM_WEB_DIR), the fake is held to them and the runs go through them too.
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useFastClock } from "../fast-clock";
 import { argon2idRaw } from "../../src/backup/kdf-core";
 import { GDFU_RISK_TEXT, noAppText } from "../../src/drivers/nrf52/hints";
-import { DeviceError } from "../../src/drivers/types";
+import { DeviceError, type DataChoice } from "../../src/drivers/types";
 import { OpError } from "../../src/ops/common";
 import { setOpsDeps } from "../../src/ops/deps";
 import {
@@ -23,6 +24,11 @@ import { PASS, journal, useOps } from "./setup";
 vi.mock("../../src/config/keys", async () => (await import("./keys-mock")).mock);
 
 useOps();
+useFastClock();
+
+/** The node was left without an app, so each retry asks which data to use: go on. */
+const HAND: DataChoice = { from: "hand" };
+
 beforeEach(() => {
   setOpsDeps({ envelope: { kdf: argon2idRaw }, em: { ...realEm, gdfu: fakeGdfu } });
 });
@@ -248,6 +254,7 @@ describe("resuming a stopped bootloader update", () => {
     await cutOffReinstall(r);
     const entry = journalRead();
     r.decline = ["Keep it on USB power"];
+    r.fb.dataAnswers = [HAND];
     await failure(update(r, { reinstall: true }));
     expect(journalRead()).toEqual(entry);
     expect(otafixResumable(journalRead(), RAK)).toBe(false);
@@ -267,6 +274,7 @@ describe("resuming a stopped bootloader update", () => {
       during = journalRead();
       return save(...a);
     };
+    r.fb.dataAnswers = [HAND];
     await otafixUpdate(r.driver(), o, r.session, r.ctx().ctx);
     expect(during).toMatchObject({ step: "save backup", unsent: true });
   });
@@ -274,6 +282,7 @@ describe("resuming a stopped bootloader update", () => {
   it("clears the unsent marker once a retry succeeds", async () => {
     const r = await sameVersion();
     await cutOffReinstall(r);
+    r.fb.dataAnswers = [HAND];
     await update(r, { reinstall: true });
     expect(r.updates).toBe(1);
     expect(journal()).toBeNull();

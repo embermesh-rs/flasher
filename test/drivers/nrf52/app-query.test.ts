@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { useFastClock } from "../../fast-clock";
 import { cliReplies, queryAppVersion } from "../../../src/drivers/nrf52/app-query";
 import { FakeSerial, asPort } from "../../transport/fake-serial";
 import { BUILD, CliPort, type CliRole } from "./fake-cli";
+
+useFastClock();
 
 const FAST = { budgetMs: 300, quietMs: 0 };
 const dec = new TextDecoder();
