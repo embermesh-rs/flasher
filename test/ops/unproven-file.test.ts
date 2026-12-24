@@ -156,14 +156,15 @@ describe("an UNVERIFIED backup file", () => {
   );
 
   it.each([
-    ["RAK3401", () => rig("new")],
-    ["XIAO, with data on its external flash", xiao],
+    ["RAK3401", () => rig("new"), [1, 2]],
+    ["RAK3401, with pairings: they are written before the identity", () => rig("new"), [2]],
+    ["XIAO, with data on its external flash", xiao, [1, 2]],
   ] as const)(
-    "one without identity and pairings: going on is not the default (%s)",
-    async (_, on) => {
+    "one without an identity: going on is not the default (%s)",
+    async (_, on, erased) => {
       const r = await on();
       inDrive(meshcore)(r);
-      for (const code of [1, 2]) r.fb.regions.get(code)?.fill(0xff);
+      for (const code of erased) r.fb.regions.get(code)?.fill(0xff);
       const s = saving();
       await backup(r.driver(), { passphrase: null, save: s.save }, r.session, r.ctx().ctx);
       const [bytes] = s.files;
@@ -342,7 +343,7 @@ describe("the question itself", () => {
     expect(startsWith(r.fb.appArea, r.appBin)).toBe(true);
   });
 
-  it("Finish names the file that the update had you save, and says when the data is gone already", async () => {
+  it("Finish names the file opened for the update, else the one it had you save, and says when the data is gone already", async () => {
     const r = await rig("new");
     inDrive((x) => x.wipeBin)(r);
     r.fb.dataAnswers = [null, null];
@@ -352,7 +353,7 @@ describe("the question itself", () => {
     await failure(otafixFinish(r.driver(), req(r), r.session, r.ctx().ctx));
     const [some, none] = r.fb.dataAsks.map((q) => q.body);
     const best =
-      "Best: open the backup file that the bootloader update had you save. An older file of this node also works, but may lack newer contacts.";
+      "Best: open the backup file you opened for the bootloader update. If you opened none, open the one that the update had you save. An older file of this node also works, but may lack newer contacts.";
     const gone =
       "The node's data is already erased. If you go on, nothing comes back and the node gets a new identity.";
     expect(some).toContain(best);
@@ -507,6 +508,24 @@ describe("every way out of an install with a backup file", () => {
       "The data that is on the node now is backed up first, in this tab only.",
     );
     expect(r.regions()).toEqual(inFile);
+  });
+
+  it("a file that lacks a part, in the tab that left the data half written: agreed to, so it is whole", async () => {
+    const { r, inFile } = await node(meshcore);
+    const whole = r.fb.dataAnswers[0];
+    if (whole?.from !== "file") throw new Error("no file");
+    const part = await remade(whole.bytes, (f) => f.delete("bond.bin"));
+    const d = r.driver();
+    await failure(flash(d, install(r), r.session, r.ctx(stopAt(r, "write")).ctx));
+    expect(d.dataUnfinished).toBe(true);
+    r.fb.dataAnswers = [file(part), HAND];
+    const { ctx } = r.ctx(stopAt(r, "dfu start"));
+    const e = await failure(flash(d, install(r), r.session, ctx));
+    expect(e.message).toBe(
+      "Stopped at your request. The app was put back. Its data now comes from the backup file you opened. The data that was on the node is backed up in this tab only.",
+    );
+    expect(r.regions().get(2)).toEqual(inFile.get(2));
+    expect(startsWith(r.fb.appArea, meshcore(r))).toBe(true);
   });
 
   it("go on with half data in the tab that left it: a failed install does not bring the old app back", async () => {

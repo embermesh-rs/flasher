@@ -86,7 +86,7 @@ const UNVERIFIED_FILE = "UNVERIFIED-xiao_nrf52840-1a2b3c-20260101T120000Z.emback
   dataWrongFile: () =>
     ui.chooseData({
       title: "Is the node's data complete?",
-      body: "The node holds the maintenance tool in place of its app. An earlier run may have stopped before all of its data was back.\n\nThis wipes the node to finish the update. If you go on, only what the node holds now goes back. Anything missing there is lost.\n\nBest: open the backup file that the bootloader update had you save. An older file of this node also works, but may lack newer contacts. If you have no such file, go on.",
+      body: "The node holds the maintenance tool in place of its app. An earlier run may have stopped before all of its data was back.\n\nThis wipes the node to finish the update. If you go on, only what the node holds now goes back. Anything missing there is lost.\n\nBest: open the backup file you opened for the bootloader update. If you opened none, open the one that the update had you save. An older file of this node also works, but may lack newer contacts. If you have no such file, go on.",
       open: "Open the backup file",
       goOn: "Go on with what is on the node",
       error: "That backup file is from another node. Open one of this node.",

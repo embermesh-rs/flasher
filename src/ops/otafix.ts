@@ -28,7 +28,7 @@
 // on the drive; a backup is taken again, then steps 7 to 10. The data to put back is the file the
 // user opened, else the stopped run's own backup in this tab, else the user is asked (unproven.ts):
 // a node with a stopped update has no app, so nothing on it proves that its data is complete.
-import { PLAIN_BACKUP_WARNING, type ParsedBackup } from "../backup/archive";
+import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { VerifiedImage } from "../catalog/manifest";
 import { gdfuPin } from "../catalog/policy";
 import type { BootKind, GdfuBootloader, OtafixBootloader } from "../catalog/types";
@@ -74,13 +74,24 @@ import {
   backupForFinish,
   bootKindOf,
   clearForFinish,
+  fileForFinish,
   isWiped,
   journalRead,
+  markForFinish,
   sha256Hex,
   type JournalEntry,
 } from "./session";
 import type { OtafixRequest, SaveFile, Session, SessionBackup } from "./types";
-import { askForData, checkFile, dropBackup, fromNode, holdsAllOf, openBackup } from "./unproven";
+import {
+  askForData,
+  checkFile,
+  dropBackup,
+  fromNode,
+  holdsAllOf,
+  nameForFinish,
+  openBackup,
+  type OpenedFile,
+} from "./unproven";
 
 /** The base request plus the board's wipe package and an optional save of the backup. */
 export type OtafixRequestNrf = OtafixRequest & {
@@ -249,20 +260,33 @@ function present(d: DeviceDriver): BackupFileName[] {
   return DATA_ORDER.filter((n) => have.includes(n));
 }
 
-/** Where the data is that goes back when a stopped run is finished. */
-type Held = "tab" | "saved" | "opened";
-const HELD_TEXT: Record<Held, string> = {
-  tab: "Your backup is held in this tab, so keep the tab open.",
-  saved: "Your backup is held in this tab and in the file you saved.",
-  opened: "Keep the backup file you opened: the page asks for it again.",
-};
+/** Where the data is that goes back when a stopped run is finished: `opened` is a file's name. */
+type Held = "tab" | "saved" | { opened: string };
+
+function heldText(held: Held): string {
+  if (held === "tab") return "Your backup is held in this tab, so keep the tab open.";
+  if (held === "saved") return "Your backup is held in this tab and in the file you saved.";
+  const file = held.opened === "" ? "the backup file" : `${held.opened}, the file`;
+  return `Keep ${file} you opened: the page asks for it again.`;
+}
+
+/** The same for what `markForFinish` was given. `b`: the backup in this tab; `file`: opened now. */
+function heldAt(
+  from: SessionBackup | string | null,
+  file: OpenedFile | null,
+  b: SessionBackup,
+): Held {
+  if (typeof from === "string") return { opened: from };
+  if (file !== null) return { opened: file.name };
+  return b.savedSha256 !== null ? "saved" : "tab";
+}
 
 /** The run stopped while the node waits for an update on its own link: safe, finished later. */
 function paused(d: NrfDriver, boot: BootKind, held: Held): OpError {
   const name = d.board.name;
   return new OpError(
     "E_OTAFIX_PAUSED",
-    `Stopped with the new bootloader installed. ${noAppText(name, boot)} To finish later: ${lower(doublePressText(name))} so its USB drive appears, press Connect, then choose "Finish bootloader update" on the Bootloader tab. ${HELD_TEXT[held]}`,
+    `Stopped with the new bootloader installed. ${noAppText(name, boot)} To finish later: ${lower(doublePressText(name))} so its USB drive appears, press Connect, then choose "Finish bootloader update" on the Bootloader tab. ${heldText(held)}`,
   );
 }
 
@@ -344,7 +368,7 @@ async function wipeAndInstall(
     if (sums.get(f) !== blank) {
       throw new OpError(
         "E_NOT_BLANK",
-        `${f} is not blank after the wipe. The node is in the maint tool. ${HELD_TEXT[o.held]}`,
+        `${f} is not blank after the wipe. The node is in the maint tool. ${heldText(o.held)}`,
       );
     }
   }
@@ -473,7 +497,7 @@ export async function otafixUpdate(
   await askPlainSave(r, ctx);
 
   /** The backup file opened instead of the node's own data, when that is unproven. */
-  let file: ParsedBackup | null = null;
+  let file: OpenedFile | null = null;
   const run = new Run("otafix", d.board, ctx, kind);
   const work = async (): Promise<void> => {
     // 2. Full backup (maint gives the device id; the bond store is cross-checked).
@@ -500,10 +524,13 @@ export async function otafixUpdate(
       await leaveNrf(d, ctx);
       throw e;
     }
-    const held = file !== null ? "opened" : b.savedSha256 !== null ? "saved" : "tab";
-    // Finish may put back what this run was to put back, and nothing of an earlier run.
-    clearForFinish(s, b.board, b.deviceId);
-    if (doubt === null || (r.after === "restore" && file === null)) b.forFinish = true;
+    // Unproven data counts once the user goes on with it. To start fresh is no word on it, and an
+    // empty node has none: a file opened before (`used`) then stays the way back.
+    const used = fileForFinish(s, b.board, b.deviceId);
+    const good = doubt === null || (r.after === "restore" && !isWiped(b));
+    const from = file !== null ? nameForFinish(d, file, used) : good ? b : used;
+    markForFinish(s, b.board, b.deviceId, from);
+    const held = heldAt(from, file, b);
 
     // 4. The updater (the driver waits out the MBR's copy of the new bootloader).
     run.setUnsent(reinstall);
@@ -521,7 +548,7 @@ export async function otafixUpdate(
     const nowText = d.bootInfoText;
     const why = nowText === null ? "The bootloader drive was not read." : notApplied(nowText, u);
     if (why !== null) {
-      throw new OpError("E_BOOTLOADER", `${why} The node is in its bootloader. ${HELD_TEXT[held]}`);
+      throw new OpError("E_BOOTLOADER", `${why} The node is in its bootloader. ${heldText(held)}`);
     }
     const installed = `Bootloader is now ${d.bootInfo?.version ?? pinned.version}.`;
     if (u.kind === "gdfu") {
@@ -656,10 +683,13 @@ export async function otafixFinish(
       ? (prior.device ?? null)
       : null;
   // The file is opened (and its passphrase checked) before anything is written.
-  let file =
+  let file: OpenedFile | null =
     r.archive === undefined
       ? null
-      : await openBackup(d, r.archive.bytes, r.archive.passphrase, ctx);
+      : {
+          ...(await openBackup(d, r.archive.bytes, r.archive.passphrase, ctx)),
+          name: r.archive.name ?? "",
+        };
 
   /** Everything up to the wipe: checks the node, backs it up, and settles which data goes back. */
   const settle = async (
@@ -684,24 +714,34 @@ export async function otafixFinish(
     const now = await takeBackup(d, id, s, ctx);
     const mine = backupForFinish(s, d.board.name, devId);
     const own = mine !== null && holdsAllOf(mine, now) ? mine : null;
+    const used = fileForFinish(s, d.board.name, devId);
 
     // The file, this run's own backup, or what the user says.
     const back = r.after === "restore";
     if (back) {
       const o = { step: "finish", why, deviceId: devId } as const;
-      if (file !== null) file = await checkFile(d, file, r.archive?.name ?? "", o, ctx);
-      else if (own === null) file = await askForData(d, { ...o, wiped: isWiped(now) }, ctx);
+      if (file !== null) file = await checkFile(d, file, file.name, o, ctx);
+      else if (own === null) file = await askForData(d, { ...o, wiped: isWiped(now), used }, ctx);
     }
     const kept = own ?? now;
     if (r.save !== undefined && kept.savedSha256 === null) {
       run.step("finish save backup", false);
       await saveOwn(kept, r, r.save, id.source, ctx);
     }
-    const held = kept.savedSha256 !== null ? "saved" : "tab";
+    // Before the wipe: once it has run, an older backup that did not fit the node fits it again.
+    // To start fresh puts nothing back, not from a file open on the Restore tab either, and an
+    // empty node has nothing to give: neither takes the place of what was known before.
+    const opened = back ? file : null;
+    const from =
+      opened !== null
+        ? nameForFinish(d, opened, used)
+        : (own ?? (back && !isWiped(now) ? now : used));
+    markForFinish(s, d.board.name, devId, from);
+    const held = heldAt(from, opened, kept);
     if (!back) return { data: kept.files, held };
-    if (file !== null) {
+    if (opened !== null) {
       ctx.log("info", "The data goes back from the backup file you opened.");
-      return { data: file.files, held: "opened" };
+      return { data: opened.files, held };
     }
     ctx.log(
       "info",
@@ -710,7 +750,7 @@ export async function otafixFinish(
     if (isWiped(kept)) {
       ctx.log(
         "warn",
-        "The node had already been wiped, so there is nothing to put back. To get your identity and contacts back, use Restore with the backup file you saved once this finishes.",
+        `The node had already been wiped, so there is nothing to put back. To get your identity and contacts back, use Restore with ${used === null || used === "" ? "the backup file you opened for the bootloader update" : used} once this finishes.${used === null ? " If you opened none, use the one that the update had you save." : ""}`,
       );
     }
     return { data: kept.files, held };

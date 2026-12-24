@@ -22,6 +22,9 @@ import type { SessionBackup } from "./types";
 
 type Why = Extract<AppVerdict, { proven: false }>;
 
+/** A backup file the user opened, with its name ("" when it has none). */
+export type OpenedFile = ParsedBackup & { name: string };
+
 /** The step the data is for. Update and Finish wipe the node; Install and Restore do not. */
 export type DataStep = "update" | "finish" | "install" | "restore";
 
@@ -51,12 +54,13 @@ function cannotSeeRun(board: string, why: Why): boolean {
   return usb !== null && !listsArduinoApps(usb);
 }
 
-/** The question about the data on the node. `wiped`: all of it is erased. */
+/** The question about the data on the node. `wiped`: all of it is erased. `used`: see `askForData`. */
 function nodeQuestion(
   board: string,
   why: Why,
   step: Exclude<DataStep, "restore">,
   wiped: boolean,
+  used: string | null,
 ): Question {
   const keeps = wiped
     ? "The node's data is already erased. If you go on, nothing comes back and the node gets a new identity."
@@ -87,9 +91,11 @@ function nodeQuestion(
     };
   }
   const best =
-    step === "finish"
-      ? "Best: open the backup file that the bootloader update had you save. An older file of this node also works, but may lack newer contacts."
-      : "Best: open the backup file you saved before that run.";
+    step === "finish" && used !== null
+      ? `Best: open ${used === "" ? "the same backup file" : used} again: you opened it for this node before. A file that the page had you save after that is only a copy of what the node held then, and may lack a part.`
+      : step === "finish"
+        ? "Best: open the backup file you opened for the bootloader update. If you opened none, open the one that the update had you save. An older file of this node also works, but may lack newer contacts."
+        : "Best: open the backup file you saved before that run.";
   const none =
     step === "install"
       ? "Is this a new node, or do you have no such file? Then go on."
@@ -115,12 +121,11 @@ function isUnverified(d: DeviceDriver, b: ParsedBackup, name: string): boolean {
 }
 
 /**
- * The identity file and the pairings in it are erased. Not session.ts `isWiped`: the external flash
- * is written first, so a restore that stopped may have left data there and nowhere else.
+ * The identity file in it is erased. Not session.ts `isWiped`: the identity is written last, so a
+ * restore that stopped may have left the external flash and the pairings there without it.
  */
-function holdsNoData(b: ParsedBackup): boolean {
-  const names: BackupFileName[] = ["lfs.bin", "bond.bin"];
-  return names.every((n) => b.files.get(n)?.every((x) => x === 0xff) ?? true);
+function holdsNoIdentity(b: ParsedBackup): boolean {
+  return b.files.get("lfs.bin")?.every((x) => x === 0xff) ?? true;
 }
 
 /** The reason in the file's own mark (app-proof.ts `NoProof`), or null without one. */
@@ -170,14 +175,14 @@ function fileQuestion(
         ? "This run wipes the node. If you go on, only what is in this file goes back."
         : "If you go on, what is in this file replaces the data on the node.";
     // No run had stopped then, as far as anyone knows: there is no better file to look for.
-    // One without any data is still not the way on that the page proposes.
+    // One without an identity is still not the way on that the page proposes.
     if (markedReason(b) === "not-seen-running") {
       return {
         title,
         body: `${file} was made while the page could not see ${appName(d, b)} run, so it could not tell whether the node's data was complete. If the node worked then, the file is good: go on with it.\n\n${then}`,
         open,
         goOn,
-        goOnFirst: !holdsNoData(b),
+        goOnFirst: !holdsNoIdentity(b),
       };
     }
     return {
@@ -205,6 +210,21 @@ function fileQuestion(
     open,
     goOn,
   };
+}
+
+/**
+ * The name by which a later Finish asks for `file`, whose data a run is about to put on the node
+ * (session.ts `markForFinish`). Finish calls that file the best one, so one that Finish itself
+ * would doubt does not take the place of the name known before (`used`).
+ */
+export function nameForFinish(
+  d: DeviceDriver,
+  file: OpenedFile,
+  used: string | null,
+): string | null {
+  const why = { proven: false, why: "unknown" } as const;
+  const doubt = fileQuestion(d, file, file.name, "finish", why);
+  return doubt === null || doubt.goOnFirst === true ? file.name : used;
 }
 
 /** Parse a backup, check the board, show the plaintext warning. The caller zeroes the files. */
@@ -260,10 +280,10 @@ async function openChosen(
   c: Extract<DataChoice, { from: "file" }>,
   o: DataFor,
   ctx: RunCtx,
-): Promise<ParsedBackup | string> {
-  let b: ParsedBackup;
+): Promise<OpenedFile | string> {
+  let b: OpenedFile;
   try {
-    b = await openBackup(d, c.bytes, c.passphrase, ctx);
+    b = { ...(await openBackup(d, c.bytes, c.passphrase, ctx)), name: c.name };
   } catch (e) {
     checkAbort(ctx);
     return e instanceof OpError && e.code === "E_CANCELLED"
@@ -281,10 +301,10 @@ async function openChosen(
 async function settle(
   d: DeviceDriver,
   first: Question,
-  held: ParsedBackup | null,
+  held: OpenedFile | null,
   o: DataFor,
   ctx: RunCtx,
-): Promise<ParsedBackup | null> {
+): Promise<OpenedFile | null> {
   let question = first;
   let current = held;
   let error: string | undefined;
@@ -302,7 +322,7 @@ async function settle(
       error = undefined;
       dropBackup(current);
       current = next;
-      const again = fileQuestion(d, next, c.name, o.step, o.why);
+      const again = fileQuestion(d, next, next.name, o.step, o.why);
       if (again === null) return next;
       question = again;
     }
@@ -314,14 +334,19 @@ async function settle(
 
 /**
  * The node's data is unproven: ask. Null: go on with what is on the node. `wiped`: that is known
- * to be nothing.
+ * to be nothing. `used` (Finish): the name of the file opened for this node (`fileForFinish`).
  */
 export function askForData(
   d: DeviceDriver,
-  o: DataFor & { why: Why; step: Exclude<DataStep, "restore">; wiped?: boolean },
+  o: DataFor & {
+    why: Why;
+    step: Exclude<DataStep, "restore">;
+    wiped?: boolean;
+    used?: string | null;
+  },
   ctx: RunCtx,
-): Promise<ParsedBackup | null> {
-  const question = nodeQuestion(d.board.name, o.why, o.step, o.wiped === true);
+): Promise<OpenedFile | null> {
+  const question = nodeQuestion(d.board.name, o.why, o.step, o.wiped === true, o.used ?? null);
   return settle(d, question, null, o, ctx);
 }
 
@@ -335,9 +360,10 @@ export async function checkFile(
   name: string,
   o: DataFor,
   ctx: RunCtx,
-): Promise<ParsedBackup> {
-  const question = fileQuestion(d, b, name, o.step, o.why);
-  return question === null ? b : ((await settle(d, question, b, o, ctx)) ?? b);
+): Promise<OpenedFile> {
+  const file = { ...b, name };
+  const question = fileQuestion(d, file, name, o.step, o.why);
+  return question === null ? file : ((await settle(d, question, file, o, ctx)) ?? file);
 }
 
 const SECTOR = 4096;

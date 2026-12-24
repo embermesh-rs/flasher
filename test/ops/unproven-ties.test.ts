@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { useFastClock } from "../fast-clock";
 import type { RunCtx } from "../../src/drivers/types";
 import { boardLabel } from "../../src/drivers/util";
+import { DeviceError } from "../../src/drivers/types";
 import { backup } from "../../src/ops/backup";
 import { erase } from "../../src/ops/erase";
 import { flash } from "../../src/ops/flash";
@@ -43,7 +44,11 @@ const LFS = 2;
 const RIGHT = "Is this the right node?";
 const NOT_CHECKED =
   "The page could not check that the drive you opened belongs to the node on this port. Another node's app would make unfinished data look complete.\n\nUnplug other nodes of the same kind first: the browser cannot tell them apart.";
-const NOT_SENT = `No app was sent, because the page could not check that the drive you opened belongs to the node on this port. The ${boardLabel(RAK)} waits in its bootloader. Unplug other nodes of the same kind and run this again.`;
+const NOT_SENT = `No app was sent, because the page could not check that the drive you opened belongs to the node on this port. The ${boardLabel(RAK)} waits in its bootloader. Unplug other nodes of the same kind`;
+/** The release's app was refused: another run sends it. */
+const RUN_AGAIN = `${NOT_SENT} and run this again.`;
+/** The node's own app was to go back: another run no longer finds it on the node. */
+const NOT_PUT_BACK = `${NOT_SENT}, then restore the backup or install firmware.`;
 const noSave = (): Promise<void> => Promise.resolve();
 
 interface Kind {
@@ -127,7 +132,7 @@ function failAt(
   const at = { hit: false };
   if (step.startsWith("dfu")) {
     fb.onStep = (s) => {
-      if (s !== step || at.hit) return undefined;
+      if (s !== step || (at.hit && how !== "for good")) return undefined;
       at.hit = true;
       if (how !== "stop") return "cut";
       stop();
@@ -273,11 +278,13 @@ describe("the port of node A with the drive of node B", () => {
       const e = await end(op, a, other.r, step, how);
       expect(e.hit, how).toBe(true);
       expect(e.r.dfuNames(), how).not.toContain("app");
+      // Nor the start of it, by a DFU that failed.
+      expect(startsWith(e.r.fb.appArea, other.r.fb.appArea.slice(0, 500)), how).toBe(false);
       expect(e.r.regions(), how).toEqual(now);
       expect(e.asked, how).toBeLessThanOrEqual(1);
       if (e.asked === 1) {
         expect(e.r.bodies, how).toContain(NOT_CHECKED);
-        expect(e.said, how).toContain(NOT_SENT);
+        expect(e.said, how).toContain(NOT_PUT_BACK);
       }
       // The tool still answers: no question, for the comparison says whose drive it is.
       if (!step.startsWith("dfu") && how !== "for good") {
@@ -290,7 +297,7 @@ describe("the port of node A with the drive of node B", () => {
 
 describe("the port and the drive of node A", () => {
   it.each(table)(
-    "%s, ended at %s: one question at most, and its app is back",
+    "%s, ended at %s: one question at most, and its app is back where anything can put it back",
     async (_, step, op) => {
       for (const how of HOW) {
         const a = await node(op);
@@ -304,6 +311,12 @@ describe("the port and the drive of node A", () => {
         else expect(e.asked, how).toBeLessThanOrEqual(1);
         // With the chooser closed each time, the page has no port to bring the node back over.
         if (step === "the port chooser" && how === "for good") continue;
+        // No DFU gets through, so the first one left half an image, and nothing goes on after it.
+        if (step === "dfu data" && how === "for good") {
+          expect(startsWith(e.r.fb.appArea, app), how).toBe(false);
+          expect(e.r.dfuNames(), how).toEqual([]);
+          continue;
+        }
         expect(startsWith(e.r.fb.appArea, app), `${how}: ${e.said}`).toBe(true);
       }
     },
@@ -330,7 +343,7 @@ describe("other ways to B's app, or its word, on node A", () => {
       if (!yes) r.decline = [RIGHT];
       const run = flash(r.driver(), install(r, true), r.session, r.ctx().ctx);
       if (yes) await run;
-      else expect((await failure(run)).message).toContain(NOT_SENT);
+      else expect((await failure(run)).message).toContain(RUN_AGAIN);
       expect(r.bodies.filter((b) => b === NOT_CHECKED)).toHaveLength(1);
       expect(r.dfuNames()).toEqual(yes ? ["release-app"] : []);
     },
@@ -346,7 +359,7 @@ describe("other ways to B's app, or its word, on node A", () => {
     r.fb.dataAnswers = [HAND];
     r.decline = [RIGHT];
     const e = await failure(flash(r.driver(), install(r, true), r.session, r.ctx().ctx));
-    expect(e.message).toContain(NOT_SENT);
+    expect(e.message).toContain(RUN_AGAIN);
     expect(r.dfuNames()).toEqual([]);
   });
 
@@ -448,6 +461,29 @@ describe("other ways to B's app, or its word, on node A", () => {
     expect((await failure(d.reset(r.ctx().ctx))).code).toBe("DEVICE_UNVERIFIED");
     expect(d.leftWithoutApp).toBe("bootloader");
     expect(r.dfuNames()).toEqual(["maint"]);
+  });
+
+  it.each([
+    ["after 'Send no app'", "declined", "waits in its bootloader"],
+    ["when the app was cut off on its way back", "cut off", "waits in its bootloader"],
+    ["when the tool could not be left", "stuck", "is still in the maint tool"],
+  ])("Back up says where the node is %s", async (_, how, where) => {
+    const { r } = await node(PROVEN);
+    if (how !== "cut off") for (const x of r.fb.regions.values()) x.fill(0xff);
+    const d = r.driver();
+    if (how === "declined") r.decline = [RIGHT];
+    else if (how === "stuck") {
+      d.reset = () => Promise.reject(new DeviceError("SERIAL_LOST", "in-maint", "cut off"));
+    } else {
+      const reset = d.reset.bind(d);
+      d.reset = (ctx) => {
+        r.fb.dfuSilentAfterData = 2;
+        return reset(ctx);
+      };
+    }
+    const t = r.ctx();
+    await backup(d, { passphrase: null, save: noSave }, r.session, t.ctx);
+    expect(t.logs.at(-1)?.text).toContain(`The node ${where};`);
   });
 
   /** A, wiped in this tab by a run that did not go on; `d` knows its data as unfinished. */

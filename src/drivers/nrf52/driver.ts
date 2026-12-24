@@ -874,9 +874,10 @@ export class Nrf52 implements DeviceDriver {
   /**
    * Before an app goes on while the page can't tell that this is its node: the bootloader port was
    * chosen by hand after maint had proved the device, or (`untied`) the drive was never compared
-   * with the port. Asked once in a run, however often its cleanup tries.
+   * with the port. Asked once in a run, however often its cleanup tries. `putBack`: it is the
+   * node's old app, which another run would no longer find on the node.
    */
-  async #askNode(ctx: RunCtx, untied: boolean): Promise<void> {
+  async #askNode(ctx: RunCtx, untied: boolean, putBack: boolean): Promise<void> {
     const board = boardLabel(this.board.name);
     this.#rightNode ??= await ctx.ui.confirm({
       title: "Is this the right node?",
@@ -896,7 +897,7 @@ export class Nrf52 implements DeviceDriver {
         untied
           ? "the page could not check that the drive you opened belongs to the node on this port"
           : "the bootloader port was chosen by hand"
-      }. The ${board} waits in its bootloader. Unplug other nodes of the same kind and run this again.`,
+      }. The ${board} waits in its bootloader. Unplug other nodes of the same kind${putBack ? ", then restore the backup or install firmware" : " and run this again"}.`,
     );
   }
 
@@ -915,6 +916,7 @@ export class Nrf52 implements DeviceDriver {
     label: DfuLabel,
     ctx: RunCtx,
     { settled = false, byDrive = false }: InstallOptions = {},
+    putBack = false,
   ): Promise<void> {
     if (label === "app" && !settled) {
       await this.#proveRepaired(ctx);
@@ -940,7 +942,7 @@ export class Nrf52 implements DeviceDriver {
       // app needs the drive to be this node's. For any other, maint must have answered here since
       // the drive was read: then the data under the app is what the run put or found on this node.
       const untied = this.#driveUntied && (byDrive || this.#deviceId === null);
-      if (untied || !this.#bootTrusted) await this.#askNode(ctx, untied);
+      if (untied || !this.#bootTrusted) await this.#askNode(ctx, untied, putBack);
     }
     await this.#noteOthers(port);
     // The app or the wipe tool changes the data, so it can't be compared with the drive any more.
@@ -1979,7 +1981,7 @@ export class Nrf52 implements DeviceDriver {
         return;
       }
       ctx.log("info", "Putting the app back.");
-      await this.#dfu(pkg, "app", ctx, { byDrive: true });
+      await this.#dfu(pkg, "app", ctx, { byDrive: true }, true);
     } catch (e) {
       if (e instanceof DeviceError && e.code === "DEVICE_UNVERIFIED")
         this.#noAppLeft = "bootloader";

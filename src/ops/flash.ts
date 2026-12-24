@@ -25,7 +25,6 @@ import {
   type RunCtx,
 } from "../drivers/types";
 import { messageOf } from "../drivers/util";
-import type { ParsedBackup } from "../backup/archive";
 import type { BackupFileName, EspReleaseLayout, Region, Verdict } from "../wasm/types";
 import {
   DATA_ORDER,
@@ -56,9 +55,9 @@ import {
 } from "./common";
 import { opsDeps } from "./deps";
 import { checkEspFile, espFlashGate, requireCurrentEspBackup, requireEspBackup } from "./esp-board";
-import { clearForFinish } from "./session";
+import { clearForFinish, fileForFinish, markForFinish } from "./session";
 import type { FlashRequest, ImageSource, Session, SessionBackup } from "./types";
-import { askForData, dropBackup, fromNode } from "./unproven";
+import { askForData, dropBackup, fromNode, nameForFinish, type OpenedFile } from "./unproven";
 
 /** `FlashRequest` plus the release's `.ota` file, which the base contract has no field for. */
 export type FlashRequestEsp = FlashRequest & { ota?: VerifiedImage | null };
@@ -753,9 +752,9 @@ async function fileWrites(
   d: NrfDriver,
   id: Identity,
   s: Session,
-  file: ParsedBackup,
+  file: OpenedFile,
   ctx: RunCtx,
-): Promise<{ file: BackupFileName; data: Uint8Array }[]> {
+): Promise<{ writes: { file: BackupFileName; data: Uint8Array }[]; deviceId: string }> {
   const safety = await takeBackup(d, id, s, ctx);
   if (!fromNode(file, safety.deviceId)) {
     throw new OpError(
@@ -763,10 +762,11 @@ async function fileWrites(
       "The backup file you opened is from another node. Start again and open a file of this node, or go on with what is on the node.",
     );
   }
-  return DATA_ORDER.flatMap((f) => {
+  const writes = DATA_ORDER.flatMap((f) => {
     const data = file.files.get(f);
     return data === undefined ? [] : [{ file: f, data }];
   });
+  return { writes, deviceId: safety.deviceId };
 }
 
 export async function flash(
@@ -830,7 +830,7 @@ export async function flash(
     checkAbort(ctx);
   }
   // Keeping data that the node does not prove to be complete: ask first (unproven.ts).
-  let file: ParsedBackup | null = null;
+  let file: OpenedFile | null = null;
   if (why !== null && r.keepData) {
     try {
       file = await askForData(d, { step: "install", why, deviceId: deviceIdOf(d, id) }, ctx);
@@ -858,7 +858,7 @@ interface Settled {
   plan: Planned<InstallImage>;
   backup: SessionBackup | null;
   /** nRF52840: the backup file whose data goes on before the app, in place of the node's own. */
-  file: ParsedBackup | null;
+  file: OpenedFile | null;
   needed: boolean;
   skip: boolean;
 }
@@ -920,10 +920,15 @@ async function confirmAndInstall(
       try {
         if (file !== null) {
           run.step("safety backup", true);
-          const writes = await fileWrites(d, id, s, file, ctx);
+          const { writes, deviceId } = await fileWrites(d, id, s, file, ctx);
           held = ONLY_IN_TAB;
           run.step("write", true);
-          await d.writeData(writes, ctx);
+          // From here the node holds the file's data: no earlier backup goes back unasked, and
+          // Finish asks for this file.
+          const used = fileForFinish(s, d.board.name, deviceId);
+          markForFinish(s, d.board.name, deviceId, nameForFinish(d, file, used));
+          // Of a part that the file lacks, the user was told that it stays as it is.
+          await d.writeData(writes, ctx, { settled: true });
           data = `Its data now comes from the backup file you opened. ${ONLY_IN_TAB}`;
         } else if (needed && backup !== null) {
           run.step("check device", true);
@@ -932,6 +937,10 @@ async function confirmAndInstall(
         if (!r.keepData) {
           // nRF52 erases through maint, which takes the app area: erase first, then the app.
           run.step("erase data", true);
+          // Nor is what is erased on purpose put back unasked, also when this run stops. Only on
+          // this node: another one of its kind may have an update to finish.
+          const deviceId = deviceIdOf(d, id) ?? (await d.learnDeviceId(ctx));
+          clearForFinish(s, d.board.name, deviceId);
           await d.eraseData(dataFiles(d), ctx);
           data = `Its data is erased. ${kept}`;
         }

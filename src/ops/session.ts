@@ -31,6 +31,7 @@ function isOp(x: unknown): x is JournalOp {
 
 export class MemorySession implements Session {
   backups: SessionBackup[] = [];
+  fileForFinish: Session["fileForFinish"] = null;
 
   /**
    * Add. An older entry of the same board and device is dropped (and zeroed) only once it was
@@ -61,6 +62,7 @@ export class MemorySession implements Session {
   clear(): void {
     for (const b of this.backups) for (const f of b.files.values()) f.fill(0);
     this.backups = [];
+    this.fileForFinish = null;
   }
 }
 
@@ -84,7 +86,11 @@ export function replacedBy(x: SessionBackup, b: SessionBackup): boolean {
   return x.unverified !== undefined && x.forFinish !== true;
 }
 
-function sameNode(b: SessionBackup, board: string, deviceId: string | null): boolean {
+function sameNode(
+  b: Pick<SessionBackup, "board" | "deviceId">,
+  board: string,
+  deviceId: string | null,
+): boolean {
   return (
     b.board === board && (deviceId === null || b.deviceId.toUpperCase() === deviceId.toUpperCase())
   );
@@ -95,9 +101,32 @@ export function backupForFinish(s: Session, board: string, deviceId: string): Se
   return s.backups.find((b) => b.forFinish === true && sameNode(b, board, deviceId)) ?? null;
 }
 
+/** The name of the file whose data a run that stopped put on this node, if the tab knows it. */
+export function fileForFinish(s: Session, board: string, deviceId: string): string | null {
+  const f = s.fileForFinish ?? null;
+  return f !== null && sameNode(f, board, deviceId) ? f.name : null;
+}
+
 /** That update is over, or something else changed the node since. Without an id: any node's. */
 export function clearForFinish(s: Session, board: string, deviceId: string | null): void {
   for (const b of s.backups) if (sameNode(b, board, deviceId)) delete b.forFinish;
+  if (s.fileForFinish && sameNode(s.fileForFinish, board, deviceId)) s.fileForFinish = null;
+}
+
+/**
+ * Before a run wipes the node or replaces its data: from here on a later Finish goes by `from`
+ * alone. That is a backup in this tab (used without a question), the name of the file the user
+ * opened (asked for), or null (asks).
+ */
+export function markForFinish(
+  s: Session,
+  board: string,
+  deviceId: string,
+  from: SessionBackup | string | null,
+): void {
+  clearForFinish(s, board, deviceId);
+  if (typeof from === "string") s.fileForFinish = { board, deviceId, name: from };
+  else if (from !== null) from.forFinish = true;
 }
 
 export function newSession(): MemorySession {

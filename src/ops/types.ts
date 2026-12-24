@@ -26,6 +26,12 @@ export interface SessionBackup {
 }
 export interface Session {
   backups: SessionBackup[];
+  /**
+   * The backup file whose data a stopped run (bootloader update, Install or Restore) was to put on
+   * the node, in place of a backup marked `forFinish`: "Finish bootloader update" asks for it by
+   * this name.
+   */
+  fileForFinish?: { board: string; deviceId: string; name: string } | null;
   current(board: string, deviceId: string | null): SessionBackup | null;
 }
 

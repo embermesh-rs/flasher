@@ -29,10 +29,18 @@ import {
   putBackAfter,
   refuseUnverified,
 } from "./flash";
-import { clearForFinish } from "./session";
+import { clearForFinish, fileForFinish, markForFinish } from "./session";
 import type { Session } from "./types";
 import type { RestoreRequest } from "./types";
-import { appToPutBack, checkFile, dropBackup, openBackup } from "./unproven";
+import {
+  appToPutBack,
+  checkFile,
+  dropBackup,
+  fromNode,
+  nameForFinish,
+  openBackup,
+  type OpenedFile,
+} from "./unproven";
 
 function sameDevice(a: string | null, b: string | null): boolean {
   return a !== null && b !== null && a.toUpperCase() === b.toUpperCase();
@@ -154,11 +162,12 @@ export async function restore(
     );
   }
 
-  let parsed = await openBackup(d, r.archive, r.passphrase, ctx);
+  const name = r.name ?? "";
+  let parsed: OpenedFile = { ...(await openBackup(d, r.archive, r.passphrase, ctx)), name };
   try {
     if (nrf) {
       const o = { step: "restore", why: unproven(d, id), deviceId: null } as const;
-      parsed = await checkFile(d, parsed, r.name ?? "", o, ctx);
+      parsed = await checkFile(d, parsed, name, o, ctx);
     }
     // nRF52 learns its id from maint, so before the safety backup it may not be known yet.
     const known = deviceIdOf(d, id);
@@ -212,13 +221,19 @@ export async function restore(
         throw e;
       }
       run.step("write", true);
+      // From here the node gets the file's data: no earlier backup goes back unasked, also when
+      // this run stops before the first sector that differs. Finish asks for this file, unless it
+      // is another node's, which Finish does not take.
+      const used = fileForFinish(s, safety.board, safety.deviceId);
+      const own = fromNode(parsed, safety.deviceId);
+      const from = nrf && own ? nameForFinish(d, parsed, used) : null;
+      markForFinish(s, safety.board, safety.deviceId, from);
       try {
         // No separate re-read after: every driver's writeData verifies what it wrote (nRF52: the
         // device's SHA-256 of each whole region; ESP: SHA-256 of the read-back; nRF54: each
         // written sector read back), so a second full read would only double the time.
         // Of a part that the file lacks, the user was told that it stays as it is (`checkFile`).
         await d.writeData(writes, ctx, { settled: true });
-        clearForFinish(s, safety.board, safety.deviceId);
       } catch (e) {
         // nRF52: before the first sector is written the data is as it was, so the app goes back.
         // After a partial write the node stays in maint: the restore can be finished from there
@@ -236,6 +251,10 @@ export async function restore(
       }
       run.step("reset", false);
       await d.reset(ctx);
+      // Without an app the node still has an update to finish, with this file.
+      if ((d.leftWithoutApp ?? null) === null) {
+        clearForFinish(s, safety.board, safety.deviceId);
+      }
     });
   } finally {
     dropBackup(parsed);

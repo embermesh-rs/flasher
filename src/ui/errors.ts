@@ -141,13 +141,13 @@ export function journalNotice(e: JournalEntry): { title: string; body: string } 
   if (otafixResumable(e, e.board)) {
     return {
       title: "Your bootloader update didn't finish",
-      body: `The page was closed or reloaded during the bootloader update on ${e.board}, at the step "${e.step}", after the new bootloader may have gone on. ${noAppText(e.board, bootKindOf(e))} ${doublePressText(e.board)} so its USB drive appears. Then choose Finish bootloader update below, press Connect, and start it on the Bootloader tab: it wipes the node, puts your data back and installs the app. A backup held in a tab is gone once the tab closes, so the page asks for the backup file you saved: have it at hand.`,
+      body: `The page was closed or reloaded during the bootloader update on ${e.board}, at the step "${e.step}", after the new bootloader may have gone on. ${noAppText(e.board, bootKindOf(e))} ${doublePressText(e.board)} so its USB drive appears. Then choose Finish bootloader update below, press Connect, and start it on the Bootloader tab: it wipes the node, puts your data back and installs the app. A backup held in a tab is gone once the tab closes, so the page asks for a backup file. Have the one at hand that you opened for the update, or, if you opened none, the one you saved.`,
     };
   }
   if (e.op === "otafix" && e.unsent === true) {
     return {
       title: "Your GDFU reinstall didn't finish",
-      body: `The page was closed or reloaded while GDFU was being sent again to ${e.board}, so its radio band may not have changed. ${noAppText(e.board, "gdfu")} ${doublePressText(e.board)} so its USB drive appears, then connect and use "Reinstall to change the radio band" on the Bootloader tab again. If it asks for the backup file you saved, open that one.`,
+      body: `The page was closed or reloaded while GDFU was being sent again to ${e.board}, so its radio band may not have changed. ${noAppText(e.board, "gdfu")} ${doublePressText(e.board)} so its USB drive appears, then connect and use "Reinstall to change the radio band" on the Bootloader tab again. If it asks for a backup file, open the one you opened for that run, or, if you opened none, the one you saved.`,
     };
   }
   // Without a reset button the way in gets its own sentence: it may hold parentheses itself.

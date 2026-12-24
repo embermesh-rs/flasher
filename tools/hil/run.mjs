@@ -205,7 +205,7 @@ try {
   const { Esp32s3 } = await load("/src/drivers/esp32s3.ts");
   const { Nrf52 } = await load("/src/drivers/nrf52/driver.ts");
   const { Nrf54 } = await load("/src/drivers/nrf54/driver.ts");
-  const { openBackup } = await load("/src/ops/restore.ts");
+  const { openBackup } = await load("/src/ops/unproven.ts");
   const { releaseTools } = await load("/src/drivers/index.ts");
   const { readDfuZip } = await load("/src/drivers/nrf52/dfupkg.ts");
   const { newSession } = await load("/src/ops/session.ts");

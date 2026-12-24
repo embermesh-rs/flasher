@@ -350,7 +350,7 @@ describe("R2: after maint starts writing", () => {
     const e = await failure(erase(r.driver(), { files: ["lfs.bin"] }, r.session, t.ctx));
     expect(e.code).toBe("E_ABORTED");
     expect(e.message).toBe(
-      "Stopped at your request. The data on the node is only partly written or erased. With its app the node would look complete, so the app was not put back. The board is waiting in the maint tool. Run Erase again to finish, or use Restore with your backup file. The backup in this tab holds what was there: keep the tab open.",
+      "Stopped at your request. The data on the node is only partly written or erased. With its app the node would look complete, so the app was not put back. The board is waiting in the maint tool. Run Erase again to finish, or use Restore with your backup file. The backup in this tab holds what was there: keep the tab open. If you reload the page or connect again first, Erase does not put the app back: use Install after it.",
     );
     expect(writes(r)).toBeGreaterThan(0);
     expect(r.fb.runsMaint()).toBe(true);
