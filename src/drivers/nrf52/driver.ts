@@ -971,15 +971,14 @@ export class Nrf52 implements DeviceDriver {
 
   /**
    * Whether `app` (the whole app area) is the maint or the wipe tool: it starts with that tool's
-   * app bin and the rest is erased (0xFF). A tool that cannot be fetched or verified is not
-   * matched, so the app stays "foreign" (the safe reading).
+   * whole app bin, so the tool is what the board boots. What follows does not count: the
+   * bootloader erases only the pages it writes, so the rest of a longer app that the tool replaced
+   * is still there. A tool that cannot be fetched or verified is not matched, so the app stays
+   * "foreign" (the safe reading).
    */
   async #toolInApp(app: Uint8Array): Promise<"maint" | "wipe" | null> {
     const holds = (bin: Uint8Array): boolean =>
-      bin.length > 0 &&
-      bin.length <= app.length &&
-      bin.every((b, i) => app[i] === b) &&
-      app.subarray(bin.length).every((b) => b === 0xff);
+      bin.length > 0 && bin.length <= app.length && bin.every((b, i) => app[i] === b);
     try {
       if (holds((await this.#maintPackage()).bin)) return "maint";
     } catch {
