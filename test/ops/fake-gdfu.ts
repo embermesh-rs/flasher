@@ -39,8 +39,14 @@ function readPin(json: string): Pin {
   return { name, version, boardId, softdevice, replacesBoardIds: replaces };
 }
 
-/** A `gdfu-Y.M.K[-rcN][-emN]` as numbers in update order; `extra`: something followed. */
-function parse(token: string): { order: number[]; extra: boolean } | null {
+/**
+ * A `gdfu-Y.M.K[-rcN][-emN]` as numbers in update order; `extra`: something followed, as in a
+ * development build's `-dirty` or `+text`.
+ */
+function parse(full: string): { order: number[]; extra: boolean } | null {
+  const plus = full.indexOf("+");
+  if (plus === full.length - 1) return null;
+  const token = plus === -1 ? full : full.slice(0, plus);
   if (!token.startsWith("gdfu-")) return null;
   const [core = "", ...parts] = token.slice(5).split("-");
   const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(core);
@@ -59,7 +65,7 @@ function parse(token: string): { order: number[]; extra: boolean } | null {
     parts.shift();
   }
   if ([...nums, em, Number.isFinite(rc) ? rc : 0].some((n) => n > 0xffffffff)) return null;
-  return { order: [...nums, rc, em], extra: parts.length > 0 };
+  return { order: [...nums, rc, em], extra: plus !== -1 || parts.length > 0 };
 }
 
 const gdfuToken = (line: string): string | undefined =>
@@ -125,8 +131,9 @@ export const fakeGdfu: GdfuChecks = {
   gdfuAfterCheck(infoText, pinnedJson) {
     const info = parseBootInfo(infoText);
     const pin = readPin(pinnedJson);
-    const have = parse(gdfuToken(info.version) ?? "")?.order.join();
-    if (info.boardId !== pin.boardId || have !== parse(pin.version)?.order.join()) {
+    const have = parse(gdfuToken(info.version) ?? "");
+    const same = have?.extra === false && have.order.join() === parse(pin.version)?.order.join();
+    if (info.boardId !== pin.boardId || !same) {
       refuse("E_GDFU_NOT_APPLIED", "the update was not applied");
     }
   },

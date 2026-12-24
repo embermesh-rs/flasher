@@ -8,16 +8,17 @@
 // ops:  connect | identify | read | backup | flash | restore | erase | reset | backup-open | ctrl-ap
 //       otafix | otafix-check (nRF52840: the OTAFIX bootloader update, and its package dry run)
 //       otafix-finish (nRF52840: the update from the wipe on, after the updater went on earlier)
+//       The three otafix ops install GDFU instead when --lock is gdfu.lock.
 // See tools/hil/README.md.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { BENCH_TAG, benchKey, benchPath, serveBenchRelease } from "./bench-release.mjs";
 import { readBootDrive } from "./drive.mjs";
-import { installBoardSerial, installFakeSerial } from "./shim.mjs";
+import { installBoardSerial, installFakeSerial, portSerial, usbOfTty } from "./shim.mjs";
 import { installProbeUsb } from "./usb.mjs";
 import { makeUserPort } from "./userport.mjs";
 
@@ -82,6 +83,11 @@ const { values: a, positionals } = parseArgs({
     // Instructions (title substrings) the bench stops at: it cannot press a button. The op sees
     // the dialog closed. otafix: --stop-at-instruct "Double-press".
     "stop-at-instruct": { type: "string", multiple: true, default: [] },
+    // otafix: at an instruction to press a button, wait up to this many seconds for a person to
+    // press it (the board's USB port shows up).
+    "wait-press": { type: "string" },
+    // otafix with a GDFU lock: install the version already there again (to change the radio band).
+    reinstall: { type: "boolean", default: false },
     // BENCH ONLY (otafix): accept an installed bootloader EQUAL to the pinned one, so the update
     // can be re-run on a board that already has it. The shipped rule (em-web otafixCheck: the
     // installed version must be lower) is untouched; only this process's injected em is wrapped.
@@ -132,6 +138,37 @@ const server = await createServer({
 });
 let code = 0;
 let driver = null;
+
+/** EmberMesh's own USB vendor id: its app and the maintenance tool, never a bootloader. */
+const EMBERMESH_VID = 0x2fe3;
+
+/**
+ * Whether the board with this serial shows its bootloader's port. The maintenance tool keeps the
+ * same serial and can still be on USB after the bootloader update, so its port does not count.
+ */
+function bootloaderPortThere(usbSerial) {
+  const dir = "/dev/serial/by-id";
+  if (!existsSync(dir)) return false;
+  return readdirSync(dir).some((n) => {
+    if (portSerial(n) !== usbSerial) return false;
+    try {
+      return usbOfTty(join(dir, n)).usbVendorId !== EMBERMESH_VID;
+    } catch {
+      return false; // the port went away while it was read
+    }
+  });
+}
+
+/** Wait for the bootloader's port of the board with this serial: a person pressed its button. */
+async function waitForPort(usbSerial, seconds) {
+  const until = Date.now() + seconds * 1000;
+  log(`WAITING up to ${seconds} s for a person to press the button`);
+  while (Date.now() < until) {
+    if (bootloaderPortThere(usbSerial)) return;
+    await new Promise((done) => setTimeout(done, 500));
+  }
+  throw new Error(`nobody pressed the button within ${seconds} s`);
+}
 let userPort = null;
 
 /**
@@ -228,13 +265,22 @@ try {
       // The manifest's bootloader object from the lock entry of this board, as release-manifest.py
       // writes it.
       const lock = JSON.parse(readFileSync(a.lock, "utf8"));
-      const pin = lock.entries.find((e) => e.board === board.name);
-      if (pin === undefined) throw new Error(`${a.lock} has no entry for ${board.name}`);
+      const gdfu = lock.name === "GDFU";
+      // A board can have several entries (XIAO and XIAO Sense, and GDFU's bands): the package's
+      // file name says which.
+      const pin = lock.entries.find(
+        (e) =>
+          e.board === board.name &&
+          basename(a.updater).startsWith(`${e.file}${gdfu ? `_${e.band}` : ""}_update-`),
+      );
+      if (pin === undefined) {
+        throw new Error(`${a.lock} has no entry of ${board.name} for ${basename(a.updater)}`);
+      }
       const up = new Uint8Array(readFileSync(a.updater));
       files.push({
         path: benchPath(a.updater, true),
         bytes: up,
-        kind: "otafix-dfu",
+        kind: gdfu ? "gdfu-dfu" : "otafix-dfu",
         board: board.name,
         role: null,
         sdReq: sdReq(up),
@@ -246,6 +292,7 @@ try {
           upstreamUrl: pin.url,
           upstreamSha256: pin.sha256,
           replacesBoardIds: pin.replaces_board_ids,
+          ...(gdfu ? { band: pin.band } : {}),
         },
       });
       const wb = new Uint8Array(readFileSync(a.wipe));
@@ -292,6 +339,7 @@ try {
     drive: nrf ? () => readBootDrive(a.serial, log) : null,
     stopAt: a["stop-at-instruct"],
     allowUnknownBootloader: a["allow-unknown-bootloader"],
+    waitPress: a["wait-press"] === undefined ? null : () => waitForPort(a.serial, Number(a["wait-press"])),
   }));
   const ctrl = new AbortController();
   process.on("SIGINT", () => ctrl.abort());
@@ -518,7 +566,9 @@ try {
       const { startPayload, eraseWaitMs } = await load("/src/drivers/nrf52/dfu.ts");
       const { parseInitPacket } = await load("/src/drivers/nrf52/dfupkg.ts");
       const { otafixVerdict, otafixNotApplied } = await load("/src/ops/otafix-rules.ts");
+      const { gdfuVerdict, gdfuNotApplied } = await load("/src/ops/gdfu-rules.ts");
       const pinned = updaterImg.entry.bootloader;
+      const gdfu = updaterImg.entry.kind === "gdfu-dfu";
       log(`bootloader object: ${JSON.stringify(pinned)}`);
       for (const [img, label] of [
         [updaterImg, "bootloader"],
@@ -538,9 +588,12 @@ try {
       }
       if (a.info) {
         const text = readFileSync(a.info, "utf8");
-        const v = otafixVerdict(board.name, text, pinned);
-        log(`otafixCheck(${a.info}): ${v.ok ? `ok ${JSON.stringify(v.plan)}` : `refused ${v.code}: ${v.why}`}`);
-        log(`otafixAfterCheck on the same text: ${otafixNotApplied(text, pinned) ?? "applied"}`);
+        const v = gdfu
+          ? gdfuVerdict(board.name, text, pinned, a.reinstall)
+          : otafixVerdict(board.name, text, pinned);
+        log(`${gdfu ? "gdfuCheck" : "otafixCheck"}(${a.info}): ${v.ok ? `ok ${JSON.stringify(v.plan)}` : `refused ${v.code}: ${v.why}`}`);
+        const not = (gdfu ? gdfuNotApplied : otafixNotApplied)(text, pinned);
+        log(`after-check on the same text: ${not ?? "applied"}`);
       }
     } else {
       const { otafixUpdate } = await load("/src/ops/otafix.ts");
@@ -553,8 +606,9 @@ try {
           after: a.after,
           install: a["no-app"] ? null : releaseImage,
           wipe: wipeImg,
-          // The op itself is the person's choice of OTAFIX.
+          // The op itself is the person's choice of OTAFIX (or, with a GDFU lock, of GDFU).
           replaceGdfu: true,
+          reinstall: a.reinstall,
           ...(a.out
             ? {
                 passphrase: passphrase(),
