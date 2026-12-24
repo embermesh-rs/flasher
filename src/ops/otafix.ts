@@ -65,7 +65,15 @@ import { gdfuNotApplied, gdfuVerdict } from "./gdfu-rules";
 import { opsDeps } from "./deps";
 import { otafixNotApplied, otafixVerdict } from "./otafix-rules";
 import { openBackup } from "./restore";
-import { bootKindOf, journalRead, sha256Hex, type JournalEntry } from "./session";
+import {
+  bootKindOf,
+  completeBackup,
+  hasPartialData,
+  journalRead,
+  setPartialData,
+  sha256Hex,
+  type JournalEntry,
+} from "./session";
 import type { OtafixRequest, SaveFile, Session } from "./types";
 
 /** The base request plus the board's wipe package and an optional save of the backup. */
@@ -299,6 +307,7 @@ async function wipeAndInstall(
     app: InstallImage | null;
     after: "restore" | "fresh";
     data: Map<BackupFileName, Uint8Array>;
+    deviceId: string;
     saved: boolean;
     boot: BootKind;
   },
@@ -306,6 +315,8 @@ async function wipeAndInstall(
 ): Promise<void> {
   // 7. Wipe; it resets into UF2 mode, or the user brings USB back.
   run.step("wipe", true);
+  // From here until the data is back, or is shown to be gone, what the node holds is not its data.
+  setPartialData(o.deviceId, true);
   await d.install(o.wipe, ctx);
   await bringBackUsb(d, "The wipe tool has run.", o.boot, o.saved, ctx);
 
@@ -332,7 +343,8 @@ async function wipeAndInstall(
       return data === undefined ? [] : [{ file: f, data }];
     });
     await d.writeData(writes, ctx);
-  }
+    if (writes.length === files.length) setPartialData(o.deviceId, false);
+  } else setPartialData(o.deviceId, false);
 
   // 10. The app, or the wipe tool again.
   if (o.app !== null) {
@@ -453,6 +465,7 @@ export async function otafixUpdate(
     const b = await takeBackup(d, id, s, ctx);
     run.setDevice(b.deviceId);
     try {
+      if (b.partial === true && r.after === "restore") throw partialData();
       if (r.save !== undefined) {
         run.step("save backup", false);
         await saveBackup(b, r.passphrase ?? null, r.save, id.source, ctx);
@@ -522,7 +535,12 @@ export async function otafixUpdate(
     }
 
     const data = b.files;
-    await wipeAndInstall(d, run, { wipe, app, after: r.after, data, saved, boot: kind }, ctx);
+    await wipeAndInstall(
+      d,
+      run,
+      { wipe, app, after: r.after, data, deviceId: b.deviceId, saved, boot: kind },
+      ctx,
+    );
   });
 }
 
@@ -627,19 +645,32 @@ export async function otafixFinish(
         );
       }
       run.setDevice(devId);
-      const earlier = s.current(d.board.name, devId);
+      const earlier = completeBackup(s, d.board.name, devId);
       held.earlier = earlier === null ? null : copyFiles(earlier.files);
+      const partial = hasPartialData(devId);
+      if (partial && r.after === "restore" && file === null && earlier === null) {
+        throw partialData();
+      }
+      let saved = file !== null || (earlier !== null && earlier.savedSha256 !== null);
 
       run.step("finish backup", false);
       const b = await takeBackup(d, id, s, ctx);
-      if (r.save !== undefined) {
+      const nowBlank = present(d).every((f) => isBlank(b.files.get(f)));
+      // Of a node that is wiped or holds only a part of its data, a new file would pass for its
+      // backup: the complete one is what gets saved, unless it is in a file already.
+      const gone = partial || (nowBlank && earlier !== null);
+      const toSave = !gone ? b : saved ? null : (earlier ?? b);
+      if (r.save !== undefined && toSave !== null) {
         run.step("finish save backup", false);
-        await saveBackup(b, r.passphrase ?? null, r.save, id.source, ctx);
+        await saveBackup(toSave, r.passphrase ?? null, r.save, id.source, ctx);
+        saved = true;
+      } else if (toSave === null) {
+        ctx.log("info", "No new backup file: your complete backup is in a file already.");
       }
 
       // The earlier backup in the tab is used only when the node's data is gone (the run stopped
-      // after the wipe); while the data is still there, it is what goes back.
-      const nowBlank = present(d).every((f) => isBlank(b.files.get(f)));
+      // after the wipe) or partial; while the data is still there, it is what goes back.
+      const fromTab = held.earlier;
       if (file !== null) {
         const from = (file.meta.device ?? "").toUpperCase();
         if (from !== b.deviceId.toUpperCase()) {
@@ -648,15 +679,31 @@ export async function otafixFinish(
             `This backup is from device ${file.meta.device ?? "unknown"}, but this is ${b.deviceId}. Nothing was wiped. Open the backup of this node, or finish without a file.`,
           );
         }
+        if (!partial) {
+          // The file is opened because the node's data is not to be trusted, and any backup of it
+          // in this tab may be as incomplete: none of them goes back in its place later.
+          for (const x of s.backups) {
+            if (x.board === b.board && x.deviceId === b.deviceId) x.partial = true;
+          }
+        }
         held.data = copyFiles(file.files);
         ctx.log("info", "The data goes back from the backup file you opened.");
-      } else if (nowBlank && held.earlier !== null) {
+      } else if ((nowBlank || partial) && held.earlier !== null) {
         held.data = held.earlier;
         held.earlier = null;
         ctx.log("info", "The data goes back from the backup taken earlier in this tab.");
       } else {
         held.data = copyFiles(b.files);
         ctx.log("info", "The data goes back from the backup just taken.");
+      }
+      if (file !== null || held.data === fromTab) {
+        // What was just read is not what goes back. Of a node known to be partial it is worth
+        // nothing; otherwise it stays in the tab, but never as this node's complete backup.
+        b.partial = true;
+        if (partial && b.savedSha256 === null) {
+          s.backups.splice(0, s.backups.length, ...s.backups.filter((x) => x !== b));
+          for (const f of b.files.values()) f.fill(0);
+        }
       }
       const data = held.data;
       if (r.after === "restore" && present(d).every((f) => isBlank(data.get(f)))) {
@@ -674,7 +721,8 @@ export async function otafixFinish(
           app,
           after: r.after,
           data,
-          saved: b.savedSha256 !== null || file !== null,
+          deviceId: b.deviceId,
+          saved,
           boot: kind,
         },
         ctx,
@@ -685,6 +733,14 @@ export async function otafixFinish(
     if (held.data !== null) for (const f of held.data.values()) f.fill(0);
     if (held.earlier !== null) for (const f of held.earlier.values()) f.fill(0);
   }
+}
+
+/** Refused: the only data at hand is what a stopped run left on the node. */
+function partialData(): OpError {
+  return new OpError(
+    "E_PARTIAL_DATA",
+    "An earlier run stopped before all of this node's data was back, so the node holds only a part of it. Nothing was wiped. Open the backup file you saved before that to finish the update, or put the data back with Restore first.",
+  );
 }
 
 function copyFiles(m: Map<BackupFileName, Uint8Array>): Map<BackupFileName, Uint8Array> {

@@ -6,6 +6,7 @@ import { localImage } from "../../src/catalog/manifest";
 import { WIPE_EXT_TEXT } from "../../src/drivers/nrf52/driver";
 import { bluetoothDfuText, doublePressText, lowerFirst } from "../../src/drivers/nrf52/hints";
 import { DeviceError } from "../../src/drivers/types";
+import { backup } from "../../src/ops/backup";
 import { OpError } from "../../src/ops/common";
 import { erase } from "../../src/ops/erase";
 import { flash } from "../../src/ops/flash";
@@ -18,12 +19,13 @@ import {
   type OtafixFinishRequestNrf,
 } from "../../src/ops/otafix";
 import { restore } from "../../src/ops/restore";
-import { journalRead, type JournalEntry } from "../../src/ops/session";
+import { hasPartialData, journalRead, type JournalEntry } from "../../src/ops/session";
 import { loadBoardData } from "../../src/wasm/em";
 import * as em from "../../vendor/em-web/em_web.js";
+import type { RestoreRequest } from "../../src/ops/types";
 import { NRF_PAGE } from "../board-pages";
 import { currentUf2 } from "../drivers/nrf52/fake-nrf";
-import { NrfRig, PIN, RAK, STOCK_ID, startsWith } from "./nrf-rig";
+import { NrfRig, PIN, RAK, SD, STOCK_ID, infoText, startsWith } from "./nrf-rig";
 import { PASS, journal, useOps } from "./setup";
 
 vi.mock("../../src/config/keys", async () => (await import("./keys-mock")).mock);
@@ -752,6 +754,365 @@ describe("nRF52 OTAFIX update: the board comes back only after a double-press", 
     expect(journal()).toBeNull();
   });
 
+  describe("after a run that stopped with the data not all back", () => {
+    const ID = "0123456789ABCDEF";
+    type Regions = ReturnType<NrfRig["regions"]>;
+    /** A driver whose data write stops after the first file. */
+    const cutOff = (r: NrfRig): ReturnType<NrfRig["driver"]> => {
+      const d = r.driver();
+      const write = d.writeData.bind(d);
+      d.writeData = async (writes, ctx) => {
+        await write(writes.slice(0, 1), ctx);
+        throw new DeviceError("SERIAL_LOST", "in-maint", "cut off");
+      };
+      return d;
+    };
+    /** A driver that stops right after the wipe, before any data goes back. */
+    const cutOffWiped = (r: NrfRig): ReturnType<NrfRig["driver"]> => {
+      const d = r.driver();
+      d.regionSha256 = () => Promise.reject(new DeviceError("SERIAL_LOST", "in-maint", "cut off"));
+      return d;
+    };
+    /** Requests that save to a file, and the files saved. */
+    function saving(): { files: Uint8Array[]; o: Partial<OtafixFinishRequestNrf> } {
+      const files: Uint8Array[] = [];
+      const save = (_n: string, b: Uint8Array): Promise<void> => {
+        files.push(b.slice());
+        return Promise.resolve();
+      };
+      return { files, o: { passphrase: PASS, save } };
+    }
+    async function stopped(
+      how = cutOff,
+    ): Promise<{ r: NrfRig; before: Regions; file: Uint8Array }> {
+      const r = await rig();
+      const before = r.regions();
+      const { files, o } = saving();
+      await failure(otafixUpdate(how(r), otafixReq(r, o), r.session, r.ctx().ctx));
+      expect(hasPartialData(ID)).toBe(true);
+      expect(r.regions()).not.toEqual(before);
+      const file = files[0];
+      if (file === undefined) throw new Error("nothing saved");
+      return { r, before, file };
+    }
+    function done(r: NrfRig, before: Regions): void {
+      expect(r.regions()).toEqual(before);
+      expect(hasPartialData(ID)).toBe(false);
+      expect(journal()).toBeNull();
+      expect(r.fb.now).toBe("app");
+    }
+
+    it.each([
+      ["while writing", cutOff],
+      ["right after the wipe", cutOffWiped],
+    ])("Finish uses this tab's complete backup, stopped %s, however often", async (_n, how) => {
+      const { r, before } = await stopped(how);
+      const { files, o } = saving();
+      for (const again of [cutOff, cutOffWiped, cutOff]) {
+        await failure(otafixFinish(again(r), otafixReq(r, o), r.session, r.ctx().ctx));
+        expect(hasPartialData(ID)).toBe(true);
+      }
+      const t = r.ctx();
+      await otafixFinish(r.driver(), otafixReq(r, o), r.session, t.ctx);
+      expect(t.logs.some((l) => l.text.includes("taken earlier in this tab"))).toBe(true);
+      // The complete backup is in a file already: no file of the partial data is made.
+      expect(files).toEqual([]);
+      done(r, before);
+    });
+
+    it("Finish saves the complete backup when it is in no file yet", async () => {
+      const { r, before } = await stopped();
+      const mine = r.session.current(RAK, null);
+      if (mine === null) throw new Error("no backup in the tab");
+      mine.savedSha256 = null;
+      const { files, o } = saving();
+      await otafixFinish(r.driver(), otafixReq(r, o), r.session, r.ctx().ctx);
+      done(r, before);
+      const [file] = files;
+      if (file === undefined) throw new Error("nothing saved");
+      for (const reg of r.fb.regions.values()) reg.fill(0xff);
+      await restore(
+        r.driver(),
+        {
+          archive: file,
+          passphrase: PASS,
+          mode: "data-only",
+          app: "keep",
+          cloneIdentity: false,
+        },
+        r.session,
+        r.ctx().ctx,
+      );
+      expect(r.regions()).toEqual(before);
+    });
+
+    it("Finish without the backup asks for the file, also after other operations", async () => {
+      const { r, before, file } = await stopped();
+      r.session.clear();
+      const wipes = r.wipes;
+      const refused = async (): Promise<void> => {
+        const e = await failure(otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+        expect(e.code).toBe("E_PARTIAL_DATA");
+        expect(r.wipes).toBe(wipes);
+      };
+      await refused();
+      await refused();
+      // A run with the file that is cut off leaves nothing complete in the tab.
+      await failure(
+        otafixFinish(
+          cutOff(r),
+          otafixReq(r, { archive: { bytes: file, passphrase: PASS } }),
+          r.session,
+          r.ctx().ctx,
+        ),
+      );
+      const e = await failure(otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+      expect(e.code).toBe("E_PARTIAL_DATA");
+      // A backup of the node clears the journal, but not the note about its data.
+      const t = r.ctx();
+      await backup(
+        r.driver(),
+        { passphrase: PASS, save: () => Promise.resolve() },
+        r.session,
+        t.ctx,
+      );
+      expect(t.logs.some((l) => l.text.includes("holds only a part"))).toBe(true);
+      const again = await failure(otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+      expect(again.code).toBe("E_PARTIAL_DATA");
+      await otafixFinish(
+        r.driver(),
+        otafixReq(r, { archive: { bytes: file, passphrase: PASS } }),
+        r.session,
+        r.ctx().ctx,
+      );
+      done(r, before);
+    });
+
+    it("a backup in between does not replace the complete one", async () => {
+      const { r, before } = await stopped();
+      await backup(
+        r.driver(),
+        { passphrase: PASS, save: () => Promise.resolve() },
+        r.session,
+        r.ctx().ctx,
+      );
+      await otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+      done(r, before);
+    });
+
+    it("Finish can start fresh, and Restore puts the data back", async () => {
+      const a = await stopped();
+      a.r.session.clear();
+      await otafixFinish(
+        a.r.driver(),
+        otafixReq(a.r, { after: "fresh" }),
+        a.r.session,
+        a.r.ctx().ctx,
+      );
+      expect(hasPartialData(ID)).toBe(false);
+
+      const { r, before, file } = await stopped();
+      await restore(
+        r.driver(),
+        {
+          archive: file,
+          passphrase: PASS,
+          mode: "data-only",
+          app: "keep",
+          cloneIdentity: false,
+        },
+        r.session,
+        r.ctx().ctx,
+      );
+      expect(r.regions()).toEqual(before);
+      expect(hasPartialData(ID)).toBe(false);
+    });
+
+    it("erasing all the data ends it: by Erase, or by an install that starts fresh", async () => {
+      const a = await stopped();
+      await erase(a.r.driver(), { files: ["lfs.bin"] }, a.r.session, a.r.ctx().ctx);
+      expect(hasPartialData(ID)).toBe(true);
+      await erase(a.r.driver(), { files: ["bond.bin", "lfs.bin"] }, a.r.session, a.r.ctx().ctx);
+      expect(hasPartialData(ID)).toBe(false);
+
+      const { r } = await stopped();
+      await flash(
+        r.driver(),
+        { image: r.images.app, role: null, keepData: false, skipBackup: true },
+        r.session,
+        r.ctx().ctx,
+      );
+      expect(hasPartialData(ID)).toBe(false);
+    });
+
+    const twice = async (r: NrfRig, before: Regions): Promise<void> => {
+      const o = saving().o;
+      await failure(otafixFinish(cutOff(r), otafixReq(r, o), r.session, r.ctx().ctx));
+      await otafixFinish(r.driver(), otafixReq(r, o), r.session, r.ctx().ctx);
+      done(r, before);
+    };
+
+    it("Finish puts the data back after a stopped update that was to start fresh", async () => {
+      for (const incomplete of [false, true]) {
+        const r = await rig();
+        const before = r.regions();
+        const d = cutOffWiped(r);
+        const o = { ...saving().o, after: "fresh" as const };
+        await failure(otafixUpdate(d, otafixReq(r, o), r.session, r.ctx().ctx));
+        // A wipe that left something behind: the rest is not the node's data either.
+        if (incomplete) [...r.fb.regions.values()].at(-1)?.set([1, 2, 3], 64);
+        await twice(r, before);
+      }
+    });
+
+    it("Finish puts the data back after all of it was erased in between", async () => {
+      const { r, before } = await stopped();
+      await erase(r.driver(), { files: ["bond.bin", "lfs.bin"] }, r.session, r.ctx().ctx);
+      await twice(r, before);
+    });
+
+    it("Finish puts the data back after an install that kept it, and a cut-off Restore", async () => {
+      const { r, before, file } = await stopped();
+      await flash(
+        r.driver(),
+        { image: r.images.app, role: null, keepData: true, skipBackup: true },
+        r.session,
+        r.ctx().ctx,
+      );
+      expect(hasPartialData(ID)).toBe(true);
+      const req = {
+        archive: file,
+        passphrase: PASS,
+        mode: "data-only" as const,
+        app: "keep" as const,
+        cloneIdentity: false,
+      };
+      await failure(restore(cutOff(r), req, r.session, r.ctx().ctx));
+      expect(hasPartialData(ID)).toBe(true);
+      r.fb.appArea.fill(0xff);
+      r.fb.appArea.set(r.fb.maintBin);
+      r.fb.doubleTap();
+      await twice(r, before);
+    });
+
+    it.each([
+      ["wiped", (a: Uint8Array) => a.fill(0xff)],
+      ["part written", (a: Uint8Array, i: number) => (i === 0 ? a : a.fill(0xff))],
+    ])(
+      "in a new tab with a node left %s: a cut-off Finish with the file needs it again",
+      async (_n, left) => {
+        const { r, before, file } = await stopped();
+        r.session.clear();
+        sessionStorage.clear();
+        [...r.fb.regions.values()].forEach((a, i) => left(a, i));
+        const archive = { bytes: file, passphrase: PASS };
+        await failure(otafixFinish(cutOff(r), otafixReq(r, { archive }), r.session, r.ctx().ctx));
+        const e = await failure(otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+        expect(e.code).toBe("E_PARTIAL_DATA");
+        await otafixFinish(r.driver(), otafixReq(r, { archive }), r.session, r.ctx().ctx);
+        done(r, before);
+      },
+    );
+
+    const dataOnly = (archive: Uint8Array): RestoreRequest => ({
+      archive,
+      passphrase: PASS,
+      mode: "data-only",
+      app: "keep",
+      cloneIdentity: false,
+    });
+    /** The node left in the maint tool, double-pressed into its bootloader. */
+    const toDrive = (r: NrfRig): void => {
+      r.fb.appArea.fill(0xff);
+      r.fb.appArea.set(r.fb.maintBin);
+      r.fb.doubleTap();
+    };
+
+    it.each([false, true])(
+      "a Restore cut off after everything was erased is not taken for the node's data (backup between: %s)",
+      async (between) => {
+        const { r, before, file } = await stopped();
+        await erase(r.driver(), { files: ["bond.bin", "lfs.bin"] }, r.session, r.ctx().ctx);
+        expect(hasPartialData(ID)).toBe(false);
+        await failure(restore(cutOff(r), dataOnly(file), r.session, r.ctx().ctx));
+        expect(hasPartialData(ID)).toBe(true);
+        toDrive(r);
+        const names: string[] = [];
+        const save = (n: string): Promise<void> => {
+          names.push(n);
+          return Promise.resolve();
+        };
+        if (between) {
+          await backup(r.driver(), { passphrase: PASS, save }, r.session, r.ctx().ctx);
+          expect(names[0]).toMatch(/^PARTIAL-/);
+          toDrive(r);
+        }
+        await otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+        done(r, before);
+      },
+    );
+
+    it("a Restore that writes nothing, or all of it, leaves a healthy node unmarked", async () => {
+      const { r, before, file } = await stopped();
+      await restore(r.driver(), dataOnly(file), r.session, r.ctx().ctx);
+      const d = r.driver();
+      d.writeData = () => Promise.reject(new DeviceError("SERIAL_LOST", "in-maint", "cut off"));
+      await failure(restore(d, dataOnly(file), r.session, r.ctx().ctx));
+      expect(hasPartialData(ID)).toBe(false);
+      expect(r.regions()).toEqual(before);
+    });
+
+    it("in a new tab, an unsaved backup of a part-written node never goes back", async () => {
+      const { r, before, file } = await stopped();
+      r.session.clear();
+      sessionStorage.clear();
+      const no = {
+        passphrase: PASS,
+        save: () => Promise.reject(new OpError("E_BAD_REQUEST", "cancelled")),
+      };
+      await failure(backup(r.driver(), no, r.session, r.ctx().ctx));
+      expect(r.session.backups).toHaveLength(1);
+      toDrive(r);
+      const archive = { bytes: file, passphrase: PASS };
+      await failure(otafixFinish(cutOff(r), otafixReq(r, { archive }), r.session, r.ctx().ctx));
+      const e = await failure(otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+      expect(e.code).toBe("E_PARTIAL_DATA");
+      await otafixFinish(r.driver(), otafixReq(r, { archive }), r.session, r.ctx().ctx);
+      done(r, before);
+    });
+
+    it("Finish saves no blank backup after everything was erased", async () => {
+      const { r, before } = await stopped();
+      await erase(r.driver(), { files: ["bond.bin", "lfs.bin"] }, r.session, r.ctx().ctx);
+      const { files, o } = saving();
+      await otafixFinish(r.driver(), otafixReq(r, o), r.session, r.ctx().ctx);
+      expect(files).toEqual([]);
+      done(r, before);
+    });
+
+    it("a backup file of partial data says so in its name", async () => {
+      const { r } = await stopped();
+      const names: string[] = [];
+      const save = (n: string): Promise<void> => {
+        names.push(n);
+        return Promise.resolve();
+      };
+      await backup(r.driver(), { passphrase: PASS, save }, r.session, r.ctx().ctx);
+      expect(names).toHaveLength(1);
+      expect(names[0]).toMatch(/^PARTIAL-/);
+    });
+
+    it("Update refuses to take the partial data for the node's own", async () => {
+      const { r } = await stopped();
+      // As if the old bootloader were back, so the update applies.
+      r.fb.infoText = infoText("0.6.1", STOCK_ID, "RAK4631", SD);
+      const { updates, wipes } = r;
+      const e = await failure(otafixUpdate(r.driver(), otafixReq(r), r.session, r.ctx().ctx));
+      expect(e.code).toBe("E_PARTIAL_DATA");
+      expect([r.updates, r.wipes]).toEqual([updates, wipes]);
+    });
+  });
+
   describe("Finish from the bootloader with a tool in the app area", () => {
     // The new bootloader is on the drive already; the board was double-pressed into it.
     async function inBootloader(app: (r: NrfRig) => Uint8Array): Promise<NrfRig> {
@@ -776,21 +1137,38 @@ describe("nRF52 OTAFIX update: the board comes back only after a double-press", 
       expect(r.fb.now).toBe("app");
     });
 
-    it("still refuses another app, or a tool followed by stray data", async () => {
-      const other = await inBootloader(() => Uint8Array.from({ length: 9000 }, (_, i) => i | 1));
+    it.each(["maint", "wipe"])(
+      "proceeds when the rest of a longer app follows the %s tool",
+      async (tool) => {
+        const r = await inBootloader((x) => {
+          const bin = tool === "maint" ? x.fb.maintBin : x.wipeBin;
+          const area = new Uint8Array(60000).fill(0x42);
+          area.set(bin);
+          return area;
+        });
+        expect(r.appBin.length).toBeLessThan(60000);
+        await otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+        expect(r.fb.now).toBe("app");
+        expect(startsWith(r.fb.appArea, r.appBin)).toBe(true);
+        // Nothing of the old app is left behind the new one.
+        expect(r.fb.appArea.subarray(r.appBin.length).every((b) => b === 0xff)).toBe(true);
+      },
+    );
+
+    it.each<[string, (r: NrfRig) => Uint8Array]>([
+      ["another app", () => Uint8Array.from({ length: 9000 }, (_, i) => i | 1)],
+      [
+        "an app that differs from the tool in its last byte",
+        (r) => r.fb.maintBin.map((b, i, all) => (i === all.length - 1 ? b ^ 1 : b)),
+      ],
+    ])("still refuses %s", async (_name, app) => {
+      const other = await inBootloader(app);
       const e = await failure(
         otafixFinish(other.driver(), otafixReq(other), other.session, other.ctx().ctx),
       );
       expect(e.code).toBe("E_REFUSED");
       expect(e.message).toContain("runs an app");
       expect(other.fb.dfus).toEqual([]);
-
-      const stray = await inBootloader((x) => x.fb.maintBin);
-      stray.fb.appArea[stray.fb.maintBin.length + 10] = 0x42;
-      const e2 = await failure(
-        otafixFinish(stray.driver(), otafixReq(stray), stray.session, stray.ctx().ctx),
-      );
-      expect(e2.code).toBe("E_REFUSED");
     });
   });
 

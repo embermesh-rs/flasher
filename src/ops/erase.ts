@@ -16,7 +16,8 @@ import {
   saveBackup,
   takeBackup,
 } from "./common";
-import { putBackAfter } from "./flash";
+import { dataFiles, putBackAfter } from "./flash";
+import { setPartialData } from "./session";
 import type { EraseRequest, SaveFile, Session } from "./types";
 
 /**
@@ -90,6 +91,7 @@ export async function erase(
     run.step("erase", true);
     try {
       await d.eraseData(r.files, ctx);
+      if (dataFiles(d).every((f) => r.files.includes(f))) setPartialData(b.deviceId, false);
     } catch (e) {
       if (!nrf) throw e;
       await putBackAfter(
