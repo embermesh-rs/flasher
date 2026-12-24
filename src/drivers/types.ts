@@ -2,6 +2,7 @@
 /// <reference types="w3c-web-usb" />
 import type { BackupFileName, BoardInfo, Chip, Region } from "../wasm/types";
 import type { EspNode } from "./esp-board";
+import type { AppVerdict } from "./nrf52/app-proof";
 
 /**
  * What the running firmware said about itself (Connect only, read-only). `version` is in the
@@ -30,6 +31,11 @@ export interface Identity {
    * Text from the drive. Absent when known, or when the drive was not read (Connect).
    */
   unknownBootloader?: string;
+  /**
+   * nRF52840, from `identify`: whether the app area holds a complete app the page can name. If
+   * not, the node's data is unproven (ops/unproven.ts). Absent when the drive was not read.
+   */
+  app?: AppVerdict;
   /** Connect's read of the running firmware: null when asked and not reported, absent when not asked. */
   version?: NodeVersion | null;
   /** ESP32-S3: which board the node's table and app are for; null when em-web cannot tell. */
@@ -45,6 +51,13 @@ export interface RunCtx {
   log(level: "info" | "warn" | "error", text: string): void; // never payload bytes or keys
   ui: UserPort;
 }
+/**
+ * What the user went on with: a backup file opened in the dialog, or what was at hand already
+ * (the data on the node, or the file the question was about).
+ */
+export type DataChoice =
+  { from: "file"; name: string; bytes: Uint8Array; passphrase: string | null } | { from: "hand" };
+
 export interface UserPort {
   // implemented in ui/userport.ts; gestures happen in its buttons
   pickPort(r: { purpose: string; filters: SerialPortFilter[] }): Promise<SerialPort>;
@@ -61,6 +74,19 @@ export interface UserPort {
     action?: string;
     cancel?: string;
   }): Promise<boolean>;
+  /**
+   * Which data goes onto the node: opening a backup file (`open`, the default) or going on with
+   * what is at hand (`goOn`; the default with `goOnFirst`). `error`: why the file opened last
+   * cannot be used. Null: cancelled.
+   */
+  chooseData(r: {
+    title: string;
+    body: string;
+    open: string;
+    goOn: string;
+    goOnFirst?: boolean;
+    error?: string;
+  }): Promise<DataChoice | null>;
   /** WebUSB requestDevice() inside a user gesture (the nRF54L15's on-board CMSIS-DAP probe). */
   pickUsbDevice?(r: { purpose: string; filters: USBDeviceFilter[] }): Promise<USBDevice>;
 }
@@ -85,6 +111,25 @@ export interface WriteOptions {
    * before the write. What is written is still read back and compared.
    */
   skipPreRead?: boolean;
+  /**
+   * nRF52: with these files the node's data is complete. What an earlier run left unfinished in
+   * the other files stays as it is, and the user agreed to that (ops/unproven.ts).
+   */
+  settled?: boolean;
+}
+export interface InstallOptions {
+  /**
+   * nRF52: the data is what the run or the user wants under this image, though a run left some of
+   * it unfinished: it was wiped on purpose, or the user agreed to keep it (ops/unproven.ts).
+   * Without this the driver refuses an app then.
+   */
+  settled?: boolean;
+  /**
+   * nRF52: only the bootloader drive speaks for this app: the app was read from it, or the node
+   * keeps its own data, which was judged by the drive before the maint tool had answered. The
+   * driver then asks first, unless the drive is shown to be of the node on the port.
+   */
+  byDrive?: boolean;
 }
 export interface DeviceDriver {
   readonly board: BoardInfo;
@@ -104,7 +149,7 @@ export interface DeviceDriver {
     o?: WriteOptions,
   ): Promise<void>;
   eraseData(files: BackupFileName[], ctx: RunCtx): Promise<void>; // 0xFF + verify blank
-  install(img: InstallImage, ctx: RunCtx): Promise<void>;
+  install(img: InstallImage, ctx: RunCtx, o?: InstallOptions): Promise<void>;
   eraseChip?(ctx: RunCtx): Promise<void>; // ESP recover only
   reset(ctx: RunCtx): Promise<void>;
   /**
@@ -114,7 +159,7 @@ export interface DeviceDriver {
    */
   startApp?(): Promise<void>;
   /**
-   * nRF52: after `reset`, where the board was left because there was no app to put back
+   * nRF52: after `reset`, where the board was left because no app was put back
    * (null or absent: the app is running, or the user was asked to restart the board).
    */
   readonly leftWithoutApp?: "bootloader" | "maint" | null;

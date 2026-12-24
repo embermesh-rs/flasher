@@ -86,6 +86,14 @@ describe("describeError", () => {
     expect(nrf).toContain("use Install to put firmware on it, or Restore with your backup file");
     expect(describeError(e, ESP).text).toContain("use Recover with your backup file");
   });
+  it("names Finish bootloader update wherever a cut bootloader update left the node", () => {
+    for (const state of ["interrupted", "in-maint", "in-bootloader"] as const) {
+      expect(stateAdvice(state, NRF, "otafix")).toContain(
+        'choose "Finish bootloader update" on the Bootloader tab',
+      );
+      expect(stateAdvice(state, NRF, "flash")).not.toContain("Finish bootloader update");
+    }
+  });
   it("hints at the passphrase for a failed decrypt", () => {
     expect(describeError(new BackupError("E_DECRYPT", "Could not decrypt.")).text).toMatch(
       /Check the passphrase/,

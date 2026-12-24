@@ -23,8 +23,6 @@ export function bootKindOf(e: JournalEntry): BootKind {
   return e.boot ?? "otafix";
 }
 export const JOURNAL_KEY = "embermesh.journal";
-/** The device ids whose data is not whole, as a JSON list (`setPartialData`). */
-export const PARTIAL_KEY = "embermesh.partial-data";
 
 const OPS: readonly JournalOp[] = ["flash", "backup", "restore", "erase", "recover", "otafix"];
 function isOp(x: unknown): x is JournalOp {
@@ -70,30 +68,36 @@ export class MemorySession implements Session {
 const isData = (name: BackupFileName): boolean => name !== "app.bin";
 
 /** Whether every data file in this backup is erased flash: it was read from a wiped node. */
-function isWiped(b: SessionBackup): boolean {
+export function isWiped(b: SessionBackup): boolean {
   const data = [...b.files].filter(([name]) => isData(name));
   return data.length > 0 && data.every(([, f]) => f.every((x) => x === 0xff));
 }
 
 /**
  * Whether `b`, a newer backup, takes the place of `x`: only of the same node, and only when `x`
- * was saved to a file (an unsaved one may be the only copy). A partial backup, or one of a wiped
- * node, takes the place of partial ones only.
+ * was saved to a file (an unsaved one may be the only copy). An unverified backup, or one of a
+ * wiped node, takes the place of unverified ones only, and never of one kept for Finish.
  */
 export function replacedBy(x: SessionBackup, b: SessionBackup): boolean {
   if (x.board !== b.board || x.deviceId !== b.deviceId || x.savedSha256 === null) return false;
-  return x.partial === true || (b.partial !== true && !isWiped(b));
+  if (b.unverified === undefined && !isWiped(b)) return true;
+  return x.unverified !== undefined && x.forFinish !== true;
 }
 
-/** The newest backup of this node that holds all of its data (not partial, not wiped). */
-export function completeBackup(s: Session, board: string, deviceId: string): SessionBackup | null {
-  const id = deviceId.toUpperCase();
-  for (let i = s.backups.length - 1; i >= 0; i--) {
-    const b = s.backups[i];
-    if (b?.board !== board || b.deviceId.toUpperCase() !== id) continue;
-    if (b.partial !== true && !isWiped(b)) return b;
-  }
-  return null;
+function sameNode(b: SessionBackup, board: string, deviceId: string | null): boolean {
+  return (
+    b.board === board && (deviceId === null || b.deviceId.toUpperCase() === deviceId.toUpperCase())
+  );
+}
+
+/** The backup of the bootloader update that stopped in this tab, of this very node. */
+export function backupForFinish(s: Session, board: string, deviceId: string): SessionBackup | null {
+  return s.backups.find((b) => b.forFinish === true && sameNode(b, board, deviceId)) ?? null;
+}
+
+/** That update is over, or something else changed the node since. Without an id: any node's. */
+export function clearForFinish(s: Session, board: string, deviceId: string | null): void {
+  for (const b of s.backups) if (sameNode(b, board, deviceId)) delete b.forFinish;
 }
 
 export function newSession(): MemorySession {
@@ -170,40 +174,6 @@ export function journalRead(s?: Storage): JournalEntry | null {
   if (boot !== undefined) out.boot = boot;
   if (unsent !== undefined) out.unsent = unsent;
   return out;
-}
-
-function partialIds(st: Storage): string[] {
-  try {
-    const v: unknown = JSON.parse(st.getItem(PARTIAL_KEY) ?? "[]");
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Note that this node's data is not whole: a bootloader update wiped it, or a restore began to
- * replace it, and not all of it is written yet. Kept apart from the journal, which every other operation replaces and clears. Off once the
- * data is back, or erased for good.
- */
-export function setPartialData(deviceId: string, on: boolean, s?: Storage): void {
-  const st = store(s);
-  if (!st) return;
-  const id = deviceId.toUpperCase();
-  const ids = partialIds(st).filter((x) => x !== id);
-  if (on) ids.push(id);
-  try {
-    if (ids.length === 0) st.removeItem(PARTIAL_KEY);
-    else st.setItem(PARTIAL_KEY, JSON.stringify(ids));
-  } catch {
-    // Storage full or blocked: best-effort, as the journal is.
-  }
-}
-
-/** Whether this node's data was left partly put back (`setPartialData`). */
-export function hasPartialData(deviceId: string, s?: Storage): boolean {
-  const st = store(s);
-  return st !== null && partialIds(st).includes(deviceId.toUpperCase());
 }
 
 export function journalClear(s?: Storage): void {

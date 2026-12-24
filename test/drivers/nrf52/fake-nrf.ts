@@ -10,10 +10,11 @@ import { crc32 } from "node:zlib";
 import { strToU8, zipSync } from "fflate";
 import { slipDecode, slipEncode } from "../../../src/drivers/nrf52/dfu";
 import { crc16, makeInitPacket } from "../../../src/drivers/nrf52/dfupkg";
-import type { RunCtx, UserPort } from "../../../src/drivers/types";
+import type { DataChoice, RunCtx, UserPort } from "../../../src/drivers/types";
 import { matchesFilters } from "../../../src/transport/serial";
 import type { BoardInfo } from "../../../src/wasm/types";
 import { FakePort, FakeSerial, asPort } from "../../transport/fake-serial";
+import { APP_TEXT, MAINT_TEXT, emImage, putImage } from "./images";
 
 // ---- em-maint frames -------------------------------------------------------------------------
 
@@ -77,8 +78,8 @@ const sha = (b: Uint8Array): Uint8Array => new Uint8Array(createHash("sha256").u
 
 // ---- UF2 and DFU packages --------------------------------------------------------------------
 
-/** CURRENT.UF2 as the bootloader shows it: every 256-byte block of [base, 0xD0000). */
-export function currentUf2(app: Uint8Array, base: number): Uint8Array {
+/** CURRENT.UF2 as the bootloader shows it: every 256-byte block of `app`, which starts at `base`. */
+export function currentUf2(app: Uint8Array, base: number, family = 0xada52840): Uint8Array {
   const n = app.length / 256;
   const out = new Uint8Array(n * 512);
   const v = new DataView(out.buffer);
@@ -91,7 +92,7 @@ export function currentUf2(app: Uint8Array, base: number): Uint8Array {
     v.setUint32(at + 16, 256, true);
     v.setUint32(at + 20, b, true);
     v.setUint32(at + 24, n, true);
-    v.setUint32(at + 28, 0xada52840, true);
+    v.setUint32(at + 28, family, true);
     out.set(app.subarray(b * 256, b * 256 + 256), at + 32);
     v.setUint32(at + 508, 0x0ab16f30, true);
   }
@@ -220,6 +221,13 @@ export class FakeBoard {
   loseWrites = 0;
   /** The DFU goes silent after this many data packets. */
   dfuSilentAfterData: number | null = null;
+  /**
+   * Called at each step that changes the flash: a DFU's START, its third data packet and its STOP,
+   * and each WRITE_SECTOR. "cut": the step itself is done, but the host hears nothing more of it.
+   */
+  onStep: (step: string) => "cut" | undefined = () => undefined;
+  /** maint takes and answers nothing (after a "cut" WRITE_SECTOR, until this is cleared). */
+  maintSilent = false;
   /** The maint board name and protocol reported by INFO. */
   maintBoard = "rak3401";
   protocol = 1;
@@ -231,7 +239,7 @@ export class FakeBoard {
 
   // DFU receiver state
   #expected = 1;
-  #image: number[] = [];
+  #image: Uint8Array[] = [];
   #dat: Uint8Array = new Uint8Array(0);
   #start: number[] = [0, 0, 0, 0];
   #dataPackets = 0;
@@ -251,7 +259,7 @@ export class FakeBoard {
     if (o.bootGranted === true) this.serial.granted.add(this.bootPort);
     if (o.maintGranted === true) this.serial.granted.add(this.maintPort);
     this.appArea = new Uint8Array(board.app.len).fill(0xff);
-    for (let i = 0; i < 50_000; i++) this.appArea[i] = (i * 13 + 7) & 0xff;
+    this.appArea.set(emImage(board.app.addr, 50_000, 13, APP_TEXT));
     for (const f of board.backupFiles) {
       const code =
         f.name === "bond.bin" ? 1 : f.name === "lfs.bin" ? 2 : f.name === "ext.bin" ? 3 : 0;
@@ -261,7 +269,7 @@ export class FakeBoard {
       this.regions.set(code, r);
       this.regionBase.set(code, f.addr);
     }
-    this.maintBin = Uint8Array.from({ length: 30_000 }, (_, i) => (i * 5 + 1) & 0xff);
+    this.maintBin = emImage(board.app.addr, 30_000, 5, MAINT_TEXT);
     this.appPort.onClosed = (baud) => {
       if (baud === 1200 && this.now === "app") {
         this.touches++;
@@ -307,7 +315,7 @@ export class FakeBoard {
 
   /** The app area's image as the maint image (what the board runs after the maint DFU). */
   runsMaint(): boolean {
-    return this.maintBin.every((b, i) => this.appArea[i] === b);
+    return Buffer.compare(this.maintBin, this.appArea.subarray(0, this.maintBin.length)) === 0;
   }
 
   /** A double-tap of reset: the bootloader. */
@@ -354,29 +362,41 @@ export class FakeBoard {
       if (op === 3) {
         const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
         this.#start = [4, 8, 12, 16].map((o) => pv.getUint32(o, true));
+        if (this.onStep("dfu start") === "cut") {
+          this.#silent = true;
+          return;
+        }
       }
       if (op === 1) this.#dat = payload.slice(4, payload.length - 2);
       if (op === 4) {
         this.#dataPackets++;
+        if (this.#dataPackets === 3 && this.onStep("dfu data") === "cut") {
+          this.dfuSilentAfterData = 2;
+        }
         if (this.dfuSilentAfterData !== null && this.#dataPackets > this.dfuSilentAfterData) {
-          // The image was half written: the app area is now invalid.
-          this.appArea.fill(0xff, 0, 4096);
+          // The image is half written, over the erased pages of all of it.
+          const size = this.#start[3] ?? 0;
+          if (this.#start[0] === 4) putImage(this.appArea, new Uint8Array(size), 0);
+          this.appArea.set(Buffer.concat(this.#image).subarray(0, size));
           this.#silent = true;
           return;
         }
-        for (const b of payload.subarray(4)) this.#image.push(b);
+        this.#image.push(payload.slice(4));
       }
       if (op === 5) stop = true;
     }
+    if (stop && this.onStep("dfu stop") === "cut") this.#silent = true;
     const b0 = this.#expected << 3;
-    this.bootPort.send(
-      Uint8Array.of(0xc0, ...slipEncode(Uint8Array.of(b0, 0, 0, -b0 & 0xff)), 0xc0),
-    );
+    if (!this.#silent) {
+      this.bootPort.send(
+        Uint8Array.of(0xc0, ...slipEncode(Uint8Array.of(b0, 0, 0, -b0 & 0xff)), 0xc0),
+      );
+    }
     if (stop) {
-      const bin = Uint8Array.from(this.#image);
+      const bin = new Uint8Array(Buffer.concat(this.#image));
       const [mode = 0, ...sizes] = this.#start;
       this.dfus.push({ bin, dat: this.#dat, mode, sizes });
-      this.appArea.set(bin, 0);
+      putImage(this.appArea, bin);
       setTimeout(() => {
         this.become(this.runsMaint() ? "maint" : "app");
       }, 1);
@@ -403,7 +423,7 @@ export class FakeBoard {
 
   #maintBytes(frame: Uint8Array): void {
     const req = parseReq(frame);
-    if (req === null) return;
+    if (req === null || this.maintSilent) return;
     const p = req.payload;
     const v = new DataView(p.buffer, p.byteOffset, p.byteLength);
     const reply = (status: number, payload: Uint8Array = new Uint8Array(0)): void => {
@@ -453,6 +473,10 @@ export class FakeBoard {
           return;
         }
         r.set(p.subarray(5), offset);
+        if (this.onStep("write") === "cut") {
+          this.maintSilent = true;
+          return;
+        }
         if (this.dropWriteReplies > 0) {
           this.dropWriteReplies--;
           return;
@@ -501,6 +525,10 @@ export class FakeBoard {
     if (title.includes("bootloader")) this.doubleTap();
     if (title.includes("Power-cycle")) this.powerCycle();
   };
+  /** Each question about which data to go on with, in order. */
+  dataAsks: Parameters<UserPort["chooseData"]>[0][] = [];
+  /** The answers to them (null: cancel). One more question than answers fails the test. */
+  dataAnswers: (DataChoice | null)[] = [];
   /** The user cancels the next pick. */
   cancelPick = false;
 
@@ -533,6 +561,13 @@ export class FakeBoard {
       this.confirms.push(r.title);
       this.confirmButtons.push([r.cancel, r.action]);
       return Promise.resolve(this.confirmAnswer);
+    },
+    chooseData: (r) => {
+      this.dataAsks.push(r);
+      const a = this.dataAnswers.shift();
+      return a === undefined
+        ? Promise.reject(new Error(`no question about the data expected: ${r.title}`))
+        : Promise.resolve(a);
     },
   };
 

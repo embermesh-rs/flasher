@@ -45,6 +45,7 @@ export function makeCtx(o: { onProgress?: (c: Ctx) => void } = {}): Ctx {
       pickDrive: () => Promise.reject(new Error("no drive here")),
       instruct: () => Promise.resolve(),
       confirm: () => Promise.resolve(true),
+      chooseData: () => Promise.reject(new Error("not asked on an nRF54L15")),
     },
   };
   return c;

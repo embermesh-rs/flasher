@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
+import { useFastClock } from "../../fast-clock";
 import {
   MAINT_TIMEOUTS,
   MaintClient,
@@ -18,6 +19,8 @@ import { parseReq, respFrame, type Req } from "./fake-nrf";
 beforeAll(() => {
   loadEm();
 });
+
+useFastClock();
 
 const FAST: Partial<MaintTimeouts> = {
   replyMs: 60,

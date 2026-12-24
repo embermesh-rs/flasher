@@ -17,7 +17,8 @@ import { espBackupReason } from "../drivers/esp-board";
 import { otafixResumable } from "../ops/otafix";
 import { offerBootloader } from "./boot-offer";
 import { bootKindOfVersion } from "../drivers/nrf52/hints";
-import { appToPutBack } from "../ops/restore";
+import { UNVERIFIED_NAME } from "../ops/common";
+import { appToPutBack } from "../ops/unproven";
 import { journalClear, journalRead, newSession } from "../ops/session";
 import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
@@ -45,6 +46,7 @@ import {
   REPORT_FAILURE_TEXT,
   REPORT_LINK_TEXT,
 } from "./untested";
+import { OTHER_TAB_TEXT, holdNode } from "./tab-lock";
 import { ACTION_STEPS, CONNECT_STEPS, INSTALL_STEPS, createUserPort } from "./userport";
 
 /** `?demo=1`: simulated node and runs, for screenshots. Decided once, at load. */
@@ -69,30 +71,23 @@ interface Connected {
   driver: DeviceDriver;
   identity: Identity;
   stale: boolean;
+  /** Lets another tab connect (tab-lock.ts). */
+  unlock: () => void;
 }
 
 /** How long Connect waits for the last port to close; the port chooser still needs the click. */
 const CLOSE_WAIT_MS = 2000;
 
-/**
- * How long opening a backup waits for the release's tools, which tell a tool apart from an app; as
- * long as for latest.json.
- */
-const TOOLS_WAIT_MS = 3000;
-
-/** The result of `done`, or `late` if it takes longer than `ms`. */
-async function settledWithin<T>(done: Promise<T>, ms: number, late: T): Promise<T> {
+/** Wait for `done`, but no longer than `ms`. */
+async function settledWithin(done: Promise<void>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      done,
-      new Promise<T>((resolve) => {
-        timer = setTimeout(resolve, ms, late);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
+  await Promise.race([
+    done,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]);
+  clearTimeout(timer);
 }
 
 const QUIET_VIEW: RunView = {
@@ -405,6 +400,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         release?.manifest.files ?? null,
         {
           firmware: conn.identity.firmware,
+          app: conn.identity.app ?? null,
           drive: info !== null && text !== null ? { info, text } : null,
           deviceId: conn.driver.deviceId,
         },
@@ -486,9 +482,12 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     connectError = null;
     connectNote = null;
     if (c !== null) {
-      closing = c.driver.close().catch((e: unknown) => {
-        console.error(e);
-      });
+      closing = c.driver
+        .close()
+        .catch((e: unknown) => {
+          console.error(e);
+        })
+        .finally(c.unlock);
     }
   }
 
@@ -674,21 +673,27 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     ui.setSteps(base.chip === "nRF52840" ? CONNECT_STEPS : null);
     renderDevice();
     let driver: DeviceDriver | null = null;
+    let unlock: (() => void) | null = null;
     try {
       // The last port may still be closing, and opening it again would fail.
       if (closing !== null) {
-        await settledWithin(closing, CLOSE_WAIT_MS, undefined);
+        await settledWithin(closing, CLOSE_WAIT_MS);
         closing = null;
+      }
+      if (base.chip === "nRF52840") {
+        unlock = await holdNode();
+        if (unlock === null) throw new Error(OTHER_TAB_TEXT);
       }
       driver = await createDriver(info, { em, release: () => release });
       const ctx = makeRunCtx(QUIET_VIEW, new AbortController().signal, ui);
       // The light path where the driver has one: Connect never restarts the node.
       const identity = await (driver.connect?.(ctx) ?? driver.identify(ctx));
-      conn = { driver, identity, stale: false };
+      conn = { driver, identity, stale: false, unlock: unlock ?? (() => undefined) };
     } catch (e) {
       await driver?.close().catch((err: unknown) => {
         console.error(err);
       });
+      unlock?.();
       const d = describeError(e, info);
       if (d.kind === "cancelled") {
         // Closing a chooser is the user's choice, not a failure.
@@ -751,13 +756,10 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         later || (device !== null && mine !== null && device.toUpperCase() === mine.toUpperCase());
       // ESP32-S3 and nRF54L15: one full image. nRF52: "Everything" means the app too, and is the
       // default when the node no longer runs EmberMesh (its app differs from the backup's).
-      // Tools that do not arrive in time are not matched, like tools that cannot be fetched. This
-      // only words the panel: the restore checks again before it writes.
-      const saved = savedApp(parsed.files);
       const app =
         nrfDriver === null
-          ? saved
-          : await settledWithin(appToPutBack(nrfDriver, parsed.files), TOOLS_WAIT_MS, saved);
+          ? savedApp(parsed.files)
+          : appToPutBack(parsed.files, nrfDriver.board.app.addr);
       const hasApp = app !== undefined;
       const full =
         nrfDriver !== null
@@ -921,7 +923,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   async function save(name: string, bytes: Uint8Array): Promise<string> {
     await ui.instruct({
       title: "Save the backup file",
-      body: `Choose where to keep ${name}. Keep it somewhere you can find again: it is the way back if something goes wrong.`,
+      body: name.startsWith(UNVERIFIED_NAME)
+        ? `Choose where to keep ${name}. It is unverified: the page can't tell whether the node's data is complete, so the file may hold only a part of it. Keep any backup file you saved earlier.`
+        : `Choose where to keep ${name}. Keep it somewhere you can find again: it is the way back if something goes wrong.`,
       action: "Save file…",
     });
     return saveFile(name, bytes);
@@ -932,8 +936,14 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     if (!isNrf(c.driver)) return;
     const full = c.driver.identity;
     // identify reads no version: keep what Connect read (`stale` covers a write since).
-    if (full !== null)
+    if (full !== null) {
       c.identity = { ...full, version: full.version ?? c.identity.version ?? null };
+      return;
+    }
+    // Something was sent since the drive was read, so what its app area held says nothing now.
+    const kept = { ...c.identity };
+    delete kept.app;
+    c.identity = kept;
   }
 
   async function begin(): Promise<void> {

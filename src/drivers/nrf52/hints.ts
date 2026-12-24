@@ -167,6 +167,10 @@ export function drivePromptText(board: string): { title: string; body: string } 
   };
 }
 
+/** Said wherever the browser's port chooser is to give a tool's or a bootloader's port. */
+export const UNPLUG_OTHERS_TEXT =
+  "Unplug other nodes of the same kind first: the browser cannot tell them apart.";
+
 /** The dialog that gets a board nothing was written to out of its bootloader. */
 export function leaveBootloaderText(board: string): string {
   const name = boardLabel(board);

@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { APP_TEXT, MAINT_TEXT, emImage, foreignImage } from "../../test/drivers/nrf52/images";
 import { FakeDocument, flush, installFakeDom, type FakeElement } from "../../test/ui/fake-dom";
+import { fakeLocks } from "../../test/ui/fake-locks";
 import { loadEm } from "../../test/load-em";
 import { catalogBoards } from "../catalog/boards";
+import { DeviceError } from "../drivers/types";
+import { OpError } from "../ops/common";
+import { JOURNAL_KEY } from "../ops/session";
+import { parseBootInfo } from "../wasm/em";
 import { mountApp } from "./app";
+import { holdNode } from "./tab-lock";
 
 const fake = vi.hoisted(() => ({
   close: vi.fn<() => Promise<void>>(),
@@ -11,6 +18,8 @@ const fake = vi.hoisted(() => ({
   loadReleaseTags: vi.fn<() => Promise<string[]>>(),
   /** When set, the next manifest waits for it. */
   manifestGate: null as Promise<void> | null,
+  /** Files of the release besides the usual ones. */
+  moreFiles: [] as object[],
   failFetch: [] as ((e: Error) => void)[],
   runAction: vi.fn(),
   pickLocalFirmware: vi.fn(),
@@ -36,16 +45,18 @@ vi.mock("../catalog/manifest", async (original) => ({
       tag,
       manifest: {
         created: "2026-01-01T00:00:00Z",
-        files: catalogBoards().flatMap((b) => [
-          { path: `${b.id}.uf2`, board: b.id, role: null, kind: "wipe-uf2" },
-          {
-            path: `${b.id}.bin`,
-            board: b.id,
-            role: "companion",
-            kind:
-              b.chip === "ESP32-S3" ? "esp-ota" : b.chip === "nRF52840" ? "nrf-dfu" : "nrf54-hex",
-          },
-        ]),
+        files: catalogBoards()
+          .flatMap((b): object[] => [
+            { path: `${b.id}.uf2`, board: b.id, role: null, kind: "wipe-uf2" },
+            {
+              path: `${b.id}.bin`,
+              board: b.id,
+              role: "companion",
+              kind:
+                b.chip === "ESP32-S3" ? "esp-ota" : b.chip === "nRF52840" ? "nrf-dfu" : "nrf54-hex",
+            },
+          ])
+          .concat(fake.moreFiles),
       },
       fetchVerified: () => new Promise((_, reject) => fake.failFetch.push(reject)),
     };
@@ -100,6 +111,7 @@ beforeEach(async () => {
   vi.stubGlobal("matchMedia", () => ({ matches: true }));
   vi.clearAllMocks();
   fake.manifestGate = null;
+  fake.moreFiles = [];
   fake.close.mockImplementation(() => Promise.resolve());
   fake.loadReleaseTags.mockImplementation(() => Promise.resolve(["v1.0.0.1"]));
   fake.createDriver.mockImplementation((board: unknown) =>
@@ -118,7 +130,7 @@ afterEach(() => {
 });
 
 /** As much of an nRF52 driver as opening a backup asks for. */
-function nrfDriver(board: unknown, toolInApp: () => Promise<string | null>): object {
+function nrfDriver(board: unknown): object {
   const no = (): Promise<never> => Promise.reject(new Error("unused"));
   return {
     board,
@@ -127,20 +139,16 @@ function nrfDriver(board: unknown, toolInApp: () => Promise<string | null>): obj
     identity: null,
     mode: "app",
     deviceId: null,
-    bondFromDrive: null,
     bootInfo: null,
     bootInfoText: null,
-    wroteData: false,
+    dataUnfinished: false,
     expectDevice: () => undefined,
     learnDeviceId: no,
     packageApp: no,
     regionSha256: no,
     waitBootloader: no,
-    toolInApp,
   };
 }
-const stalledNrfDriver = (board: unknown): object =>
-  nrfDriver(board, () => new Promise(() => undefined));
 
 const q = (selector: string): FakeElement | null => root.querySelector(selector);
 const key = (k: string): FakeElement => {
@@ -361,6 +369,73 @@ describe("the banner of an unfinished bootloader update", () => {
   });
 });
 
+describe("Finish bootloader update, after two runs in one connection", () => {
+  const RAK = "rak3401-1w";
+  const PIN = {
+    name: "OTAFIX",
+    version: "0.9.2-OTAFIX2.3-BP1.4",
+    boardId: "WisBlock-RAK3401-Board",
+    softdevice: "S140 6.1.1",
+    upstreamUrl: "https://example.invalid/u.uf2",
+    upstreamSha256: "a".repeat(64),
+  };
+  /** What the driver holds once a run has read the drive. */
+  const drive = (version: string): object => {
+    const bootInfoText = `UF2 Bootloader ${version} lib/nrfx (v2.0.0)\nModel: RAK\nBoard-ID: ${PIN.boardId}\nSoftDevice: S140 version 6.1.1\n`;
+    return { bootInfoText, bootInfo: parseBootInfo(bootInfoText) };
+  };
+  async function update(): Promise<void> {
+    type("pw1", "passphrase of node A");
+    type("pw2", "passphrase of node A");
+    key("go").click();
+    await flush();
+    await flush();
+  }
+
+  it("is offered when the first was cancelled and the second cut off after the wipe", async () => {
+    fake.moreFiles = [
+      { path: `${RAK}-otafix.zip`, board: RAK, role: null, kind: "otafix-dfu", bootloader: PIN },
+    ];
+    const journal = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (k: string) => journal.get(k) ?? null,
+      setItem: (k: string, v: string) => journal.set(k, v),
+      removeItem: (k: string) => journal.delete(k),
+    });
+    let d: object = {};
+    fake.createDriver.mockImplementation((board: unknown) => {
+      d = nrfDriver(board);
+      return Promise.resolve(d);
+    });
+    await mount();
+    await pick(RAK);
+    await connect();
+    key("tab-bootloader").click();
+
+    // Cancelled once the drive was read: the node has a complete app.
+    fake.runAction.mockImplementationOnce(() => {
+      const app = { proven: true, name: "EmberMesh 1.19.0.1" };
+      const identity = { firmware: "embermesh", deviceId: null, facts: [], app };
+      Object.assign(d, { identity, mode: "bootloader" }, drive("0.6.1"));
+      return Promise.reject(new OpError("E_CANCELLED", "Cancelled."));
+    });
+    await update();
+    expect(fake.runAction).toHaveBeenCalledTimes(1);
+    expect(key("go").textContent).not.toContain("Finish");
+
+    // Cut off after the wipe: the new bootloader is on, and nothing has read the app area since.
+    fake.runAction.mockImplementationOnce(() => {
+      Object.assign(d, { identity: null }, drive(PIN.version));
+      const entry = { op: "otafix", board: RAK, step: "check blank", device: "0123456789ABCDEF" };
+      journal.set(JOURNAL_KEY, JSON.stringify(entry));
+      return Promise.reject(new DeviceError("SERIAL_LOST", "in-bootloader", "The port is gone."));
+    });
+    await update();
+    expect(fake.runAction).toHaveBeenCalledTimes(2);
+    expect(key("go").textContent).toContain("Finish bootloader update");
+  });
+});
+
 describe("the backup of a node that had no app", () => {
   it.each([
     ["erased", 0xff, false],
@@ -388,18 +463,18 @@ describe("the backup of a node that had no app", () => {
 });
 
 describe("the backup of an nRF52 node that held a tool instead of an app", () => {
+  const TECHO_APP = 0x26000;
   it.each([
-    ["maint", false],
-    [null, true],
-  ])("offers Everything only with an app in it: %s", async (tool, everything) => {
-    fake.createDriver.mockImplementation((board: unknown) =>
-      Promise.resolve(nrfDriver(board, () => Promise.resolve(tool))),
-    );
+    ["maint tool", emImage(TECHO_APP, 30_000, 5, MAINT_TEXT), false],
+    ["app", emImage(TECHO_APP, 50_000, 13, APP_TEXT), true],
+    ["an app of others", foreignImage(TECHO_APP, 50_000, 13), true],
+  ])("offers Everything only with an app in it: %s", async (_, app, everything) => {
+    fake.createDriver.mockImplementation((board: unknown) => Promise.resolve(nrfDriver(board)));
     fake.openBackupFile.mockResolvedValue({ name: "a.tar", bytes: new Uint8Array(4) });
     fake.parseBackup.mockResolvedValue({
       meta: { device: "0123456789ABCDEF" },
       files: new Map([
-        ["app.bin", new Uint8Array(4).fill(0x20)],
+        ["app.bin", app],
         ["bond.bin", new Uint8Array(4)],
       ]),
       unencrypted: true,
@@ -416,32 +491,113 @@ describe("the backup of an nRF52 node that held a tool instead of an app", () =>
   });
 });
 
-describe("a backup opened while the release's tools do not arrive", () => {
-  it("is shown after 3 seconds, without telling a tool from an app", async () => {
-    fake.createDriver.mockImplementation((board: unknown) =>
-      Promise.resolve(stalledNrfDriver(board)),
+describe("a second tab", () => {
+  it("does not connect an nRF52840 while the first one has a node; other chips it does", async () => {
+    let free = false;
+    const request = vi.fn((_n: string, _o: LockOptions, run: (lock: object | null) => unknown) =>
+      Promise.resolve(run(free ? {} : null)),
     );
+    vi.stubGlobal("navigator", { locks: { request } });
+    fake.createDriver.mockImplementation((board: unknown) => Promise.resolve(nrfDriver(board)));
+    await pick("lilygo-techo");
+    await connect();
+    expect(device().textContent).toContain(
+      "This page is open in another tab with a node connected. Close it first.",
+    );
+    expect(fake.createDriver).not.toHaveBeenCalled();
+    free = true;
+    await connect();
+    expect(device().textContent).toContain("Connected. nRF52840");
+    free = false;
+    await changeTo(TESTED);
+    await connect();
+    expect(device().textContent).toContain("Connected. ESP32-S3");
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  describe("with a lock that is really held and given back", () => {
+    const NOTE = "This page is open in another tab with a node connected.";
+    let locks: LockManager;
+    /** Whether another tab could connect now. It gives the lock back at once. */
+    const free = async (): Promise<boolean> => {
+      const release = await holdNode(locks);
+      release?.();
+      await flush();
+      return release !== null;
+    };
+    beforeEach(async () => {
+      locks = fakeLocks();
+      vi.stubGlobal("navigator", { locks });
+      fake.createDriver.mockImplementation((board: unknown) => Promise.resolve(nrfDriver(board)));
+      await pick("lilygo-techo");
+    });
+
+    it("connect, disconnect, connect: this tab does not shut itself out", async () => {
+      await connect();
+      expect(device().textContent).toContain("Connected. nRF52840");
+      expect(await free()).toBe(false);
+      key("disconnect").click();
+      await flush();
+      expect(await free()).toBe(true);
+      await connect();
+      expect(device().textContent).toContain("Connected. nRF52840");
+      expect(device().textContent).not.toContain(NOTE);
+      expect(await free()).toBe(false);
+    });
+
+    it("connect again before the last port has closed: it waits for the lock too", async () => {
+      let closed = (): void => undefined;
+      fake.close.mockImplementationOnce(() => new Promise((done) => (closed = done)));
+      await connect();
+      key("disconnect").click();
+      await connect();
+      expect(await free()).toBe(false);
+      closed();
+      await flush();
+      await flush();
+      expect(device().textContent).toContain("Connected. nRF52840");
+      expect(device().textContent).not.toContain(NOTE);
+    });
+
+    it.each([
+      ["cancelled", new DOMException("No port selected by the user.", "NotFoundError")],
+      ["failed", new Error("boom")],
+    ])("a %s connect gives it back, and the next one goes on", async (_, why) => {
+      fake.createDriver.mockImplementationOnce((board: unknown) =>
+        Promise.resolve({ ...nrfDriver(board), connect: () => Promise.reject(why) }),
+      );
+      await connect();
+      expect(device().textContent).toContain("Not connected.");
+      expect(await free()).toBe(true);
+      await connect();
+      expect(device().textContent).toContain("Connected. nRF52840");
+      expect(device().textContent).not.toContain(NOTE);
+    });
+  });
+});
+
+describe("a backup opened while the release does not arrive", () => {
+  it("is shown at once, and a tool in it is still told from an app", async () => {
+    await holdManifest();
+    fake.createDriver.mockImplementation((board: unknown) => Promise.resolve(nrfDriver(board)));
     fake.openBackupFile.mockResolvedValue({ name: "a.tar", bytes: new Uint8Array(4) });
     fake.parseBackup.mockResolvedValue({
       meta: { device: "0123456789ABCDEF" },
-      files: new Map([["app.bin", new Uint8Array(4).fill(0x20)]]),
+      files: new Map([
+        ["app.bin", emImage(0x26000, 30_000, 5, MAINT_TEXT)],
+        ["bond.bin", new Uint8Array(4)],
+      ]),
       unencrypted: true,
       warning: null,
     });
     await pick("lilygo-techo");
     await connect();
     key("tab-restore").click();
-    vi.useFakeTimers();
-    try {
-      key("drop").click();
-      await vi.advanceTimersByTimeAsync(2900);
-      expect(actions().textContent).toContain("Not read yet");
-      await vi.advanceTimersByTimeAsync(200);
-      expect(actions().textContent).not.toContain("Not read yet");
-      expect(actions().textContent).toContain("Everything");
-    } finally {
-      vi.useRealTimers();
-    }
+    key("drop").click();
+    await flush();
+    await flush();
+    expect(actions().textContent).not.toContain("Not read yet");
+    expect(actions().textContent).toContain("This backup holds no app");
   });
 });
 

@@ -172,6 +172,7 @@ function setup(kind: TableKind = { kind: "ours" }): {
       pickDrive: () => Promise.reject(new Error("unused")),
       instruct: () => Promise.reject(new Error("unused")),
       confirm: () => Promise.reject(new Error("unused")),
+      chooseData: () => Promise.reject(new Error("unused")),
     },
   };
   const drv = new Esp32s3(
@@ -643,6 +644,7 @@ function checked(
       pickDrive: () => Promise.reject(new Error("unused")),
       instruct: () => Promise.reject(new Error("unused")),
       confirm: () => Promise.reject(new Error("unused")),
+      chooseData: () => Promise.reject(new Error("unused")),
     },
   };
   const drv = new Esp32s3(

@@ -5,7 +5,7 @@
 import type { DeviceDriver, RunCtx } from "../drivers/types";
 import { OpError, Run, ask, begin, isEsp, isNrf54 } from "./common";
 import { recoverAsk } from "./esp-board";
-import { openBackup } from "./restore";
+import { openBackup } from "./unproven";
 import type { RecoverRequest, Session } from "./types";
 
 export async function recover(

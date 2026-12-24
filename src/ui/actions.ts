@@ -245,6 +245,7 @@ async function run(tab: TabId, i: ActionInput, ops: Ops): Promise<ActionResult> 
           mode: esp && bk.full ? "full" : "data-only",
           app: withApp ? "backup" : "keep",
           cloneIdentity: s.clone,
+          name: bk.name,
         },
         session,
         ctx,
@@ -272,7 +273,9 @@ async function run(tab: TabId, i: ActionInput, ops: Ops): Promise<ActionResult> 
         // A backup file opened on the Restore tab is where the data comes back from.
         const bytes = s.bk?.bytes;
         const fin: OtafixFinishRequestNrf =
-          bytes === undefined ? req : { ...req, archive: { bytes, passphrase: passOf(s) } };
+          bytes === undefined
+            ? req
+            : { ...req, archive: { bytes, passphrase: passOf(s), name: s.bk?.name ?? "" } };
         await ops.otafixFinish(driver, fin, session, ctx);
       } else await ops.otafix(driver, req, session, ctx);
       const b = session.current(board.id, null);

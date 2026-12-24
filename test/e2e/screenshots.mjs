@@ -27,6 +27,17 @@ const harness = async (page, which, { typed } = {}) => {
   if (typed !== undefined) await page.getByRole("dialog").getByRole("textbox").fill(typed);
 };
 
+/** Opens an encrypted backup file in the question about unverified data. */
+const openEncrypted = async (page) => {
+  await page.addInitScript("delete window.showOpenFilePicker;"); // the plain file input instead
+  await harness(page, "dataFinish");
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Open the backup file" }).click();
+  const buffer = Buffer.concat([Buffer.from("EMBK"), Buffer.alloc(60)]);
+  await (await chooser).setFiles({ name: "node.embackup", mimeType: "application/octet-stream", buffer });
+  await page.getByLabel("Its passphrase").waitFor();
+};
+
 /** name -> { opts for newPage, run(page) } */
 const SCENES = {
   "landing-no-device": { init: [stubSerial()], run: gotoDefault },
@@ -84,6 +95,19 @@ const SCENES = {
   "dialog-typed-clone-matched": { harness: true, run: (p) => harness(p, "clone", { typed: "clone" }) },
   "dialog-typed-recover": { harness: true, run: (p) => harness(p, "recover") },
   "dialog-typed-erase": { harness: true, run: (p) => harness(p, "erase") },
+  "dialog-data-finish": { harness: true, run: (p) => harness(p, "dataFinish") },
+  "dialog-data-update": { harness: true, run: (p) => harness(p, "dataUpdate") },
+  "dialog-data-install": { harness: true, run: (p) => harness(p, "dataInstall") },
+  "dialog-data-not-seen-running": { harness: true, run: (p) => harness(p, "dataNotSeenRunning") },
+  "dialog-data-wrong-file": { harness: true, run: (p) => harness(p, "dataWrongFile") },
+  "dialog-data-passphrase": { harness: true, run: openEncrypted },
+  "dialog-data-file-unverified-restore": { harness: true, run: (p) => harness(p, "fileUnverifiedRestore") },
+  "dialog-data-file-unverified-finish": { harness: true, run: (p) => harness(p, "fileUnverifiedFinish") },
+  "dialog-data-file-not-seen-running": { harness: true, run: (p) => harness(p, "fileNotSeenRunning") },
+  "dialog-data-right-node": { harness: true, run: (p) => harness(p, "rightNode") },
+  "dialog-data-file-lacks-finish": { harness: true, run: (p) => harness(p, "fileLacksFinish") },
+  "dialog-data-file-lacks-restore": { harness: true, run: (p) => harness(p, "fileLacksRestore") },
+  "dialog-data-save-unverified": { harness: true, run: (p) => harness(p, "saveUnverified") },
   "dialog-keyboard-focus-ring": { harness: true, run: async (p) => {
     await harness(p, "plainBackup"); await p.keyboard.press("Tab");
   } },

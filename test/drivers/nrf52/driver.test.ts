@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { useFastClock } from "../../fast-clock";
 import { setBoardData } from "../../../src/catalog/board-data";
 import type { VerifiedImage } from "../../../src/catalog/manifest";
 import {
@@ -8,7 +9,11 @@ import {
   type Nrf52Tools,
 } from "../../../src/drivers/nrf52/driver";
 import { crc16, makeInitPacket, parseInitPacket } from "../../../src/drivers/nrf52/dfupkg";
-import { driveText, waitingInBootloaderText } from "../../../src/drivers/nrf52/hints";
+import {
+  UNPLUG_OTHERS_TEXT,
+  driveText,
+  waitingInBootloaderText,
+} from "../../../src/drivers/nrf52/hints";
 import { DeviceError, type DeviceState, type RunCtx } from "../../../src/drivers/types";
 import { putBackAfter } from "../../../src/ops/flash";
 import { boardUsb } from "../../../src/transport/usb-ids";
@@ -20,12 +25,15 @@ import { loadEm } from "../../load-em";
 import { verified } from "../../ops/verified";
 import { asPort, asSerial } from "../../transport/fake-serial";
 import { DEVICE_HEX, FakeBoard, dfuZip, type BoardOptions } from "./fake-nrf";
+import { APP_TEXT, MESHCORE_TEXT, ZEPHCORE_TEXT, emImage, foreignImage, putImage } from "./images";
 
 vi.mock("../../../src/config/keys", async () => (await import("../../ops/keys-mock")).mock);
 
 beforeAll(() => {
   loadEm();
 });
+
+useFastClock();
 
 function boardInfo(name: string): BoardInfo {
   const b = em.boards().find((x) => x.name === name);
@@ -105,6 +113,16 @@ function flip(b: Uint8Array, i: number): void {
 
 const writes = (fb: FakeBoard): number => fb.requests.filter((r) => r.cmd === 3).length;
 
+// The RAK's OTAFIX ids: UF2 mode 239a:0029, serial-only mode 239a:002a (usb-ids.ts).
+const MESHCORE = {
+  appVid: 0x239a,
+  appPid: 0x8029,
+  appGranted: false,
+  bootPid: 0x0029,
+  serialOnlyPid: 0x002a,
+  touchTo: "serial" as const,
+};
+
 describe("identify", () => {
   it("touches an EmberMesh app, reads the drive, and writes nothing", async () => {
     const { fb, d, ctx } = await setup();
@@ -153,6 +171,21 @@ describe("identify", () => {
     expect(fb.picks[0]?.purpose).toContain("double-press");
   });
 
+  it("says to unplug other nodes at the first port chooser and at the drive", async () => {
+    const { fb, d, ctx } = await setup(XIAO, { appGranted: false });
+    const drive = fb.ui.pickDrive.bind(fb.ui);
+    let atDrive = "";
+    fb.ui.pickDrive = (r) => {
+      atDrive = r.purpose;
+      return drive(r);
+    };
+    await d.identify(ctx);
+    const says =
+      "Unplug other nodes of the same kind first: the browser cannot tell them apart.\n\n";
+    expect(fb.picks[0]?.purpose).toContain(`then press Connect. ${says}If it runs`);
+    expect(atDrive).toContain(`to confirm the board.\n\n${says}No drive?`);
+  });
+
   it("does not offer a foreign app's port: its bootloader (double-tap) is the way in", async () => {
     const { fb, d, ctx } = await setup(XIAO, { appVid: 0x1234, appPid: 0x8044, appGranted: false });
     const e = await failure(d.identify(ctx));
@@ -197,6 +230,52 @@ describe("identify", () => {
     const at = fb.appArea.findIndex((b) => b !== 0xff);
     fb.appArea[at] = (fb.appArea[at] ?? 0) ^ 0x01;
     expect((await d.identify(ctx)).firmware).toBe("unknown");
+  });
+
+  it("says whether the app area proves an app, from the bytes and from what it saw running", async () => {
+    const mesh = { ...MESHCORE, appGranted: true };
+    const { fb, d, ctx } = await setup(RAK, mesh);
+    putImage(fb.appArea, foreignImage(fb.board.app.addr, 70_000, 9, MESHCORE_TEXT));
+    const proven = { proven: true, name: "MeshCore" };
+    expect((await d.identify(ctx)).app).toEqual(proven);
+    // Left in the bootloader by this driver: the very bytes it saw running are still there.
+    expect((await d.identify(ctx)).app).toEqual(proven);
+    // A new connection has not seen them run.
+    const later = new Nrf52(fb.board, em, await maintTool(fb), OPTS(fb));
+    expect((await later.identify(ctx)).app).toEqual({
+      proven: false,
+      why: "not-seen-running",
+      name: "MeshCore",
+    });
+    // Nor has this one, once they changed.
+    fb.appArea[60_000] = (fb.appArea[60_000] ?? 0) ^ 1;
+    expect((await d.identify(ctx)).app).toMatchObject({ proven: false });
+  });
+
+  it("proves nothing while the maint tool runs, though it remembers the app it replaced", async () => {
+    const { fb, d, ctx } = await setup(XIAO);
+    expect((await d.identify(ctx)).app).toMatchObject({ proven: true });
+    await d.read(["bond.bin"], ctx);
+    expect(fb.now).toBe("maint");
+    expect((await d.identify(ctx)).app).toEqual({ proven: false, why: "maint" });
+    const later = new Nrf52(fb.board, em, await maintTool(fb), OPTS(fb));
+    expect((await later.identify(ctx)).app).toEqual({ proven: false, why: "maint" });
+  });
+
+  it("names half an app as that, and never puts it back", async () => {
+    const { fb, d, ctx, t } = await setup(XIAO, { start: "boot", bootGranted: true });
+    fb.appArea.fill(0xff, 20_000, 53_248);
+    const id = await d.identify(ctx);
+    expect(id.app).toEqual({ proven: false, why: "cut-off" });
+    expect(id.facts).toContainEqual({
+      label: "App",
+      value: "Only half written (an earlier run did not finish)",
+    });
+    await d.read(["bond.bin"], ctx);
+    await d.reset(ctx);
+    expect(d.leftWithoutApp).toBe("maint");
+    expect(t.logs.some((l) => l.text.includes("There is no app to put back"))).toBe(true);
+    expect(fb.dfus).toHaveLength(1);
   });
 
   it("does not touch a board already in its bootloader, and cannot name its app", async () => {
@@ -335,6 +414,7 @@ describe("connect", () => {
       return pick(r);
     };
     const id = await d.connect(ctx);
+    expect(fb.picks[0]?.purpose).toContain(UNPLUG_OTHERS_TEXT);
     expect(id.firmware).toBe("embermesh");
     expect(seen).toHaveLength(1);
     const usb = boardUsb(XIAO);
@@ -792,6 +872,137 @@ describe("install and reset", () => {
   });
 });
 
+describe("data that a run left unfinished", () => {
+  /** Restore-like: both data files, stopped after the first sector of the second. */
+  async function stopped(): Promise<Awaited<ReturnType<typeof setup>> & { data: FileData[] }> {
+    const s = await setup(RAK, { bootGranted: true, maintGranted: true });
+    await s.d.identify(s.ctx);
+    const data = [...(await s.d.read(["bond.bin", "lfs.bin"], s.ctx))].map(([file, b]) => ({
+      file,
+      data: b.map((x) => (x === 0xff ? x : x ^ 1)),
+    }));
+    const ac = new AbortController();
+    const t = s.fb.ctx(ac.signal);
+    const ctx: RunCtx = {
+      ...t.ctx,
+      progress: (p) => {
+        if (p.step === "Writing lfs.bin" && p.done === 1) ac.abort();
+      },
+    };
+    expect((await failure(s.d.writeData(data, ctx))).code).toBe("ABORTED");
+    s.fb.dfus.length = 0;
+    return { ...s, data };
+  }
+  type FileData = Parameters<Nrf52["writeData"]>[0][number];
+  const image = (): { bin: Uint8Array; dat: Uint8Array } => app(20_000);
+  /** Images sent since the Stop, other than the maint tool. */
+  const sent = (fb: FakeBoard): number => fb.dfus.filter((x) => x.bin.length !== 30_000).length;
+
+  it("reset puts no app back, and says why and what to do", async () => {
+    const { fb, d, ctx, t } = await stopped();
+    await d.reset(ctx);
+    expect(d.dataUnfinished).toBe(true);
+    expect(d.leftWithoutApp).toBe("maint");
+    expect(fb.now).toBe("maint");
+    expect(sent(fb)).toBe(0);
+    expect(t.logs.at(-1)).toEqual({
+      level: "warn",
+      text: 'The data on the node is only partly written or erased. With an app the node would look complete, so none was put back. The node stays in the maint tool. To finish a bootloader update, choose "Finish bootloader update" on the Bootloader tab. After anything else, run the same action again, or use Restore with your backup file. If another tool has put the node right since, choose Disconnect, then Connect, and start again.',
+    });
+  });
+
+  it("nor after a new identify, a read, or an erase of another part", async () => {
+    const { fb, d, ctx } = await stopped();
+    expect((await d.identify(ctx)).app).toEqual({ proven: false, why: "maint" });
+    await d.read(["bond.bin"], ctx);
+    await d.eraseData(["bond.bin"], ctx);
+    await d.reset(ctx);
+    expect(sent(fb)).toBe(0);
+    const later = d.install({ kind: "nrf-dfu", ...image(), label: "app" }, ctx);
+    expect((await failure(later)).code).toBe("DATA_UNFINISHED");
+    expect(sent(fb)).toBe(0);
+  });
+
+  it("an app goes on once all of the data is there, or the caller settled it", async () => {
+    const whole = await stopped();
+    await whole.d.writeData(whole.data, whole.ctx);
+    expect(whole.d.dataUnfinished).toBe(false);
+    await whole.d.reset(whole.ctx);
+    expect(whole.fb.now).toBe("app");
+
+    const part = await stopped();
+    await part.d.writeData(part.data.slice(1), part.ctx);
+    expect(part.d.dataUnfinished).toBe(true);
+    await part.d.writeData(part.data.slice(1), part.ctx, { settled: true });
+    expect(part.d.dataUnfinished).toBe(false);
+
+    const asked = await stopped();
+    asked.fb.onStep = () => "cut";
+    const cut = asked.d.install({ kind: "nrf-dfu", ...image(), label: "app" }, asked.ctx, {
+      settled: true,
+    });
+    await failure(cut);
+    // It did not go on, so the user's word is used up.
+    expect(asked.d.dataUnfinished).toBe(true);
+    asked.fb.onStep = () => undefined;
+    asked.fb.doubleTap();
+    await asked.d.install({ kind: "nrf-dfu", ...image(), label: "app" }, asked.ctx, {
+      settled: true,
+    });
+    expect(asked.d.dataUnfinished).toBe(false);
+    expect(asked.fb.now).toBe("app");
+  });
+
+  it("the wipe tool leaves it unfinished, also when only its last answer was lost", async () => {
+    for (const lost of [false, true]) {
+      const { fb, d, ctx } = await setup(RAK, { bootGranted: true });
+      await d.identify(ctx);
+      if (lost) fb.onStep = (step) => (step === "dfu stop" ? "cut" : undefined);
+      const wipe = d.install({ kind: "nrf-dfu", ...image(), label: "wipe" }, ctx);
+      if (lost) await failure(wipe);
+      else await wipe;
+      expect(d.dataUnfinished).toBe(true);
+    }
+  });
+
+  it("does not follow to another node: that one's app goes back", async () => {
+    const { fb, d, ctx } = await stopped();
+    fb.deviceId = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+    expect((await failure(d.identify(ctx))).code).toBe("DEVICE_CHANGED");
+    await d.identify(ctx);
+    // It has firmware that the page does not know, so nothing on it proves its data.
+    const theirs = foreignImage(fb.board.app.addr, 70_000, 9);
+    fb.appArea.fill(0xff);
+    fb.appArea.set(theirs);
+    expect((await d.identify(ctx)).app).toMatchObject({ proven: false, why: "unknown" });
+    expect(d.dataUnfinished).toBe(true);
+    await d.read(["bond.bin"], ctx);
+    expect(d.dataUnfinished).toBe(false);
+    await d.reset(ctx);
+    expect(fb.now).toBe("app");
+    expect(fb.appArea.subarray(0, theirs.length)).toEqual(theirs);
+  });
+
+  it("is not over by a complete app on the drive alone: that may be another node's", async () => {
+    const { fb, d, ctx } = await stopped();
+    fb.deviceId = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+    await failure(d.identify(ctx));
+    fb.deviceId = Uint8Array.from(Buffer.from(DEVICE_HEX, "hex"));
+    await d.identify(ctx);
+    putImage(fb.appArea, emImage(fb.board.app.addr, 50_000, 13, APP_TEXT));
+    expect((await d.identify(ctx)).app).toMatchObject({ proven: true });
+    // This drive file does not reach the data, so there is nothing to compare with the port
+    // (test/ops/unproven-ties.test.ts has the drives that do), and nothing is sent for it.
+    const later = d.install({ kind: "nrf-dfu", ...image(), label: "app" }, ctx);
+    expect((await failure(later)).code).toBe("DATA_UNFINISHED");
+    expect(d.dataUnfinished).toBe(true);
+    expect(fb.dfus).toEqual([]);
+    // A new connection starts afresh.
+    await d.close();
+    expect(d.dataUnfinished).toBe(false);
+  });
+});
+
 describe("a board without a reset button", () => {
   const ZED = NRF_BOARD.name;
   const restart = "old the Zed's button for 3 seconds";
@@ -813,8 +1024,6 @@ describe("a board without a reset button", () => {
       ...em,
       checkBootInfo: as(em.checkBootInfo),
       appFromCurrentUf2: as(em.appFromCurrentUf2),
-      bondFromCurrentUf2: as(em.bondFromCurrentUf2),
-      classifyApp: as(em.classifyApp),
       maintCheckInfo: as(em.maintCheckInfo),
     };
     const d = new Nrf52({ ...rak, name: ZED }, stand, await maintTool(fb, ZED), OPTS(fb));
@@ -912,7 +1121,7 @@ describe("after the wipe tool", () => {
     backAt: number,
     ms: number,
   ): Promise<boolean> {
-    vi.useFakeTimers();
+    vi.setTimerTickMode("manual");
     try {
       const back = setTimeout(() => {
         fb.become("boot");
@@ -922,7 +1131,7 @@ describe("after the wipe tool", () => {
       clearTimeout(back);
       return await got;
     } finally {
-      vi.useRealTimers();
+      vi.setTimerTickMode("nextTimerAsync");
     }
   }
 
@@ -951,16 +1160,6 @@ describe("after the wipe tool", () => {
 });
 
 describe("an app on Adafruit's Arduino core (stock MeshCore, 239a:8029)", () => {
-  // The RAK's OTAFIX ids: UF2 mode 239a:0029, serial-only mode 239a:002a (usb-ids.ts).
-  const MESHCORE = {
-    appVid: 0x239a,
-    appPid: 0x8029,
-    appGranted: false,
-    bootPid: 0x0029,
-    serialOnlyPid: 0x002a,
-    touchTo: "serial" as const,
-  };
-
   it("is touched as an app, not asked about, and the double press gives the drive", async () => {
     const { fb, d, ctx } = await setup(RAK, MESHCORE);
     const id = await d.identify(ctx);
@@ -1129,6 +1328,79 @@ describe("a second node of the same model, attached", () => {
     fb.appArea.set(fb.maintBin, 0);
     expect((await d.identify(ctx)).firmware).toBe("maint");
     expect(fb.picks).toEqual([]);
+  });
+});
+
+describe("an app seen running proves only the drive of its own node", () => {
+  const NOT_SEEN = { proven: false, why: "not-seen-running" };
+  /** A node running MeshCore or ZephCore; its ports were used before. */
+  async function node(text = MESHCORE_TEXT): Promise<Awaited<ReturnType<typeof setup>>> {
+    const usb = text === MESHCORE_TEXT ? { ...MESHCORE, appGranted: true } : {};
+    const s = await setup(RAK, { ...usb, bootGranted: true });
+    putImage(s.fb.appArea, foreignImage(s.fb.board.app.addr, 70_000, 9, text));
+    return s;
+  }
+
+  it("alone on USB, it does", async () => {
+    const mesh = await node();
+    expect((await mesh.d.identify(mesh.ctx)).app).toEqual({ proven: true, name: "MeshCore" });
+    const zeph = await node(ZEPHCORE_TEXT);
+    expect((await zeph.d.identify(zeph.ctx)).app).toEqual({ proven: true, name: "ZephCore" });
+  });
+
+  it.each([
+    ["in its bootloader", 0x239a, 0x0029],
+    ["in the bootloader's serial-only mode", 0x239a, 0x002a],
+    ["in the maint tool", 0x2fe3, 0x0008],
+    ["running EmberMesh", 0x2fe3, 0x0006],
+    ["running MeshCore", 0x239a, 0x8029],
+  ])("not with a second node attached, %s", async (_, vid, pid) => {
+    const { fb, d, ctx } = await node(ZEPHCORE_TEXT);
+    const other = fb.serial.add(vid, pid);
+    // The user says which node to work on, and then which drive: it may be the other one's.
+    expect((await d.identify(ctx)).app).toMatchObject(NOT_SEEN);
+    // Unplugged after the restart: too late to tell whose drive that was.
+    other.unplug();
+    expect((await d.identify(ctx)).app).toMatchObject(NOT_SEEN);
+  });
+
+  it("not when a second node was plugged in before the drive was opened", async () => {
+    const { fb, d, ctx } = await node();
+    const drive = fb.ui.pickDrive.bind(fb.ui);
+    fb.ui.pickDrive = (r) => {
+      fb.serial.add(0x239a, 0x0029);
+      return drive(r);
+    };
+    expect((await d.identify(ctx)).app).toMatchObject(NOT_SEEN);
+  });
+
+  it("not when the node that ran the app never restarted", async () => {
+    const { fb, d, ctx } = await node();
+    const instruct = fb.ui.instruct.bind(fb.ui);
+    fb.ui.instruct = async (r) => {
+      await instruct(r);
+      // Another node was double-pressed; the first still runs its app.
+      fb.serial.attached.add(fb.appPort);
+    };
+    expect((await d.identify(ctx)).app).toMatchObject(NOT_SEEN);
+  });
+
+  it("not when the bootloader's USB serial number is another node's", async () => {
+    const { fb, d, ctx } = await node();
+    fb.appPort.serialNumber = DEVICE_HEX.toLowerCase();
+    fb.bootPort.serialNumber = DEVICE_HEX;
+    expect((await d.identify(ctx)).app).toMatchObject({ proven: true });
+
+    const swapped = await node();
+    swapped.fb.appPort.serialNumber = DEVICE_HEX;
+    swapped.fb.bootPort.serialNumber = "FEDCBA9876543210";
+    expect((await swapped.d.identify(swapped.ctx)).app).toMatchObject(NOT_SEEN);
+  });
+
+  it("an unrelated USB device does not count as a node", async () => {
+    const { fb, d, ctx } = await node();
+    fb.serial.add(0x303a, 0x1001);
+    expect((await d.identify(ctx)).app).toMatchObject({ proven: true });
   });
 });
 

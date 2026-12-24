@@ -5,9 +5,10 @@
 // the dialog, so the browser sees a fresh gesture however long the operation had been running.
 // A native <dialog> opened with showModal() also gives us the focus trap, an inert page behind it
 // and Escape handling; focus returns to the control that was focused before.
-import type { UserPort } from "../drivers/types";
-import { FsaError, pickDrive } from "../transport/fsa";
-import { h, snapshotFocus } from "./dom";
+import { hasMagic } from "../backup/envelope";
+import type { DataChoice, UserPort } from "../drivers/types";
+import { FsaError, openBackupFile, pickDrive } from "../transport/fsa";
+import { h, secretAttrs, snapshotFocus } from "./dom";
 import { typedMatches } from "./rules";
 
 /** The user closed a dialog without completing it. */
@@ -419,7 +420,85 @@ export function createUserPort(): UserPortUi {
         },
       );
     },
+
+    chooseData(req) {
+      return show<DataChoice | null>(
+        req.title,
+        (api) => {
+          api.body.append(...paragraphs(req.body));
+          api.setError(req.error ?? "");
+          const cancel = button("Cancel");
+          const goOnFirst = req.goOnFirst === true;
+          const goOn = button(req.goOn, goOnFirst ? "btn primary" : "btn");
+          const open = button(`${req.open}…`, goOnFirst ? "btn" : "btn primary");
+          cancel.addEventListener("click", () => {
+            api.resolve(null);
+          });
+          goOn.addEventListener("click", () => {
+            api.resolve({ from: "hand" });
+          });
+          open.addEventListener("click", () => {
+            open.disabled = true;
+            api.setError("");
+            // openBackupFile() opens its picker before its first await: inside this click.
+            openBackupFile().then(
+              (f) => {
+                if (hasMagic(f.bytes)) askPassphrase(api, f, cancel);
+                else api.resolve({ from: "file", ...f, passphrase: null });
+              },
+              (e: unknown) => {
+                open.disabled = false;
+                api.setError(
+                  e instanceof FsaError && e.code === "E_CANCELLED"
+                    ? "No file was chosen."
+                    : e instanceof Error
+                      ? e.message
+                      : "The file could not be read.",
+                );
+                open.focus();
+              },
+            );
+          });
+          // The default comes last, and has the focus.
+          const order = goOnFirst ? [open, goOn] : [goOn, open];
+          api.footer.append(cancel, ...order);
+          return goOnFirst ? goOn : open;
+        },
+        (api) => {
+          api.resolve(null);
+        },
+      );
+    },
   };
+}
+
+/** The file chosen in `chooseData` is encrypted: its passphrase, in the same dialog. */
+function askPassphrase(
+  api: Api<DataChoice | null>,
+  f: { name: string; bytes: Uint8Array },
+  cancel: HTMLButtonElement,
+): void {
+  const use = button("Use this file", "btn primary");
+  use.disabled = true;
+  const input = h("input", { ...secretAttrs(), id: "dlg-pass" });
+  const done = (): void => {
+    api.resolve({ from: "file", ...f, passphrase: input.value });
+  };
+  input.addEventListener("input", () => {
+    use.disabled = input.value === "";
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    if (!use.disabled) done();
+  });
+  use.addEventListener("click", done);
+  api.body.replaceChildren(
+    h("p", {}, "This backup file is encrypted: ", h("span", { class: "mono" }, f.name)),
+    h("div", { class: "field" }, h("label", { for: "dlg-pass" }, "Its passphrase"), input),
+  );
+  api.footer.replaceChildren(cancel, use);
+  input.focus();
 }
 
 function driveMessage(e: unknown): string {

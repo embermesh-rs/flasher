@@ -1,6 +1,6 @@
 // Action panel: tabs and the form for each action. Rebuilt from state on every change; controls
 // carry `data-key` so focus survives the rebuild (see dom.snapshotFocus).
-import { fill, fold, h, type Child } from "./dom";
+import { fill, fold, h, secretAttrs, type Child } from "./dom";
 import { backupFileName, PLAIN_BACKUP_WARNING } from "../backup/archive";
 import { GDFU_RISK_TEXT, doublePressText, lowerFirst, nrfBoardHints } from "../drivers/nrf52/hints";
 import { GDFU_BANDS, type BootKind } from "../catalog/types";
@@ -250,20 +250,6 @@ function backupBox(
  */
 function passphraseForm(cls: string, ...children: Child[]): HTMLElement {
   return h("div", { class: cls }, ...children);
-}
-
-/**
- * A passphrase field: type="text" masked by CSS (class "secret"), because Chrome's password
- * manager offers to save anything of type="password" and autocomplete="off" does not stop it.
- */
-function secretAttrs(): Record<string, string> {
-  return {
-    type: "text",
-    class: "secret",
-    autocomplete: "off",
-    autocapitalize: "off",
-    spellcheck: "false",
-  };
 }
 
 /**
@@ -1333,7 +1319,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
                 h(
                   "li",
                   {},
-                  "Back up the whole node again. If the backup taken before the update is still in this tab, your data comes from it.",
+                  "Back up the whole node again. If the backup taken before the update is still in this tab, or you opened a backup file on the Restore tab, your data comes from that. If not, the page asks you which data to put back.",
                 ),
               ]
             : [

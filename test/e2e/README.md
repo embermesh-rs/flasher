@@ -26,7 +26,7 @@ node test/e2e/screenshots.mjs [filter]  # SHOT_DIR=... (default: the session scr
 ```
 
 `screenshots.mjs` writes `<theme>-<viewport>-<scene>.png` (light/dark x desktop 1280x800 /
-mobile 390x844, deviceScaleFactor 1).
+mobile 390x844, deviceScaleFactor 1, or `SHOT_DPR`).
 
 `harness/dialogs.html` opens the app's real dialogs (`src/ui/userport.ts`) with the strings the
 operations use, for dialogs the demo cannot reach.

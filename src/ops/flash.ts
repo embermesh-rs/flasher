@@ -25,10 +25,13 @@ import {
   type RunCtx,
 } from "../drivers/types";
 import { messageOf } from "../drivers/util";
+import type { ParsedBackup } from "../backup/archive";
 import type { BackupFileName, EspReleaseLayout, Region, Verdict } from "../wasm/types";
 import {
+  DATA_ORDER,
   deviceIdOf,
   OpError,
+  RUN_AGAIN,
   Run,
   ask,
   askFirst,
@@ -37,6 +40,7 @@ import {
   dataRiskError,
   factsText,
   fromEm,
+  hasNoApp,
   identifyBoard,
   isEsp,
   isNrf,
@@ -44,14 +48,17 @@ import {
   leaveNrf,
   planConfirmAsks,
   sessionBackupFor,
+  takeBackup,
+  unproven,
   windowText,
   type Ask,
   type NrfDriver,
 } from "./common";
 import { opsDeps } from "./deps";
 import { checkEspFile, espFlashGate, requireCurrentEspBackup, requireEspBackup } from "./esp-board";
-import { setPartialData } from "./session";
+import { clearForFinish } from "./session";
 import type { FlashRequest, ImageSource, Session, SessionBackup } from "./types";
+import { askForData, dropBackup, fromNode } from "./unproven";
 
 /** `FlashRequest` plus the release's `.ota` file, which the base contract has no field for. */
 export type FlashRequestEsp = FlashRequest & { ota?: VerifiedImage | null };
@@ -231,14 +238,16 @@ export function skipBackupAsk(blank: boolean): Ask {
 
 /**
  * What starting fresh does, as part of the install's confirm. `saved`: the session backup was
- * written to a file, so it is not the only copy.
+ * written to a file, so it is not the only copy. `unverified`: it may not hold everything.
  */
-export function startFreshAsk(saved: boolean): Ask {
+export function startFreshAsk(saved: boolean, unverified = false): Ask {
   return {
     title: "Erase contacts and identity",
-    body: saved
-      ? "This install also erases the node's keys and contacts. Your session backup was saved to a file; restore it to get them back."
-      : "This install also erases the node's keys and contacts. Your session backup is the only copy.",
+    body: unverified
+      ? `This install also erases the node's keys and contacts. The backup ${saved ? "you saved" : "in this tab"} is UNVERIFIED: it may hold only a part of them.`
+      : saved
+        ? "This install also erases the node's keys and contacts. Your session backup was saved to a file; restore it to get them back."
+        : "This install also erases the node's keys and contacts. Your session backup is the only copy.",
   };
 }
 
@@ -703,30 +712,61 @@ export function espFreshWrites(
 }
 
 /**
- * nRF52, after the data or the app area may have changed: put the app back, and say what the
- * node holds. When the app is back the error says so (the data may be partly erased); when it
- * could not be, the original error (with its device state) is reported.
+ * nRF52, after the data or the app area may have changed: put the app back, and say what the node
+ * holds. The driver puts none back over data that is half written or half erased. When the app
+ * could not be put back, the original error (with its device state) is reported. `data`: what
+ * happened to the data, if no run left it unfinished; `backup`: what has it, if one did (null:
+ * there is no backup).
  */
 export async function putBackAfter(
   d: DeviceDriver,
   e: unknown,
-  note: string,
+  data: string,
   ctx: RunCtx,
-  dataTouched = true,
+  op: "flash" | "erase" | "restore" = "flash",
+  backup: string | null = "",
 ): Promise<never> {
   if (!(await leaveNrf(d, ctx))) throw e;
   const aborted = ctx.signal.aborted || (e instanceof OpError && e.code === "E_ABORTED");
   const what = e instanceof DeviceError && e.code === "ABORTED" ? "Stopped." : messageOf(e);
   const lead = aborted ? "Stopped at your request." : what;
-  // The driver had no app to put back: say where the board waits, not that an app was put back.
-  const where = d.leftWithoutApp ?? null;
+  // The driver put no app back: say where the board waits, not that an app was put back.
+  const left = d.leftWithoutApp ?? null;
+  const where = left === "maint" ? "the maint tool" : "its bootloader";
+  const again = `Run ${RUN_AGAIN[op]} again`;
   const rest =
     d.leftUnwritten === true
       ? "Nothing was written to the board, so there was no app to put back."
-      : where === null
-        ? `The app was put back. ${note}`
-        : `The install was interrupted and the board is waiting in ${where === "maint" ? "the maint tool" : "its bootloader"} with no app. Run Install again.${dataTouched ? ` ${note}` : ""}`;
+      : left === null
+        ? `The app was put back. ${data}`
+        : isNrf(d) && d.dataUnfinished
+          ? `The data on the node is only partly written or erased. With its app the node would look complete, so the app was not put back. The board is waiting in ${where}. ${again} to finish${backup === null ? ". This run made no backup. If you have a backup file of this node, you can use Restore with it instead." : `, or use Restore with your backup file.${backup === "" ? "" : ` ${backup}`}`}`
+          : `The ${op === "flash" ? "install" : op} was interrupted and the board is waiting in ${where} with no app. ${again}. ${data}`;
   throw new OpError(aborted ? "E_ABORTED" : "E_INTERRUPTED", `${lead} ${rest}`, { cause: e });
+}
+
+/**
+ * nRF52840: the data of the backup file the user opened, in place of what the node holds. What is
+ * there now is backed up first, which also reads the device id that the file must be from.
+ */
+async function fileWrites(
+  d: NrfDriver,
+  id: Identity,
+  s: Session,
+  file: ParsedBackup,
+  ctx: RunCtx,
+): Promise<{ file: BackupFileName; data: Uint8Array }[]> {
+  const safety = await takeBackup(d, id, s, ctx);
+  if (!fromNode(file, safety.deviceId)) {
+    throw new OpError(
+      "E_DEVICE_MISMATCH",
+      "The backup file you opened is from another node. Start again and open a file of this node, or go on with what is on the node.",
+    );
+  }
+  return DATA_ORDER.flatMap((f) => {
+    const data = file.files.get(f);
+    return data === undefined ? [] : [{ file: f, data }];
+  });
 }
 
 export async function flash(
@@ -753,7 +793,7 @@ export async function flash(
     );
   }
   // ESP32-S3: a node that runs another board's image is refused here, whatever the backup.
-  const unproven = espFlashGate(d, id);
+  const espUnproven = espFlashGate(d, id);
   // nRF52 before maint ran: a candidate found by app.bin (from memory, no device read).
   const backup = await sessionBackupFor(d, s, id, ctx);
   // Every check of the image and its plan comes before the backup requirement, so a file that
@@ -765,34 +805,85 @@ export async function flash(
       : await planEsp(d, r.image, r.role, r.ota ?? null, backup, id.espTable, r.keepData);
   const img = plan.img;
   // Before the "new node" box and the keep-data rule: neither lifts this one.
-  if (unproven) requireEspBackup(id, backup);
+  if (espUnproven) requireEspBackup(id, backup);
   // Addendum 10: nothing about an nRF54L15's app proves it is EmberMesh, so a backup is always
   // required there, whatever the image and keepData say.
   const skip = r.skipBackup === true && !nrf54;
   // No app on the node and its data kept: the install writes only the app area and leaves the
   // data alone, so there is nothing to back up. Start fresh still needs a backup or the box.
   const blankKept = r.keepData && id.firmware === "blank" && !nrf54;
+  const why = unproven(d, id);
   const needed = nrf54 || (!skip && !blankKept && needsBackup(r.image, r.keepData, id));
   if (needed && backup === null) {
     throw new OpError(
       "E_NO_BACKUP",
-      "Back up this device first. Installing here can erase its identity and contacts.",
+      `Back up this device first. Installing here can erase its identity and contacts.${why === null ? "" : " If you have a backup file of this node, you can also open it on the Restore tab."}`,
     );
   }
   if (blankKept && !skip && backup === null) {
     ctx.log("info", "No firmware on the node, and its data is kept: no backup needed.");
   }
   // ESP32-S3: a backup this install relies on must hold what is on the node now.
-  if (isEsp(d) && backup !== null && (unproven || needed || !r.keepData)) {
+  if (isEsp(d) && backup !== null && (espUnproven || needed || !r.keepData)) {
     const data = !r.keepData || !(r.image instanceof VerifiedImage) || id.firmware !== "embermesh";
-    await requireCurrentEspBackup(d, id, backup, data, unproven, ctx);
+    await requireCurrentEspBackup(d, id, backup, data, espUnproven, ctx);
     checkAbort(ctx);
   }
+  // Keeping data that the node does not prove to be complete: ask first (unproven.ts).
+  let file: ParsedBackup | null = null;
+  if (why !== null && r.keepData) {
+    try {
+      file = await askForData(d, { step: "install", why, deviceId: deviceIdOf(d, id) }, ctx);
+    } catch (e) {
+      // Out of the bootloader, so that the next run sees the app start, as the question advises.
+      if (!hasNoApp(id)) await leaveNrf(d, ctx);
+      throw e;
+    }
+  }
+  try {
+    await confirmAndInstall(d, r, s, { id, img, plan, backup, file, needed, skip }, ctx);
+  } finally {
+    dropBackup(file);
+  }
+}
+
+/** Where the data is that a backup file replaced: before it does, and after. */
+const ONLY_IN_TAB_FIRST = "The data that is on the node now is backed up first, in this tab only.";
+const ONLY_IN_TAB = "The data that was on the node is backed up in this tab only.";
+
+/** What `flash` settled before its one confirm. */
+interface Settled {
+  id: Identity;
+  img: InstallImage;
+  plan: Planned<InstallImage>;
+  backup: SessionBackup | null;
+  /** nRF52840: the backup file whose data goes on before the app, in place of the node's own. */
+  file: ParsedBackup | null;
+  needed: boolean;
+  skip: boolean;
+}
+
+async function confirmAndInstall(
+  d: DeviceDriver,
+  r: FlashRequestEsp,
+  s: Session,
+  { id, img, plan, backup, file, needed, skip }: Settled,
+  ctx: RunCtx,
+): Promise<void> {
+  const nrf = isNrf(d);
   // One confirm for the one decision: the facts, then each thing the user agrees to.
-  const noBackup = skip && backup === null;
+  const noBackup = skip && backup === null && file === null;
   const parts = [
     ...plan.asks,
     ...(noBackup ? [skipBackupAsk(id.firmware === "blank")] : []),
+    ...(file === null
+      ? []
+      : [
+          {
+            title: "Data from your backup file",
+            body: `It replaces the data on the node, before the app goes on. ${ONLY_IN_TAB_FIRST}`,
+          },
+        ]),
     ...(r.keepData
       ? []
       : [
@@ -801,7 +892,10 @@ export async function flash(
                 title: "Erase contacts and identity",
                 body: "This install also erases the node's keys and contacts. There is no backup.",
               }
-            : startFreshAsk(backup !== null && backup.savedSha256 !== null),
+            : startFreshAsk(
+                backup !== null && backup.savedSha256 !== null,
+                backup?.unverified !== undefined,
+              ),
         ]),
   ];
   await askFirst(d, id, ctx, {
@@ -817,9 +911,21 @@ export async function flash(
   const run = new Run("flash", d.board, ctx);
   await run.exec(async () => {
     if (nrf) {
-      // maint runs from here on: on a refusal, a Stop or a failure the app goes back.
+      // maint runs from here on: on a refusal, a Stop or a failure the app goes back, unless the
+      // data is half written or half erased.
+      const kept =
+        backup === null ? "There is no backup of it." : "Your session backup has what was there.";
+      let data = "Its data was not touched.";
+      let held = file === null ? (backup === null ? null : kept) : "";
       try {
-        if (needed && backup !== null) {
+        if (file !== null) {
+          run.step("safety backup", true);
+          const writes = await fileWrites(d, id, s, file, ctx);
+          held = ONLY_IN_TAB;
+          run.step("write", true);
+          await d.writeData(writes, ctx);
+          data = `Its data now comes from the backup file you opened. ${ONLY_IN_TAB}`;
+        } else if (needed && backup !== null) {
           run.step("check device", true);
           await confirmBackupDevice(d, id, s, backup, ctx);
         }
@@ -827,24 +933,19 @@ export async function flash(
           // nRF52 erases through maint, which takes the app area: erase first, then the app.
           run.step("erase data", true);
           await d.eraseData(dataFiles(d), ctx);
-          const erased = deviceIdOf(d, id);
-          if (erased !== null) setPartialData(erased, false);
+          data = `Its data is erased. ${kept}`;
         }
         run.step("install", true);
-        await d.install(img, ctx);
+        await d.install(img, ctx, {
+          // Keeping data that is not proven: the user was asked (`flash`), so the app may go on it.
+          settled: r.keepData && unproven(d, id) !== null,
+          // But without the device id, that was about the node whose drive was opened.
+          byDrive: r.keepData && file === null && id.deviceId === null,
+        });
+        clearForFinish(s, d.board.name, deviceIdOf(d, id));
       } catch (e) {
         if (e instanceof OpError && e.code === "E_NO_BACKUP") throw e; // already put back
-        await putBackAfter(
-          d,
-          e,
-          r.keepData
-            ? "Its data was not touched."
-            : backup !== null
-              ? "Its data may be partly erased; your session backup has it."
-              : "Its data may be partly erased; there is no backup of it.",
-          ctx,
-          !r.keepData,
-        );
+        await putBackAfter(d, e, data, ctx, "flash", held);
       }
     } else {
       run.step("install", true);

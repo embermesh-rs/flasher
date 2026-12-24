@@ -255,6 +255,113 @@ describe("confirm body", () => {
   });
 });
 
+describe("chooseData", () => {
+  const MAGIC = "EMBK";
+  const Q = {
+    title: "Is the node's data complete?",
+    body: "It may not be.\n\nBest: open the file.",
+    open: "Open the backup file",
+    goOn: "Go on with what is on the node",
+  };
+  /** A dialog whose file picker gives `text` as a file (null: the picker is closed). */
+  async function opened(text: string | null, error?: string, goOnFirst?: boolean) {
+    let inClick = false;
+    const picker = vi.fn(() => {
+      expect(inClick).toBe(true);
+      return text === null
+        ? Promise.reject(new DOMException("closed", "AbortError"))
+        : Promise.resolve([{ getFile: () => Promise.resolve(new File([text], "mine.embackup")) }]);
+    });
+    const doc = installFakeDom({});
+    vi.stubGlobal("showOpenFilePicker", picker);
+    const answer = createUserPort().chooseData({
+      ...Q,
+      ...(error === undefined ? {} : { error }),
+      ...(goOnFirst === undefined ? {} : { goOnFirst }),
+    });
+    const dlg = await dialogOf(doc);
+    const click = async (label: string): Promise<void> => {
+      const b = dlg.byText("BUTTON", label);
+      if (b === undefined) throw new Error(`no button ${label}`);
+      inClick = true;
+      b.click();
+      inClick = false;
+      await flush();
+      await flush();
+    };
+    const alert = (): string => {
+      const a = dlg.all().find((e) => e.attrs.get("role") === "alert");
+      return a === undefined || a.hidden ? "" : a.textContent;
+    };
+    return { doc, dlg, answer, click, alert, picker };
+  }
+
+  it("offers the file first, with the focus on it, then going on, and Cancel", async () => {
+    const { doc, dlg, answer, click, alert } = await opened("x");
+    const labels = dlg.all().filter((e) => e.tagName === "BUTTON");
+    expect(labels.map((b) => b.textContent)).toEqual(["Cancel", Q.goOn, `${Q.open}…`]);
+    expect(doc.activeElement).toBe(labels[2]);
+    expect(alert()).toBe("");
+    await click(Q.goOn);
+    expect(await answer).toEqual({ from: "hand" });
+  });
+
+  it("puts going on last, as the default, when the question says so", async () => {
+    const { doc, dlg, answer, click } = await opened("x", undefined, true);
+    const labels = dlg.all().filter((e) => e.tagName === "BUTTON");
+    expect(labels.map((b) => b.textContent)).toEqual(["Cancel", `${Q.open}…`, Q.goOn]);
+    expect(labels.map((b) => b.attrs.get("class")?.includes("primary") === true)).toEqual([
+      false,
+      false,
+      true,
+    ]);
+    expect(doc.activeElement).toBe(labels[2]);
+    await click(Q.goOn);
+    expect(await answer).toEqual({ from: "hand" });
+  });
+
+  it("answers null for Cancel, and writes nothing off as an answer", async () => {
+    const { answer, click } = await opened("x");
+    await click("Cancel");
+    expect(await answer).toBeNull();
+  });
+
+  it("opens the picker inside the click; a plain file needs no passphrase", async () => {
+    const { answer, click, picker } = await opened("plain tar");
+    await click(`${Q.open}…`);
+    expect(picker).toHaveBeenCalledTimes(1);
+    const bytes = new TextEncoder().encode("plain tar");
+    expect(await answer).toEqual({ from: "file", name: "mine.embackup", bytes, passphrase: null });
+  });
+
+  it("asks for the passphrase of an encrypted file in the same dialog", async () => {
+    const { doc, dlg, answer, click } = await opened(`${MAGIC}rest`);
+    await click(`${Q.open}…`);
+    expect(dlg.textContent).toContain("This backup file is encrypted: mine.embackup");
+    const input = dlg.all().find((e) => e.tagName === "INPUT");
+    const use = dlg.byText("BUTTON", "Use this file");
+    if (input === undefined || use === undefined) throw new Error("no passphrase field");
+    expect(doc.activeElement).toBe(input);
+    // Not a password field: the browser is not to keep it (dom.ts secretAttrs).
+    expect(input.attrs.get("class")).toContain("secret");
+    expect(use.disabled).toBe(true);
+    input.value = "my secret words";
+    input.dispatch("input");
+    expect(use.disabled).toBe(false);
+    use.click();
+    expect(await answer).toMatchObject({ from: "file", passphrase: "my secret words" });
+  });
+
+  it("stays open when no file is chosen, and shows why the last one did not do", async () => {
+    const { answer, click, alert } = await opened(null, "That file cannot be used.");
+    expect(alert()).toBe("That file cannot be used.");
+    await click(`${Q.open}…`);
+    expect(alert()).toBe("No file was chosen.");
+    await click("Cancel");
+    expect(await answer).toBeNull();
+  });
+});
+
 describe("pickDrive", () => {
   it("offers only the two-files picker, since Chrome refuses a drive root as a folder", async () => {
     const doc = installFakeDom({});
