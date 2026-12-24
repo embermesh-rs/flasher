@@ -13,7 +13,9 @@ import {
   journalRead,
   journalWrite,
   type JournalEntry,
+  hasPartialData,
   makeBackup,
+  replacedBy,
   sha256Hex,
   type JournalOp,
 } from "./session";
@@ -50,7 +52,9 @@ export type OpErrorCode =
   /** ESP32-S3: the board check has nothing to judge, though em-web can judge it. */
   | "E_ESP_UNCHECKED"
   /** The bootloader update stopped at the user's request with the new bootloader in place. */
-  | "E_OTAFIX_PAUSED";
+  | "E_OTAFIX_PAUSED"
+  /** A stopped bootloader update left only a part of the data, and nothing holds all of it. */
+  | "E_PARTIAL_DATA";
 
 /** A refusal made by an operation itself, before or between device writes. */
 export class OpError extends Error {
@@ -312,13 +316,14 @@ export async function confirmBackupDevice(
 /**
  * Put `b` in the session. Older backups of the same board and device are dropped (and zeroed)
  * only when they were saved to a file; an unsaved one may be the only copy of what the node held
- * before an earlier write, so it stays in the tab.
+ * before an earlier write, so it stays in the tab. A partial or wiped one replaces no complete one
+ * (session.ts `replacedBy`).
  */
 export function addBackup(s: Session, b: SessionBackup): void {
   const keep: SessionBackup[] = [];
   for (const x of s.backups) {
     if (x === b) continue;
-    if (x.board === b.board && x.deviceId === b.deviceId && x.savedSha256 !== null) {
+    if (replacedBy(x, b)) {
       for (const f of x.files.values()) f.fill(0);
     } else keep.push(x);
   }
@@ -436,6 +441,13 @@ export async function takeBackup(
     if (nrf) checkBondWindow(d, files, ctx);
     await checkEspLabel(d, files.get("full.bin"));
     const b = makeBackup(d.board.name, deviceId, files);
+    if (hasPartialData(deviceId)) {
+      b.partial = true;
+      ctx.log(
+        "warn",
+        "An earlier bootloader update stopped before all of this node's data was back, so this backup holds only a part of it. Keep the backup file you saved before that update.",
+      );
+    }
     addBackup(s, b);
     return b;
   } catch (e) {
@@ -536,12 +548,11 @@ export async function saveBackup(
     deps.envelope,
   );
   try {
-    const chosen = await save(built.name, built.bytes);
+    // Never to be taken for the node's backup when the files are looked through later.
+    const name = b.partial === true ? `PARTIAL-${built.name}` : built.name;
+    const chosen = await save(name, built.bytes);
     b.savedSha256 = await sha256Hex(built.bytes);
-    ctx.log(
-      "info",
-      `Saved ${typeof chosen === "string" ? chosen : built.name}, sha256 ${b.savedSha256}`,
-    );
+    ctx.log("info", `Saved ${typeof chosen === "string" ? chosen : name}, sha256 ${b.savedSha256}`);
   } finally {
     built.bytes.fill(0);
   }

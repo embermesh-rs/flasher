@@ -11,6 +11,11 @@ export interface SessionBackup {
   deviceId: string;
   files: Map<BackupFileName, Uint8Array>;
   savedSha256: string | null;
+  /**
+   * Read while the node's data was not whole (session.ts `setPartialData`): it is a copy of what
+   * was there, never the node's data to put back.
+   */
+  partial?: true;
 }
 export interface Session {
   backups: SessionBackup[];

@@ -22,12 +22,14 @@ import {
 import { opsDeps } from "./deps";
 import { checkEspLabel, requireEspBoard } from "./esp-board";
 import {
+  dataFiles,
   prepareEspImage,
   prepareNrf54Image,
   prepareNrfImage,
   putBackAfter,
   refuseUnverified,
 } from "./flash";
+import { setPartialData } from "./session";
 import type { Session } from "./types";
 import type { RestoreRequest } from "./types";
 
@@ -117,6 +119,12 @@ async function nrfApp(
   }
   const pkg = await d.packageApp(saved);
   return { kind: "nrf-dfu", bin: pkg.bin, dat: pkg.dat, label: "app" };
+}
+
+/** Whether these writes cover all the data the board has. */
+function wholeData(d: DeviceDriver, writes: readonly { file: BackupFileName }[]): boolean {
+  const written = writes.map((w) => w.file);
+  return written.includes("full.bin") || dataFiles(d).every((f) => written.includes(f));
 }
 
 export async function restore(
@@ -230,6 +238,7 @@ export async function restore(
         // device's SHA-256 of each whole region; ESP: SHA-256 of the read-back; nRF54: each
         // written sector read back), so a second full read would only double the time.
         await d.writeData(writes, ctx);
+        if (wholeData(d, writes)) setPartialData(safety.deviceId, false);
       } catch (e) {
         // nRF52: before the first sector is written the data is as it was, so the app goes back.
         // After a partial write the node stays in maint: the restore can be finished from there

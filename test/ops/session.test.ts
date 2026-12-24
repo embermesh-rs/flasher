@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   JOURNAL_KEY,
+  PARTIAL_KEY,
+  completeBackup,
+  hasPartialData,
   journalClear,
   journalRead,
   journalWrite,
   makeBackup,
   newSession,
+  setPartialData,
   sha256Hex,
 } from "../../src/ops/session";
+import type { SessionBackup } from "../../src/ops/types";
 
 class MemStorage implements Storage {
   m = new Map<string, string>();
@@ -52,6 +57,47 @@ describe("session", () => {
     s.add(a3);
     expect(s.backups).toEqual([a, b, a3]);
     expect(a.files.get("lfs.bin")).toEqual(new Uint8Array([1]));
+  });
+
+  it("a partial backup replaces no complete one, and is never the complete backup", () => {
+    const s = newSession();
+    const whole = makeBackup("b", "a1", new Map([["lfs.bin", new Uint8Array([1])]]));
+    whole.savedSha256 = "f".repeat(64);
+    const partial = (): SessionBackup => ({ ...makeBackup("b", "a1", new Map()), partial: true });
+    s.add(whole);
+    const older = partial();
+    s.add(older);
+    const newer = partial();
+    s.add(newer);
+    // Not saved, so it may be the only copy of what was there.
+    expect(s.backups).toEqual([whole, older, newer]);
+    older.savedSha256 = "e".repeat(64);
+    const wiped = makeBackup("b", "a1", new Map([["lfs.bin", new Uint8Array([0xff, 0xff])]]));
+    s.add(wiped);
+    expect(s.backups).toEqual([whole, newer, wiped]);
+    expect(whole.files.get("lfs.bin")).toEqual(new Uint8Array([1]));
+    expect(completeBackup(s, "b", "A1")).toBe(whole);
+    expect(completeBackup(s, "b", "A2")).toBeNull();
+    const whole2 = makeBackup("b", "a1", new Map());
+    s.add(whole2);
+    expect(s.backups).toEqual([newer, wiped, whole2]);
+  });
+
+  it("notes nodes whose data is not whole; bad storage reads as none", () => {
+    const st = new MemStorage();
+    setPartialData("a1", true, st);
+    setPartialData("A1", true, st);
+    setPartialData("B2", true, st);
+    expect(hasPartialData("A1", st)).toBe(true);
+    setPartialData("A1", false, st);
+    expect(hasPartialData("a1", st)).toBe(false);
+    expect(hasPartialData("b2", st)).toBe(true);
+    setPartialData("B2", false, st);
+    expect(st.getItem(PARTIAL_KEY)).toBeNull();
+    for (const bad of ["{", "null", "5", '{"A1":1}']) {
+      st.setItem(PARTIAL_KEY, bad);
+      expect(hasPartialData("A1", st)).toBe(false);
+    }
   });
 
   it("clear zeroes buffers and empties", () => {

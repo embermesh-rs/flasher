@@ -27,6 +27,7 @@ import {
 import { messageOf } from "../drivers/util";
 import type { BackupFileName, EspReleaseLayout, Region, Verdict } from "../wasm/types";
 import {
+  deviceIdOf,
   OpError,
   Run,
   ask,
@@ -49,6 +50,7 @@ import {
 } from "./common";
 import { opsDeps } from "./deps";
 import { checkEspFile, espFlashGate, requireCurrentEspBackup, requireEspBackup } from "./esp-board";
+import { setPartialData } from "./session";
 import type { FlashRequest, ImageSource, Session, SessionBackup } from "./types";
 
 /** `FlashRequest` plus the release's `.ota` file, which the base contract has no field for. */
@@ -661,7 +663,7 @@ export async function prepareNrf54Image(
   return p.img;
 }
 
-function dataFiles(d: DeviceDriver): BackupFileName[] {
+export function dataFiles(d: DeviceDriver): BackupFileName[] {
   const have = d.board.backupFiles.map((f) => f.name);
   const names: readonly BackupFileName[] = isEsp(d)
     ? ["bond.bin", "lfs.bin"]
@@ -825,6 +827,8 @@ export async function flash(
           // nRF52 erases through maint, which takes the app area: erase first, then the app.
           run.step("erase data", true);
           await d.eraseData(dataFiles(d), ctx);
+          const erased = deviceIdOf(d, id);
+          if (erased !== null) setPartialData(erased, false);
         }
         run.step("install", true);
         await d.install(img, ctx);
