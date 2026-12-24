@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { BENCH_TAG, benchKey, benchPath, serveBenchRelease } from "./bench-release.mjs";
 import { readBootDrive } from "./drive.mjs";
-import { installBoardSerial, installFakeSerial } from "./shim.mjs";
+import { installBoardSerial, installFakeSerial, portSerial, usbOfTty } from "./shim.mjs";
 import { installProbeUsb } from "./usb.mjs";
 import { makeUserPort } from "./userport.mjs";
 
@@ -139,13 +139,32 @@ const server = await createServer({
 let code = 0;
 let driver = null;
 
-/** Wait for a USB serial port of the board with this serial: a person pressed its button. */
+/** EmberMesh's own USB vendor id: its app and the maintenance tool, never a bootloader. */
+const EMBERMESH_VID = 0x2fe3;
+
+/**
+ * Whether the board with this serial shows its bootloader's port. The maintenance tool keeps the
+ * same serial and can still be on USB after the bootloader update, so its port does not count.
+ */
+function bootloaderPortThere(usbSerial) {
+  const dir = "/dev/serial/by-id";
+  if (!existsSync(dir)) return false;
+  return readdirSync(dir).some((n) => {
+    if (portSerial(n) !== usbSerial) return false;
+    try {
+      return usbOfTty(join(dir, n)).usbVendorId !== EMBERMESH_VID;
+    } catch {
+      return false; // the port went away while it was read
+    }
+  });
+}
+
+/** Wait for the bootloader's port of the board with this serial: a person pressed its button. */
 async function waitForPort(usbSerial, seconds) {
   const until = Date.now() + seconds * 1000;
   log(`WAITING up to ${seconds} s for a person to press the button`);
   while (Date.now() < until) {
-    const there = existsSync("/dev/serial/by-id") && readdirSync("/dev/serial/by-id").some((n) => n.includes(usbSerial));
-    if (there) return;
+    if (bootloaderPortThere(usbSerial)) return;
     await new Promise((done) => setTimeout(done, 500));
   }
   throw new Error(`nobody pressed the button within ${seconds} s`);
