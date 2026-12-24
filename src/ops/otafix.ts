@@ -655,9 +655,11 @@ export async function otafixFinish(
 
       run.step("finish backup", false);
       const b = await takeBackup(d, id, s, ctx);
-      // Of a node that holds only a part of its data, a new file would pass for its backup: the
-      // complete one is what gets saved, unless it is in a file already.
-      const toSave = !partial ? b : saved ? null : (earlier ?? b);
+      const nowBlank = present(d).every((f) => isBlank(b.files.get(f)));
+      // Of a node that is wiped or holds only a part of its data, a new file would pass for its
+      // backup: the complete one is what gets saved, unless it is in a file already.
+      const gone = partial || (nowBlank && earlier !== null);
+      const toSave = !gone ? b : saved ? null : (earlier ?? b);
       if (r.save !== undefined && toSave !== null) {
         run.step("finish save backup", false);
         await saveBackup(toSave, r.passphrase ?? null, r.save, id.source, ctx);
@@ -669,7 +671,6 @@ export async function otafixFinish(
       // The earlier backup in the tab is used only when the node's data is gone (the run stopped
       // after the wipe) or partial; while the data is still there, it is what goes back.
       const fromTab = held.earlier;
-      const nowBlank = present(d).every((f) => isBlank(b.files.get(f)));
       if (file !== null) {
         const from = (file.meta.device ?? "").toUpperCase();
         if (from !== b.deviceId.toUpperCase()) {
@@ -677,6 +678,13 @@ export async function otafixFinish(
             "E_DEVICE_MISMATCH",
             `This backup is from device ${file.meta.device ?? "unknown"}, but this is ${b.deviceId}. Nothing was wiped. Open the backup of this node, or finish without a file.`,
           );
+        }
+        if (!partial) {
+          // The file is opened because the node's data is not to be trusted, and any backup of it
+          // in this tab may be as incomplete: none of them goes back in its place later.
+          for (const x of s.backups) {
+            if (x.board === b.board && x.deviceId === b.deviceId) x.partial = true;
+          }
         }
         held.data = copyFiles(file.files);
         ctx.log("info", "The data goes back from the backup file you opened.");
@@ -731,7 +739,7 @@ export async function otafixFinish(
 function partialData(): OpError {
   return new OpError(
     "E_PARTIAL_DATA",
-    "An earlier bootloader update stopped before all of this node's data was back, so the node holds only a part of it. Nothing was wiped. Open the backup file you saved before that update to finish it, or put the data back with Restore first.",
+    "An earlier run stopped before all of this node's data was back, so the node holds only a part of it. Nothing was wiped. Open the backup file you saved before that to finish the update, or put the data back with Restore first.",
   );
 }
 

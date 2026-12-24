@@ -53,7 +53,7 @@ export type OpErrorCode =
   | "E_ESP_UNCHECKED"
   /** The bootloader update stopped at the user's request with the new bootloader in place. */
   | "E_OTAFIX_PAUSED"
-  /** A stopped bootloader update left only a part of the data, and nothing holds all of it. */
+  /** A stopped run left only a part of the data, and nothing holds all of it. */
   | "E_PARTIAL_DATA";
 
 /** A refusal made by an operation itself, before or between device writes. */
@@ -445,7 +445,7 @@ export async function takeBackup(
       b.partial = true;
       ctx.log(
         "warn",
-        "An earlier bootloader update stopped before all of this node's data was back, so this backup holds only a part of it. Keep the backup file you saved before that update.",
+        "An earlier run stopped before all of this node's data was back, so this backup holds only a part of it. Keep the backup file you saved before that.",
       );
     }
     addBackup(s, b);

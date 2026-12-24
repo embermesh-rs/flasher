@@ -182,8 +182,8 @@ function partialIds(st: Storage): string[] {
 }
 
 /**
- * Note that this node's data is not whole: a bootloader update wiped it and has not put all of it
- * back. Kept apart from the journal, which every other operation replaces and clears. Off once the
+ * Note that this node's data is not whole: a bootloader update wiped it, or a restore began to
+ * replace it, and not all of it is written yet. Kept apart from the journal, which every other operation replaces and clears. Off once the
  * data is back, or erased for good.
  */
 export function setPartialData(deviceId: string, on: boolean, s?: Storage): void {

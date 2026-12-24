@@ -29,7 +29,7 @@ import {
   putBackAfter,
   refuseUnverified,
 } from "./flash";
-import { setPartialData } from "./session";
+import { hasPartialData, setPartialData } from "./session";
 import type { Session } from "./types";
 import type { RestoreRequest } from "./types";
 
@@ -233,17 +233,22 @@ export async function restore(
         throw e;
       }
       run.step("write", true);
+      // Until all of it is written, what the node holds is not its data (nRF52 only: the other
+      // boards have no operation that would take it for that).
+      const wasPartial = hasPartialData(safety.deviceId);
+      if (nrf) setPartialData(safety.deviceId, true);
       try {
         // No separate re-read after: every driver's writeData verifies what it wrote (nRF52: the
         // device's SHA-256 of each whole region; ESP: SHA-256 of the read-back; nRF54: each
         // written sector read back), so a second full read would only double the time.
         await d.writeData(writes, ctx);
-        if (wholeData(d, writes)) setPartialData(safety.deviceId, false);
+        if (nrf) setPartialData(safety.deviceId, wasPartial && !wholeData(d, writes));
       } catch (e) {
         // nRF52: before the first sector is written the data is as it was, so the app goes back.
         // After a partial write the node stays in maint: the restore can be finished from there
         // (the device error's advice and the journal's resume prompt say so).
         if (nrf && !d.wroteData) {
+          setPartialData(safety.deviceId, wasPartial);
           await putBackAfter(d, e, "Nothing in the data was changed.", ctx, false);
         }
         throw e;
