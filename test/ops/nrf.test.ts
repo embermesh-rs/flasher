@@ -1060,21 +1060,38 @@ describe("nRF52 OTAFIX update: the board comes back only after a double-press", 
       expect(r.fb.now).toBe("app");
     });
 
-    it("still refuses another app, or a tool followed by stray data", async () => {
-      const other = await inBootloader(() => Uint8Array.from({ length: 9000 }, (_, i) => i | 1));
+    it.each(["maint", "wipe"])(
+      "proceeds when the rest of a longer app follows the %s tool",
+      async (tool) => {
+        const r = await inBootloader((x) => {
+          const bin = tool === "maint" ? x.fb.maintBin : x.wipeBin;
+          const area = new Uint8Array(60000).fill(0x42);
+          area.set(bin);
+          return area;
+        });
+        expect(r.appBin.length).toBeLessThan(60000);
+        await otafixFinish(r.driver(), otafixReq(r), r.session, r.ctx().ctx);
+        expect(r.fb.now).toBe("app");
+        expect(startsWith(r.fb.appArea, r.appBin)).toBe(true);
+        // Nothing of the old app is left behind the new one.
+        expect(r.fb.appArea.subarray(r.appBin.length).every((b) => b === 0xff)).toBe(true);
+      },
+    );
+
+    it.each<[string, (r: NrfRig) => Uint8Array]>([
+      ["another app", () => Uint8Array.from({ length: 9000 }, (_, i) => i | 1)],
+      [
+        "an app that differs from the tool in its last byte",
+        (r) => r.fb.maintBin.map((b, i, all) => (i === all.length - 1 ? b ^ 1 : b)),
+      ],
+    ])("still refuses %s", async (_name, app) => {
+      const other = await inBootloader(app);
       const e = await failure(
         otafixFinish(other.driver(), otafixReq(other), other.session, other.ctx().ctx),
       );
       expect(e.code).toBe("E_REFUSED");
       expect(e.message).toContain("runs an app");
       expect(other.fb.dfus).toEqual([]);
-
-      const stray = await inBootloader((x) => x.fb.maintBin);
-      stray.fb.appArea[stray.fb.maintBin.length + 10] = 0x42;
-      const e2 = await failure(
-        otafixFinish(stray.driver(), otafixReq(stray), stray.session, stray.ctx().ctx),
-      );
-      expect(e2.code).toBe("E_REFUSED");
     });
   });
 
