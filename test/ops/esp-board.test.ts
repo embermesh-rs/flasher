@@ -664,6 +664,24 @@ describe.each(["stand-in", "em-web"] as const)("board gate, %s checks", (which) 
       await flash(d, local(V3, appFor(projectOf(V3), 0x55)), sessionOf(d), makeCtx().ctx);
       expect(d.wrote()).toBe(true);
     });
+    it("on a node that does not say its board needs a backup, and backupFirst reads no such node", async () => {
+      const d = node(V3, appFor(null));
+      const req = local(V3, appFor(projectOf(V3), 0x55));
+      const save = vi.fn(() => Promise.resolve());
+      await expect(
+        flash(d, { ...req, skipBackup: true }, newSession(), makeCtx().ctx),
+      ).rejects.toMatchObject({ code: "E_NO_BACKUP" });
+      const backupFirst = { passphrase: "correct horse battery", save };
+      const t = makeCtx();
+      await expect(flash(d, { ...req, backupFirst }, newSession(), t.ctx)).rejects.toMatchObject({
+        code: "E_ESP_UNMARKED",
+      });
+      // As Back up refuses it: before anything is asked, read or written.
+      expect(t.ui.titles()).toEqual([]);
+      expect(d.reads).toBe(0);
+      expect(save).not.toHaveBeenCalled();
+      expect(d.wrote()).toBe(false);
+    });
     it("takes an unmarked T-Deck file whose app holds the board's name", async () => {
       const named = appFor("embermesh-companion");
       const app = new Uint8Array(named.length + 0x100);

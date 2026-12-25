@@ -543,6 +543,18 @@ export async function restartAfter(d: DeviceDriver, done: string, ctx: RunCtx): 
   }
 }
 
+/**
+ * After a backup's reads, an ESP32-S3 on its own USB is left in its loader, so that its data stays
+ * as backed up. Says so.
+ */
+export function sayWaitsInLoader(d: DeviceDriver, ctx: RunCtx): void {
+  if (!isEsp(d) || d.board.usb === "uart-bridge") return;
+  ctx.log(
+    "info",
+    "The node waits and does not run its firmware. Disconnect to start it. If it stays off, press RST.",
+  );
+}
+
 /** What an unverified backup's file name starts with. */
 export const UNVERIFIED_NAME = "UNVERIFIED-";
 /** What the `source` line in its board.txt starts with. */

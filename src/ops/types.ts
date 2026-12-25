@@ -35,6 +35,13 @@ export interface Session {
   current(board: string, deviceId: string | null): SessionBackup | null;
 }
 
+/** The backup an install takes and saves itself, before it writes anything. */
+export type BackupFirst = {
+  /** Always sealed: there is no plaintext backup here. */
+  passphrase: string;
+  /** Must reject when the file was not saved: the install goes on once this resolves. */
+  save: SaveFile;
+};
 export type FlashRequest = {
   image: ImageSource;
   role: string | null;
@@ -45,6 +52,13 @@ export type FlashRequest = {
    * required). Everything else (device id, keep-data and data-window refusals) still applies.
    */
   skipBackup?: boolean;
+  /**
+   * Take a full backup in this run and save it, after the one confirm and before any write, in
+   * place of the session backup an install needs. Honoured by flash only. When the backup fails,
+   * is stopped or is not saved, nothing is written. Not together with `skipBackup`, and on the
+   * nRF52840 only with `keepData: false`.
+   */
+  backupFirst?: BackupFirst;
 };
 /**
  * Hands a sealed backup file to the user. May resolve with the name the file was saved under when
