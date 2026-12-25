@@ -530,6 +530,10 @@ export async function restartAfter(d: DeviceDriver, done: string, ctx: RunCtx): 
   }
   try {
     await d.reset(ctx);
+    // A Stop only ends the waiting, so nothing saw the board start.
+    if (ctx.signal.aborted) {
+      ctx.log("warn", `${done} and checked. If the board does not start, press RST.`);
+    }
   } catch (e) {
     ctx.log("info", `Restart: ${messageOf(e)}`);
     ctx.log(

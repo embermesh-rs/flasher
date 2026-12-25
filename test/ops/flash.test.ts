@@ -96,6 +96,18 @@ describe("flash, verified image", () => {
     expect(journal()).toBeNull();
   });
 
+  it("says to press RST when a Stop ended the wait for the restart", async () => {
+    const d = oursFlash();
+    const t = makeCtx();
+    d.reset = () => {
+      t.ac.abort();
+      return Promise.resolve();
+    };
+    await flash(d, { image: await release(), role: null, keepData: true }, newSession(), t.ctx);
+    expect(t.logs.at(-1)).toMatchObject({ level: "warn" });
+    expect(t.logs.at(-1)?.text).toContain("press RST");
+  });
+
   it("behind a USB-UART bridge a failed reset still fails the run", async () => {
     const t = makeCtx();
     const base = oursFlash();
