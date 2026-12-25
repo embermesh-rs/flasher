@@ -21,6 +21,8 @@ const fake = vi.hoisted(() => ({
   /** Files of the release besides the usual ones. */
   moreFiles: [] as object[],
   failFetch: [] as ((e: Error) => void)[],
+  passFetch: [] as ((img: { bytes: Uint8Array }) => void)[],
+  downloadBytes: vi.fn<(name: string, bytes: Uint8Array) => void>(),
   runAction: vi.fn(),
   pickLocalFirmware: vi.fn(),
   openBackupFile: vi.fn(),
@@ -58,10 +60,15 @@ vi.mock("../catalog/manifest", async (original) => ({
           ])
           .concat(fake.moreFiles),
       },
-      fetchVerified: () => new Promise((_, reject) => fake.failFetch.push(reject)),
+      fetchVerified: () =>
+        new Promise((resolve, reject) => {
+          fake.passFetch.push(resolve);
+          fake.failFetch.push(reject);
+        }),
     };
   },
 }));
+vi.mock("./download", () => ({ downloadBytes: fake.downloadBytes }));
 vi.mock("./actions", async (original) => ({
   ...(await original<typeof import("./actions")>()),
   runAction: fake.runAction,
@@ -766,6 +773,121 @@ describe("what does not carry over to the next node", () => {
     await flush();
     expect(device().textContent).toContain("LilyGo T-Echo");
     expect(device().textContent).not.toContain("Not saved");
+    await changeTo("heltec-t1");
+    expect(device().textContent).not.toContain("Not saved");
+  });
+});
+
+describe("downloading firmware without a node", () => {
+  const sensor = {
+    path: `${TESTED}_sensor-merged.bin`,
+    board: TESTED,
+    role: "sensor",
+    kind: "esp-merged",
+  };
+  const button = `dl-${sensor.path}`;
+  const failLast = async (): Promise<void> => {
+    const fail = fake.failFetch.at(-1);
+    if (fail === undefined) throw new Error("no pending download");
+    fail(new Error("boom"));
+    await flush();
+  };
+  const passLast = async (): Promise<void> => {
+    const pass = fake.passFetch.at(-1);
+    if (pass === undefined) throw new Error("no pending download");
+    pass({ bytes: new Uint8Array(1) });
+    await flush();
+  };
+  const reload = async (): Promise<void> => {
+    byId("release").dispatch("change");
+    await flush();
+  };
+
+  beforeEach(async () => {
+    fake.moreFiles = [sensor];
+    fake.failFetch.length = 0;
+    fake.passFetch.length = 0;
+    await reload();
+  });
+
+  it("offers this board's files only, before connecting", async () => {
+    await pick(TESTED);
+    expect(key(button).attrs.get("aria-label")).toBe(
+      `Full image, erases (.bin) for Sensor: ${sensor.path}`,
+    );
+    expect(key(button).attrs.get("aria-describedby")).toBe("dl-erase");
+    expect(key(`dl-${TESTED}.bin`).attrs.has("aria-describedby")).toBe(false);
+    expect(byId("dl-erase").textContent).toContain("erases the node.");
+    expect(q(`[data-key="dl-${TESTED}.bin"]`)).not.toBeNull();
+    expect(q(`[data-key="dl-${UNTESTED}.bin"]`)).toBeNull();
+    // The wipe file is not firmware of a role.
+    expect(q(`[data-key="dl-${TESTED}.uf2"]`)).toBeNull();
+  });
+
+  it("keeps a failure across a rebuild, and each file has its own", async () => {
+    await pick(TESTED);
+    key(button).click();
+    expect(device().textContent).toContain(`Checking ${sensor.path} against the signed release`);
+    // A second click while the file is checked starts nothing.
+    key(button).click();
+    expect(fake.failFetch).toHaveLength(1);
+    await failLast();
+    key(`dl-${TESTED}.bin`).click();
+    windowListeners.get("storage")?.({ key: null } as unknown as Event);
+    expect(device().textContent).toContain(`Not saved (${sensor.path}):`);
+    expect(device().textContent).toContain(`Checking ${TESTED}.bin against the signed release`);
+    expect(key(`dl-${TESTED}.bin`).attrs.get("aria-disabled")).toBe("true");
+    // The answer lands on the rebuilt button.
+    await failLast();
+    expect(device().textContent).toContain(`Not saved (${TESTED}.bin):`);
+    expect(key(`dl-${TESTED}.bin`).attrs.has("aria-disabled")).toBe(false);
+  });
+
+  it("saves a checked file and says so", async () => {
+    await pick(TESTED);
+    key(button).click();
+    await passLast();
+    expect(fake.downloadBytes).toHaveBeenCalledWith(sensor.path, new Uint8Array(1));
+    expect(device().textContent).toContain(`Checked ${sensor.path}.`);
+  });
+
+  it("never shows a late failure after a change of board", async () => {
+    await pick(TESTED);
+    key(button).click();
+    await changeTo(UNTESTED);
+    await failLast();
+    expect(device().textContent).not.toContain("Not saved");
+    await changeTo(TESTED);
+    expect(device().textContent).not.toContain("Not saved");
+    expect(key(button).attrs.has("aria-disabled")).toBe(false);
+  });
+
+  it("drops a file that arrives after a change of board", async () => {
+    await pick(TESTED);
+    key(button).click();
+    await changeTo(UNTESTED);
+    await passLast();
+    expect(fake.downloadBytes).not.toHaveBeenCalled();
+  });
+
+  it("clears the notes on a release change, and drops a late file", async () => {
+    await pick(TESTED);
+    key(button).click();
+    await failLast();
+    key(`dl-${TESTED}.bin`).click();
+    await reload();
+    expect(device().textContent).not.toContain("Not saved");
+    expect(device().textContent).not.toContain("Checking");
+    await passLast();
+    expect(fake.downloadBytes).not.toHaveBeenCalled();
+    expect(device().textContent).not.toContain("Checked ");
+  });
+
+  it("is not offered while no release is loaded", async () => {
+    fake.manifestGate = new Promise(() => undefined);
+    await reload();
+    await pick(TESTED);
+    expect(q('[data-fold="fold-download"]')).toBeNull();
   });
 });
 
