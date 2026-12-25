@@ -17,6 +17,7 @@ import {
   isNrf,
   isNrf54,
   leaveNrf,
+  restartAfter,
   takeBackup,
   unproven,
   type NrfDriver,
@@ -250,7 +251,7 @@ export async function restore(
         await d.install(image, ctx);
       }
       run.step("reset", false);
-      await d.reset(ctx);
+      await restartAfter(d, "Restored", ctx);
       // Without an app the node still has an update to finish, with this file.
       if ((d.leftWithoutApp ?? null) === null) {
         clearForFinish(s, safety.board, safety.deviceId);

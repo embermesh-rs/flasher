@@ -25,6 +25,22 @@ describe("recover", () => {
     expect(journal()).toBeNull();
   });
 
+  it("a board that does not restart after it is a warning, not a failure", async () => {
+    const d = oursFlash(5);
+    const { bytes } = await archiveOf(d);
+    d.failOn = {
+      method: "reset",
+      error: new DeviceError("ESP_RESET_FAILED", "interrupted", "Reset: no answer."),
+    };
+    const t = makeCtx();
+    await recover(d, { archive: bytes, passphrase: null }, newSession(), t.ctx);
+    expect(journal()).toBeNull();
+    const warn = t.logs.filter((l) => l.level === "warn").map((l) => l.text);
+    expect(warn.at(-1)).toContain(
+      "Recovered and checked, but the board did not restart. Press RST",
+    );
+  });
+
   it("refuses a backup from another device before erasing anything", async () => {
     const { bytes } = await archiveOf(oursFlash(5));
     const other = oursFlash(9);

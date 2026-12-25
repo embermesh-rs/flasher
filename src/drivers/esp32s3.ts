@@ -4,7 +4,8 @@
 // - readFlash is reliable at about 145 KiB/s over USB-Serial-JTAG and a baud change does not help,
 //   so the baud is never changed there. Reads go in 1 MiB windows so progress and abort work.
 // - esptool-js has no region erase: erasing a region is writing 0xFF over it.
-// - After hard_reset the SerialPort is lost in Chrome; the port is re-acquired through PortBroker.
+// - USB-Serial-JTAG has no EN line to pulse, so those boards are reset by the RTC watchdog. The
+//   SerialPort is then lost in Chrome; the port is re-acquired through PortBroker.
 // - A board behind a USB-UART bridge (Heltec V3, CP2102; em-web's `usb` "uart-bridge") is the
 //   exception to both: its line is a real UART, so the baud goes up once the stub runs, and its
 //   port belongs to the bridge, so it stays through a chip reset and is kept. Bridges cannot be
@@ -28,7 +29,7 @@ import type {
   Region,
   TableKind,
 } from "../wasm/types";
-import { PortBroker, sleep, waitGone } from "../transport/serial";
+import { PortBroker, sleep } from "../transport/serial";
 import { USB_IDS, isCp2102 } from "../transport/usb-ids";
 import {
   APP_DESC_LEN,
@@ -40,7 +41,14 @@ import {
   parseAppDesc,
   parsePartitions,
 } from "./esp-appdesc";
-import { readEspNode, type EspBoardEm, type EspNode } from "./esp-board";
+import {
+  NODE_WAITS,
+  NODE_WAITS_OTHER,
+  isChosenBoard,
+  readEspNode,
+  type EspBoardEm,
+  type EspNode,
+} from "./esp-board";
 import { md5Hex } from "./md5";
 import { firmwareText } from "./node-version";
 import {
@@ -73,8 +81,35 @@ const BRIDGE_RESET = "D0|R1|W100|R0";
 /** EFUSE_RD_MAC_SPI_SYS words 4 and 5: the in-package PSRAM (xtask's espflash.rs reads the same). */
 const PSRAM_WORD4 = 0x6000_7054;
 const PSRAM_WORD5 = 0x6000_7058;
+/** The RTC registers of the watchdog reset, and their values, as in esptool's targets/esp32s3.py. */
+const RTC_OPTION1 = 0x6000_812c;
+const FORCE_DOWNLOAD_BOOT = 0x1;
+const RTC_WDTCONFIG0 = 0x6000_8098;
+const RTC_WDTCONFIG1 = 0x6000_809c;
+const RTC_WDTWPROTECT = 0x6000_80b0;
+const RTC_WDT_WKEY = 0x50d8_3aa1;
+/** Enabled, stage 0 resets the whole chip: (1<<31)|(5<<28)|(1<<8)|2. */
+const RTC_WDT_ENABLE = 0xd000_0102;
+/**
+ * Slow clock ticks, at least about 150 ms: an eFuse setting may make the chip multiply stage 0's
+ * timeout. esptool uses 2000; a browser needs longer for the reply to the enabling write to arrive
+ * before the chip goes.
+ */
+const RTC_WDT_TICKS = 20000;
+/** How long the port gets to go away after a reset. */
+const GONE_MS = 3000;
 /** How long letting go of a session waits: esptool-js waits for its streams without an end. */
 const RELEASE_MS = 2000;
+/**
+ * How long close() gives the register writes of the restart, and then the port to go. With
+ * RELEASE_MS (at the same time as the second) this is the 3 s that the page waits for (ui/app.ts,
+ * CLOSE_WAIT_MS).
+ */
+const CLOSE_RESET_MS = 1000;
+const CLOSE_GONE_MS = 1000;
+/** What Connect shows of a board that it could not restart. */
+const NOT_RESTARTED =
+  "The board did not restart. Press RST (or unplug it and plug it in) to start it.";
 /** The chip on the port is not the board it should be: a bridge starts its app again. */
 const WRONG_BOARD: readonly string[] = ["ESP_FLASH_SIZE_MISMATCH", "ESP_PSRAM_MISMATCH"];
 /** Codes after which the link is not in step with the chip any more. */
@@ -103,7 +138,15 @@ export interface EspLoaderLike {
   eraseFlash(): Promise<unknown>;
   /** A register. As a signed 32-bit number, or (a short answer) not a number at all. */
   readReg(addr: number): Promise<unknown>;
-  after(mode: "hard_reset" | "custom_reset", usingUsbOtg?: boolean, seq?: string): Promise<void>;
+  /** Only the bits of `mask` change. */
+  writeReg(
+    addr: number,
+    value: number,
+    mask?: number,
+    delayUs?: number,
+    delayAfterUs?: number,
+  ): Promise<void>;
+  after(mode: "custom_reset", usingUsbOtg?: boolean, seq?: string): Promise<void>;
 }
 export interface EspTransportLike {
   disconnect(): Promise<void>;
@@ -178,7 +221,7 @@ export interface EspEm extends EspBoardEm {
 export interface Esp32s3Options {
   broker?: PortBroker;
   session?: EspSessionFactory;
-  /** How long reset() waits for the port to reappear on its own before asking. Default 8000 ms. */
+  /** How long reset() waits for the port to come back, without asking. Default 4000 ms. */
   reacquireGraceMs?: number;
 }
 
@@ -207,6 +250,18 @@ function looksLike(c: Extract<EspPsramCheck, { kind: "contradiction" }>): string
     .filter((b) => b !== null)
     .map(boardLabel)
     .join(" or ");
+}
+
+/** Waits until `p` settles, either way, but no longer than `ms`. */
+async function settled(p: Promise<unknown>, ms: number): Promise<void> {
+  const done = new AbortController();
+  await Promise.race([p.catch(() => undefined), sleep(ms, done.signal).catch(() => undefined)]);
+  done.abort();
+}
+
+/** Whether a port could not be opened: it went away, or something else has it. */
+function openFailed(e: unknown): boolean {
+  return e instanceof Error && (e.name === "NetworkError" || e.name === "InvalidStateError");
 }
 
 interface Run {
@@ -250,10 +305,14 @@ export class Esp32s3 implements DeviceDriver {
   readonly #bridge: boolean;
   #port: SerialPort | null = null;
   #session: EspSession | null = null;
+  /** The session whose port went away last (USB-Serial-JTAG only). */
+  #lost: EspSession | null = null;
   #mac: string | null = null;
   #wrote = false;
   /** A write began and no reset has followed: the flash may be half written. */
   #unfinished = false;
+  /** identify found nothing that says this is another board than the chosen one. */
+  #chosen = false;
   /** The partition table identify read last. */
   #table: Uint8Array | null = null;
   /** The start of the booted app, when identify's board gate read it. */
@@ -267,7 +326,7 @@ export class Esp32s3 implements DeviceDriver {
     this.#em = em;
     this.#broker = o.broker ?? new PortBroker();
     this.#factory = o.session ?? realEspSession;
-    this.#grace = o.reacquireGraceMs ?? 8000;
+    this.#grace = o.reacquireGraceMs ?? 4000;
     this.#bridge = board.usb === "uart-bridge";
     const ids = board.usbIds ?? [];
     this.#filters = (ids.length > 0 ? ids : [USB_IDS.esp32s3UsbJtag]).map((id) => ({
@@ -344,12 +403,7 @@ export class Esp32s3 implements DeviceDriver {
 
   /** Let go of the port; a stream that never unlocks does not hold up the caller for good. */
   async #release(s: EspSession): Promise<void> {
-    const done = new AbortController();
-    await Promise.race([
-      s.transport.disconnect().catch(() => undefined),
-      sleep(RELEASE_MS, done.signal).catch(() => undefined),
-    ]);
-    done.abort();
+    await settled(s.transport.disconnect(), RELEASE_MS);
   }
 
   #checkAbort(ctx: RunCtx): void {
@@ -358,12 +412,13 @@ export class Esp32s3 implements DeviceDriver {
 
   // ---- connection --------------------------------------------------------------------------
 
-  async #getPort(ctx: RunCtx): Promise<SerialPort> {
+  async #getPort(ctx: RunCtx, onAsk?: () => void): Promise<SerialPort> {
     const name = boardLabel(this.board.name);
     if (!this.#bridge) {
       return this.#broker.get(this.#filters, ctx, {
         purpose: `Choose the ${name} in the browser's list, then press Connect.`,
         state: this.#state,
+        onAsk,
       });
     }
     // Many devices have this bridge, and a remembered port does not say which one it is: ask.
@@ -379,7 +434,12 @@ export class Esp32s3 implements DeviceDriver {
   }
 
   async #connect(ctx: RunCtx): Promise<EspSession> {
-    if (this.#session) return this.#session;
+    if (this.#session) {
+      if (this.#session !== this.#lost) return this.#session;
+      // In the middle of an action: say so, and do not go on with whatever is plugged in now.
+      await this.#dropLost();
+      throw this.#err("SERIAL_LOST", "The device went away.");
+    }
     this.#checkAbort(ctx);
     if (espUncheckable(this.board, this.#em.espChecks !== null)) {
       throw this.#err(
@@ -387,12 +447,28 @@ export class Esp32s3 implements DeviceDriver {
         `This version of the site cannot check that a device is a ${boardLabel(this.board.name)}, so it does not connect to one.`,
       );
     }
-    const port = this.#port ?? (await this.#getPort(ctx));
+    const pick = { asked: false };
+    const port =
+      this.#port ??
+      (await this.#getPort(ctx, () => {
+        pick.asked = true;
+      }));
     this.#port = port;
     let session: EspSession | null = null;
     try {
       session = await this.#factory(port, { bridge: this.#bridge });
-      await session.loader.main("default_reset");
+      try {
+        await session.loader.main("default_reset");
+      } catch (e) {
+        // After a reset the ROM shows its port for a moment, then the app shows its own: the port
+        // taken then may be dead by now. Look it up once more, unless the user just picked it.
+        if (this.#bridge || pick.asked || !openFailed(e)) throw e;
+        await this.#release(session);
+        session = null;
+        this.#port = await this.#getPort(ctx);
+        session = await this.#factory(this.#port, { bridge: false });
+        await session.loader.main("default_reset");
+      }
       if (session.loader.chip.CHIP_NAME !== "ESP32-S3") {
         throw this.#err(
           "ESP_WRONG_CHIP",
@@ -427,7 +503,31 @@ export class Esp32s3 implements DeviceDriver {
       throw session !== null && !(e instanceof DeviceError) ? this.#withResetHint(err) : err;
     }
     this.#session = session;
+    if (!this.#bridge) this.#watch(session, this.#port);
     return session;
+  }
+
+  /**
+   * Notes that the port of this session went away. The session is only dropped at the next call:
+   * a call in progress fails by itself, and reset() waits for the port with its own listener.
+   */
+  #watch(session: EspSession, port: SerialPort): void {
+    port.addEventListener(
+      "disconnect",
+      () => {
+        this.#lost = session;
+      },
+      { once: true },
+    );
+  }
+
+  /** Forget a session whose port went away, and the port. */
+  async #dropLost(): Promise<void> {
+    const s = this.#session;
+    if (s === null || s !== this.#lost) return;
+    this.#session = null;
+    this.#port = null;
+    await this.#release(s);
   }
 
   // ---- flash primitives --------------------------------------------------------------------
@@ -584,10 +684,15 @@ export class Esp32s3 implements DeviceDriver {
   // ---- DeviceDriver ------------------------------------------------------------------------
 
   async identify(ctx: RunCtx): Promise<Identity> {
+    // The start of an action: after an unplug, look for the node again.
+    await this.#dropLost();
     try {
       return await this.#identify(ctx);
     } catch (e) {
-      if (e instanceof DeviceError && WRONG_BOARD.includes(e.code)) await this.startApp();
+      if (e instanceof DeviceError && WRONG_BOARD.includes(e.code)) {
+        this.#chosen = false;
+        await this.startApp();
+      }
       throw e;
     }
   }
@@ -628,6 +733,7 @@ export class Esp32s3 implements DeviceDriver {
         checks === null ? null : await readEspNode(this.board, table, this.#em, checks, read);
       this.#appHead = got?.head ?? null;
       const node = got?.node ?? null;
+      this.#chosen = isChosenBoard(node);
       const firmware: Identity["firmware"] =
         kind.kind === "ours" ? "embermesh" : kind.kind === "blank" ? "blank" : "foreign";
       const tableFact =
@@ -675,15 +781,25 @@ export class Esp32s3 implements DeviceDriver {
 
   /**
    * Connect: the identify reads (chip, MAC, flash size, partition table) and the booted app's
-   * descriptor (otadata and 0x70 bytes of the image), then a hard reset puts the node back to
+   * descriptor (otadata and 0x70 bytes of the image), then a reset puts the node back to
    * running its app (esptool's connect had reset it into the ROM loader). No extra reset.
+   *
+   * On USB-Serial-JTAG only EmberMesh is started again. Another app may show another USB id, or
+   * none, and the page could not reach the board to back it up or install; a blank chip has
+   * nothing to start. EmberMesh made for another board is not started either, as in `close`: it
+   * could drive this board's pins wrongly. Those stay in the loader, with the session, until an
+   * action or `close`.
    */
   async connect(ctx: RunCtx): Promise<Identity> {
     const id = await this.identify(ctx);
     // Still in the ROM loader from identify: read the running app's descriptor (esp-appdesc.ts),
     // a few hundred bytes. A failure here is "version not reported", never a failed Connect.
     const version = id.firmware === "blank" ? null : await this.#version(ctx);
-    await this.reset(ctx);
+    let state: string | null = null;
+    if (this.#bridge) await this.reset(ctx);
+    else if (!this.#chosen) state = NODE_WAITS_OTHER;
+    else if (id.firmware === "foreign") state = NODE_WAITS;
+    else if (id.firmware === "embermesh" && !(await this.#restarts(ctx))) state = NOT_RESTARTED;
     const fallback =
       id.firmware === "embermesh"
         ? "EmberMesh"
@@ -698,7 +814,20 @@ export class Esp32s3 implements DeviceDriver {
         : version !== null || id.firmware === "embermesh"
           ? firmwareText(version, fallback)
           : fallback;
-    return { ...id, facts: [...id.facts, { label: "Firmware", value }], version };
+    const facts = [...id.facts, { label: "Firmware", value }];
+    if (state !== null) facts.push({ label: "Now", value: state });
+    return { ...id, facts, version };
+  }
+
+  /** Reset; false when the board did not restart, which leaves it in its loader, still usable. */
+  async #restarts(ctx: RunCtx): Promise<boolean> {
+    try {
+      await this.reset(ctx);
+      return true;
+    } catch (e) {
+      if (e instanceof DeviceError && e.code === "DEVICE_CHANGED") throw e;
+      return false;
+    }
   }
 
   /** From the app head identify read, if it read one; else read now. */
@@ -883,34 +1012,96 @@ export class Esp32s3 implements DeviceDriver {
     });
   }
 
+  /**
+   * Start the app. On USB-Serial-JTAG this asks for nothing: the app may show another USB id, or
+   * no port at all. Once the chip was told to restart, a Stop only ends the waiting. It rejects
+   * when the board did not restart, which says nothing against what was written.
+   */
   async reset(ctx: RunCtx): Promise<void> {
     const s = await this.#guard("ESP_RESET_FAILED", "Reset", () => this.#connect(ctx));
-    const old = this.#port;
-    await this.#guard("ESP_RESET_FAILED", "Reset", async () => {
-      if (this.#bridge) await s.loader.after("custom_reset", undefined, BRIDGE_RESET);
-      else await s.loader.after("hard_reset");
-    });
+    if (!this.#bridge) {
+      await this.#resetNative(s, ctx);
+      return;
+    }
+    await this.#guard("ESP_RESET_FAILED", "Reset", () =>
+      s.loader.after("custom_reset", undefined, BRIDGE_RESET),
+    );
     this.#unfinished = false;
-    // The port object is dead after the reset (Chrome): drop esptool's hold on it first.
+    // The bridge has its own power and USB: its port is still there, and still the picked one.
     this.#session = null;
     await this.#release(s);
-    // The bridge has its own power and USB: its port is still there, and still the picked one.
-    if (this.#bridge) return;
-    await this.#guard("SERIAL_LOST", "Reconnect", async () => {
-      if (old) {
-        try {
-          await waitGone(old, 3000, { signal: ctx.signal, state: this.#state });
-        } catch (e) {
-          // Not gone yet is fine (the same object may come back); a cancel is not.
-          if (e instanceof DeviceError && e.code === "SERIAL_ABORTED") throw e;
-        }
+  }
+
+  async #resetNative(s: EspSession, ctx: RunCtx): Promise<void> {
+    // The caller resets once all is written and checked.
+    this.#unfinished = false;
+    const old = this.#port;
+    // Listen before the reset: the port may go, and even come back, before anything here looks.
+    const link = { lost: false };
+    const listening = new AbortController();
+    old?.addEventListener(
+      "disconnect",
+      () => {
+        link.lost = true;
+      },
+      { signal: listening.signal },
+    );
+    try {
+      await this.#guard("ESP_RESET_FAILED", "Reset", () => this.#armWatchdog(s));
+      // From here the chip may go at any time, and the port object with it (Chrome).
+      this.#session = null;
+      const answered = await this.#fireWatchdog(s).then(
+        () => true,
+        () => false,
+      );
+      await this.#release(s);
+      // The chip can go before its answer arrives, or answer and stay: the port going says it did.
+      if (old && !link.lost && !(await this.#wentAway(old, answered, ctx))) {
+        throw this.#err(
+          "ESP_RESET_FAILED",
+          "Reset: the chip was told to restart, but its port did not go away.",
+        );
       }
-      this.#port = await this.#broker.get(this.#filters, ctx, {
-        purpose: `The ${boardLabel(this.board.name)} restarted. Choose it again in the list, then press Connect.`,
-        graceMs: this.#grace,
-        state: this.#state,
-      });
-    });
+      // Without a port the next action looks for one, and asks if there is none.
+      this.#port = await this.#broker
+        .waitBack(this.#filters, this.#grace, { signal: ctx.signal, state: this.#state })
+        .catch(() => null);
+    } finally {
+      listening.abort();
+    }
+  }
+
+  /**
+   * A reset from the RTC watchdog, as esptool's watchdog_reset; #fireWatchdog starts it. The chip's
+   * own USB has no EN line to pulse, and only a reset of the whole chip reads the boot pins again,
+   * so that a chip put in its loader with BOOT and RST starts its app.
+   */
+  async #armWatchdog(s: EspSession, gaveUp: () => boolean = () => false): Promise<void> {
+    const go = (): void => {
+      if (gaveUp()) throw this.#err("ESP_RESET_FAILED", "Reset: gave up.");
+    };
+    // A loader asked for over USB would outlast the reset. Not worth giving up the reset for.
+    await s.loader.writeReg(RTC_OPTION1, 0, FORCE_DOWNLOAD_BOOT).catch(() => undefined);
+    go();
+    await s.loader.writeReg(RTC_WDTWPROTECT, RTC_WDT_WKEY);
+    go();
+    await s.loader.writeReg(RTC_WDTCONFIG1, RTC_WDT_TICKS);
+    go();
+  }
+
+  /** Not locked again after: the chip may be gone by then, and the reset clears it. */
+  #fireWatchdog(s: EspSession): Promise<void> {
+    return s.loader.writeReg(RTC_WDTCONFIG0, RTC_WDT_ENABLE);
+  }
+
+  /** Whether the port goes away within GONE_MS; `stopped` when a Stop ends the wait. */
+  async #wentAway(port: SerialPort, stopped: boolean, ctx: RunCtx): Promise<boolean> {
+    try {
+      await this.#broker.waitGone(port, GONE_MS, { signal: ctx.signal, state: this.#state });
+      return true;
+    } catch (e) {
+      return e instanceof DeviceError && e.code === "SERIAL_ABORTED" && stopped;
+    }
   }
 
   /** Pulses EN through the bridge; best effort. */
@@ -930,8 +1121,37 @@ export class Esp32s3 implements DeviceDriver {
   async close(): Promise<void> {
     await this.startApp();
     const s = this.#session;
+    const port = this.#port;
     this.#session = null;
     this.#port = null;
-    if (s) await this.#release(s);
+    if (s === null) return;
+    // An action, or Connect to other firmware, left the board in its loader. Best effort, and
+    // never on a board that was refused as another one, or whose flash may be half written.
+    const start = !this.#bridge && this.#chosen && !this.#unfinished && s !== this.#lost;
+    const gone = start && port !== null ? await this.#restartOnClose(s, port) : null;
+    // The next Connect must not take the port that is about to go.
+    await Promise.all([this.#release(s), gone === null ? null : settled(gone.gone, CLOSE_GONE_MS)]);
+  }
+
+  /** Tells the chip to restart; resolves to when its port goes, or null if it was not told. */
+  async #restartOnClose(s: EspSession, port: SerialPort): Promise<{ gone: Promise<void> } | null> {
+    const gone = new Promise<void>((resolve) => {
+      port.addEventListener(
+        "disconnect",
+        () => {
+          resolve();
+        },
+        { once: true },
+      );
+    });
+    const run = { gaveUp: false, told: false };
+    const restart = async (): Promise<void> => {
+      await this.#armWatchdog(s, () => run.gaveUp);
+      run.told = true;
+      await this.#fireWatchdog(s);
+    };
+    await settled(restart(), CLOSE_RESET_MS);
+    run.gaveUp = true;
+    return run.told ? { gone } : null;
   }
 }

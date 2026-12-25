@@ -26,6 +26,19 @@ describe("erase", () => {
     expect(journal()).toBeNull();
   });
 
+  it("a board that does not restart after it is a warning, not a failure", async () => {
+    const d = oursFlash();
+    d.failOn = {
+      method: "reset",
+      error: new DeviceError("ESP_RESET_FAILED", "interrupted", "Reset: no answer."),
+    };
+    const t = makeCtx();
+    await erase(d, { files: ["bond.bin"] }, newSession(), t.ctx);
+    expect(journal()).toBeNull();
+    const warn = t.logs.filter((l) => l.level === "warn").map((l) => l.text);
+    expect(warn.at(-1)).toContain("Erased and checked, but the board did not restart. Press RST");
+  });
+
   it("does not erase when the typed confirm is declined (the backup stays)", async () => {
     const d = oursFlash();
     const s = newSession();

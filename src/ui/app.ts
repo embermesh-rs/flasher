@@ -10,7 +10,7 @@ import { loadRelease, type Release } from "../catalog/manifest";
 import { defaultTag, loadReleaseTags, shippedPolicy, tagLabels } from "../catalog/releases";
 import { compareTags } from "../../scripts/lib/releases-list.mjs";
 import { createDriver } from "../drivers";
-import type { DeviceDriver, Identity } from "../drivers/types";
+import { DeviceError, type DeviceDriver, type Identity } from "../drivers/types";
 import { isNrf } from "../ops/common";
 import { opsDeps } from "../ops/deps";
 import { espBackupReason } from "../drivers/esp-board";
@@ -76,8 +76,11 @@ interface Connected {
   unlock: () => void;
 }
 
-/** How long Connect waits for the last port to close; the port chooser still needs the click. */
-const CLOSE_WAIT_MS = 2000;
+/**
+ * How long Connect waits for the last port to close. Longer than an ESP32-S3's close() can take
+ * (3 s, see drivers/esp32s3.ts): it restarts the node, and its port goes away.
+ */
+const CLOSE_WAIT_MS = 3500;
 
 /** Wait for `done`, but no longer than `ms`. */
 async function settledWithin(done: Promise<void>, ms: number): Promise<void> {
@@ -693,7 +696,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       }
       driver = await createDriver(info, { em, release: () => release });
       const ctx = makeRunCtx(QUIET_VIEW, new AbortController().signal, ui);
-      // The light path where the driver has one: Connect never restarts the node.
+      // The light path where the driver has one; it writes nothing. An ESP32-S3 is restarted by it,
+      // or waits in its loader (see its `connect`).
       const identity = await (driver.connect?.(ctx) ?? driver.identify(ctx));
       conn = { driver, identity, stale: false, unlock: unlock ?? (() => undefined) };
     } catch (e) {
@@ -955,6 +959,14 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     c.identity = kept;
   }
 
+  /** What Connect said the node was doing ("Now") is over: say `now` instead, or nothing. */
+  function setNow(c: Connected, now: string | null): void {
+    const facts = c.identity.facts.flatMap((f) =>
+      f.label !== "Now" ? [f] : now === null ? [] : [{ ...f, value: now }],
+    );
+    c.identity = { ...c.identity, facts };
+  }
+
   async function begin(): Promise<void> {
     const board = current();
     if (!board || state.running) return;
@@ -1044,7 +1056,10 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           save,
         });
         if (out.backup) state.lastBk = out.backup;
-        if (out.wrote) c.stale = true;
+        if (out.wrote) {
+          c.stale = true;
+          setNow(c, null);
+        }
         refreshIdentity(c);
         runPanel.log("info", "Finished.");
         runPanel.finish("done");
@@ -1062,6 +1077,16 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         const d = describeError(e);
         // Stopped mid bootloader update: what the panel showed of the node is out of date.
         if (d.code === "E_OTAFIX_PAUSED") c.stale = true;
+        // Disconnect does not start a node whose write was cut short, and may have no link left to
+        // start one after another failure.
+        if (e instanceof DeviceError) {
+          setNow(
+            c,
+            e.state === "interrupted"
+              ? null
+              : "Not running its firmware. If Disconnect does not start it, press RST.",
+          );
+        }
         refreshIdentity(c);
         if (d.kind === "failed") {
           runPanel.log("error", d.text);

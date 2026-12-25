@@ -136,7 +136,9 @@ export interface DeviceDriver {
   readonly caps: { appReadable: boolean; eraseChip: boolean };
   /**
    * The light Connect: read-only, leaves the node running its app, and may say less than
-   * `identify` (nRF52: the port's USB ids only). Absent: Connect uses `identify`.
+   * `identify` (nRF52: the port's USB ids only). Absent: Connect uses `identify`. An ESP32-S3 on
+   * its own USB stays in its loader until an action or `close`, unless it runs EmberMesh made for
+   * the chosen board.
    */
   connect?(ctx: RunCtx): Promise<Identity>;
   /** The full check that starts every action. No writes. */
@@ -168,6 +170,7 @@ export interface DeviceDriver {
    * so no app was put back (the board may still be in its bootloader).
    */
   readonly leftUnwritten?: boolean;
+  /** Let go of the device. An ESP32-S3 left in its loader starts its app again, where safe. */
   close(): Promise<void>;
 }
 

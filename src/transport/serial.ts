@@ -44,6 +44,8 @@ export interface GetOptions extends WaitOptions {
   purpose?: string;
   /** How long to wait for a "connect" event before asking the user. Default 1500 ms. */
   graceMs?: number;
+  /** Called when the user is asked to pick a port. */
+  onAsk?: () => void;
 }
 
 const POLL_MS = 200;
@@ -376,6 +378,20 @@ export class PortBroker {
     this.#serial = serial;
   }
 
+  /** `waitGone` on this broker's serial. */
+  waitGone(port: SerialPort, ms: number, o: WaitOptions = {}): Promise<void> {
+    return waitGone(port, ms, { ...o, serial: o.serial ?? this.#serial });
+  }
+
+  /** `waitBack` on this broker's serial: unlike `get`, it never asks the user. */
+  waitBack(
+    filters: readonly SerialPortFilter[],
+    ms: number,
+    o: WaitOptions = {},
+  ): Promise<SerialPort> {
+    return waitBack(filters, ms, { ...o, serial: o.serial ?? this.#serial });
+  }
+
   /**
    * A port matching `filters`: a granted one if there is exactly one (or one with the wanted serial
    * number), else one that appears within graceMs, else the user's pick via ctx.ui.pickPort.
@@ -400,6 +416,7 @@ export class PortBroker {
     }
 
     if (isAborted(signal)) throw abortError(o.state);
+    o.onAsk?.();
     const port = await ctx.ui.pickPort({ purpose: o.purpose ?? "Select the device", filters });
     if (isAborted(signal)) throw abortError(o.state);
     return port;

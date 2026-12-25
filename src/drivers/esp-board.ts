@@ -71,6 +71,18 @@ export interface EspNode {
   implausible: boolean;
 }
 
+/** Whether nothing on the node says that it is another board than the chosen one. */
+export function isChosenBoard(n: EspNode | null): boolean {
+  return n?.layout !== "other" && n?.gate !== "E_ESP_OTHER_BOARD";
+}
+
+/** A node on the chip's own USB that was left in its loader. */
+export const NODE_WAITS =
+  "Waiting, not running its firmware. Disconnect starts it again. If you close this page, press RST.";
+/** The same, where Disconnect does not start it (isChosenBoard is false). */
+export const NODE_WAITS_OTHER =
+  "Waiting, not running its firmware, because that looks made for another board. Press RST to start it.";
+
 /**
  * Why an install on this node needs a backup whatever else is chosen: nothing on it says it is
  * the chosen board. Null when that is not so.

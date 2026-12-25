@@ -71,6 +71,7 @@ describe("backup", () => {
     expect(events.indexOf("end step")).toBeLessThan(events.indexOf("save dialog"));
     const saved = t.logs.find((l) => l.text.startsWith("Saved "));
     expect(saved?.text).toMatch(/^Saved my-own-name\.embackup, sha256 [0-9a-f]{64}$/);
+    expect(t.logs.at(-1)?.text).toContain("If it stays off, press RST");
   });
 
   it("refuses when the two reads differ and keeps nothing", async () => {

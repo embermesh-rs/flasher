@@ -31,7 +31,8 @@ To only get the firmware files, see [Download the firmware](#download-the-firmwa
 2. If the page shows **Before you connect**, read it: it lists what to check on that board. Then
    choose **Connect**. The
    page reads the node and shows what it found: the node's ID, what firmware it runs, the flash size.
-   Nothing is written yet, and the node keeps running its app. (An nRF52840 shows only what its USB
+   Nothing is written yet, and the node goes on running its app (an ESP32-S3 with other firmware waits
+   until you are done, see [below](#esp32-s3-xiao-esp32-s3)). (An nRF52840 shows only what its USB
    port says; the action's first dialog shows the rest.) If the node is not in the browser's list,
    open **The node is not in the list**.
 3. Choose a tab: **Install**, **Back up**, **Restore**, **Erase**, and **Recover** (ESP32-S3 and
@@ -50,8 +51,22 @@ What the browser asks you to choose depends on the chip.
 
 The other ESP32-S3 boards in the list work the same way; see the table below for what differs.
 
-One picker: **Choose port**. Choose the USB Serial/JTAG device. The page may ask once more after the
-node restarts. Connect reads the chip, then restarts the node so it runs its app again.
+One picker: **Choose port**. Choose the USB Serial/JTAG device. The page may ask once more when
+you start the next action after a restart. Connect reads the chip, then restarts the node so it runs its
+app again.
+
+On a board that uses the chip's own USB (all but the Heltec V3), Connect does not restart a node that runs
+other firmware, or none: its app may show another port or none, and the page could not reach it to back it
+up. It does not restart one with EmberMesh made for another board either. The node waits, off the air, and
+the page says so under **Now** (unless nothing is installed on it). A node also waits like this after a
+backup or an install that was refused.
+It starts again when an install, restore, erase or recover ends, or when you choose **Disconnect** or
+**Change board**. After a write that did not finish, or if the page took it for another board, it does not
+start by itself. If you close or reload the page while a node waits, nothing starts it: press RST. If a
+node does not start, press RST, or unplug it and plug it in.
+
+If an install, restore, erase or recover ends with "and checked, but the board did not restart",
+everything was written and checked. Only the restart is missing: press RST.
 
 If the page cannot connect, hold the BOOT button while you plug the board in, then connect again.
 This is also what to do when the node runs other firmware that does not show this port.
