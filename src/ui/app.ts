@@ -950,9 +950,12 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     c.identity = kept;
   }
 
-  /** A write ran: what Connect said the node was doing ("Now") is over. */
-  function dropNow(c: Connected): void {
-    c.identity = { ...c.identity, facts: c.identity.facts.filter((f) => f.label !== "Now") };
+  /** What Connect said the node was doing ("Now") is over: say `now` instead, or nothing. */
+  function setNow(c: Connected, now: string | null): void {
+    const facts = c.identity.facts.flatMap((f) =>
+      f.label !== "Now" ? [f] : now === null ? [] : [{ ...f, value: now }],
+    );
+    c.identity = { ...c.identity, facts };
   }
 
   async function begin(): Promise<void> {
@@ -1046,7 +1049,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         if (out.backup) state.lastBk = out.backup;
         if (out.wrote) {
           c.stale = true;
-          dropNow(c);
+          setNow(c, null);
         }
         refreshIdentity(c);
         runPanel.log("info", "Finished.");
@@ -1065,8 +1068,16 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         const d = describeError(e);
         // Stopped mid bootloader update: what the panel showed of the node is out of date.
         if (d.code === "E_OTAFIX_PAUSED") c.stale = true;
-        // Disconnect does not start a node whose write was cut short.
-        if (e instanceof DeviceError && e.state === "interrupted") dropNow(c);
+        // Disconnect does not start a node whose write was cut short, and may have no link left to
+        // start one after another failure.
+        if (e instanceof DeviceError) {
+          setNow(
+            c,
+            e.state === "interrupted"
+              ? null
+              : "Not running its firmware. If Disconnect does not start it, press RST.",
+          );
+        }
         refreshIdentity(c);
         if (d.kind === "failed") {
           runPanel.log("error", d.text);

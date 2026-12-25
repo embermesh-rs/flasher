@@ -87,7 +87,7 @@ export async function backup(
     if (isEsp(d) && d.board.usb !== "uart-bridge") {
       ctx.log(
         "info",
-        "The node waits and does not run its firmware. Disconnect, or press RST, to start it.",
+        "The node waits and does not run its firmware. Disconnect to start it. If it stays off, press RST.",
       );
     }
     return b;

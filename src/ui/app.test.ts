@@ -475,8 +475,14 @@ describe("what Connect said the node is doing", () => {
   });
 
   it("stays after an action that wrote nothing", async () => {
-    await act(() => Promise.reject(new DeviceError("ESP_TIMEOUT", "untouched", "No answer.")));
+    await act(() => Promise.reject(new OpError("E_CANCELLED", "Cancelled.")));
     expect(device().textContent).toContain(WAITS);
+  });
+
+  it("says to press RST after a failure, as Disconnect may have no link to start the node with", async () => {
+    await act(() => Promise.reject(new DeviceError("ESP_TIMEOUT", "untouched", "No answer.")));
+    expect(device().textContent).not.toContain(WAITS);
+    expect(device().textContent).toContain("press RST");
   });
 });
 
