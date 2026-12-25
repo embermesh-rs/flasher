@@ -16,24 +16,23 @@ export function pickLocalFirmware(): Promise<{ name: string; bytes: Uint8Array }
         reject(new FsaError("E_CANCELLED", "Selection cancelled."));
         return;
       }
-      if (f.size > MAX_LOCAL_BYTES) {
-        reject(new FsaError("E_FILE_TOO_BIG", `${f.name} is too large to be firmware.`));
-        return;
-      }
-      f.arrayBuffer().then(
-        (buf) => {
-          resolve({ name: f.name, bytes: new Uint8Array(buf) });
-        },
-        (e: unknown) => {
-          reject(e instanceof Error ? e : new Error("The file could not be read."));
-        },
-      );
+      readDroppedFirmware(f).then(resolve, (e: unknown) => {
+        reject(e instanceof Error ? e : new Error("The file could not be read."));
+      });
     });
     input.addEventListener("cancel", () => {
       reject(new FsaError("E_CANCELLED", "Selection cancelled."));
     });
     input.click();
   });
+}
+
+/** A firmware file of the user's own, chosen or dropped: both have the same size cap. */
+export async function readDroppedFirmware(f: File): Promise<{ name: string; bytes: Uint8Array }> {
+  if (f.size > MAX_LOCAL_BYTES) {
+    throw new FsaError("E_FILE_TOO_BIG", `${f.name} is too large to be firmware.`);
+  }
+  return { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
 }
 
 /** A backup file dropped on the page: same size cap as the file picker. */
