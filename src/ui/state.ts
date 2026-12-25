@@ -98,6 +98,8 @@ export interface UiBoard {
   aliases?: string;
   /** What to know before connecting this board (look-alikes, antenna, how to connect). */
   notes?: string[];
+  /** The release's firmware files of this board, by role; absent or empty without a release. */
+  downloads?: readonly UiRoleFiles[];
   /** Behind a USB-UART bridge: reading the flash takes longer. */
   slowLink?: boolean;
   /**
@@ -126,6 +128,24 @@ export interface RestoreFile {
   bytes?: Uint8Array;
   /** True when the file starts with the encrypted-envelope magic: it needs a passphrase. */
   encrypted?: boolean;
+}
+
+/** Where one file of the release stands on its way to the user's computer. */
+export interface FileDownload {
+  busy: boolean;
+  /** What is said under the button: the check going on, or how it went. */
+  note: string;
+  /** Show this on the button that is on the page now. */
+  show(): void;
+}
+
+/** The kinds of release file that are a role's firmware, in the order the site lists them. */
+export type FirmwareKind = "nrf-uf2" | "nrf-dfu" | "esp-ota" | "esp-merged" | "nrf54-hex";
+
+/** The firmware files the release has of one role, for download. */
+export interface UiRoleFiles {
+  role: string;
+  files: readonly { kind: FirmwareKind; path: string }[];
 }
 
 /** A firmware file the user picked from their computer. Never verified. */
@@ -185,8 +205,11 @@ export interface UiState {
   bkError: string | null;
   /** Erase: also offer to save the safety backup as an encrypted file. */
   saveSafety: boolean;
-  /** Why the wipe tool could not be saved ("Not saved: ..."); kept here so a re-render keeps it. */
-  wipeNote: string | null;
+  /**
+   * The firmware and wipe files being saved, saved or refused, by path; kept here so a re-render
+   * keeps them. A new map for another board or release.
+   */
+  downloads: Map<string, FileDownload>;
   /**
    * Install: "This is a new node: install without a backup". Null until the user touches it; then
    * it follows the node (ticked for a node with no firmware).
@@ -222,7 +245,7 @@ export function initialState(boardId: string | null): UiState {
     rpass: "",
     bkError: null,
     saveSafety: false,
-    wipeNote: null,
+    downloads: new Map(),
     newNode: null,
   };
 }

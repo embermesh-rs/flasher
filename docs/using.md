@@ -5,6 +5,7 @@ and (nRF52840 boards) update the bootloader. You can also change a node's settin
 terminal. You need desktop Chrome or Edge and a USB data cable.
 
 Read [Before you start](#before-you-start) once. Then go to the section for what you want to do.
+To only get the firmware files, see [Download the firmware](#download-the-firmware).
 
 ## Before you start
 
@@ -194,6 +195,41 @@ talks to the chip through it over WebUSB. If a probe is already allowed, the pic
 If the chip's debug access is locked, the page cannot read an ID. Back up and Install are refused.
 **Recover** (which erases the whole chip) is the only way in.
 
+## Download the firmware
+
+You can save the release's firmware files to your computer without a node, for example to flash it
+with your own tools.
+
+1. Choose your board. You do not need to connect.
+2. Open **Download the firmware**. It shows the release the files come from, what each kind of
+   file is for, and one row for each role. When a node is connected, the same fold is on the **Install** tab, with the role you chose
+   and the roles the page cannot install.
+3. Choose a file. The page checks it against the signed release before it hands it to your browser
+   to save. If the check fails, it says **Not saved** and why. If you choose another board or release
+   while it checks, nothing is saved.
+
+| File          | Button                     | Boards   | What it is for                                                                                                               |
+| ------------- | -------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `.uf2`        | USB drive file             | nRF52840 | Copy it to the node's bootloader drive. A node that runs EmberMesh keeps its identity and contacts.                          |
+| `-ota.zip`    | Bluetooth or serial update | nRF52840 | An update package for the bootloader, sent over Bluetooth with a phone DFU app or over serial with `adafruit-nrfutil`.       |
+| `.ota`        | Update                     | ESP32-S3 | A signed update over WiFi (on a T-Deck also over Bluetooth) for a node that already runs EmberMesh. The node keeps its data. |
+| `-merged.bin` | Full image, erases         | ESP32-S3 | An image of the whole flash, written at address 0 with `esptool`. **It erases the node.**                                    |
+| `.hex`        | Firmware                   | nRF54L15 | Flash it with a debug probe. Do not erase the whole chip first.                                                              |
+
+**A `-merged.bin` erases everything on the node.** It is as large as the whole flash, so writing it
+at address 0 overwrites the identity, contacts, channels, settings, saved WiFi passwords and
+Bluetooth pairings. [Back up](#back-up) first. To update a node and keep its data, use
+[Install](#install) or the `.ota` file. On a T-Deck, the new identity also makes the message history,
+contacts and channels on its microSD card unreadable, for good.
+
+The sensor and KISS roles of ESP32-S3 boards have no `.ota` file, so their only download erases the
+node. To update such a node and keep its data, use `cargo xtask flash` (see the
+[flashing guide](https://github.com/embermesh-rs/embermesh/blob/main/docs/flashing.md)).
+
+Flash only a file that is named for your board. When you flash a file yourself, the page cannot check
+that it fits. A node that runs other firmware may need more steps: see the
+[flashing guide](https://github.com/embermesh-rs/embermesh/blob/main/docs/flashing.md).
+
 ## Install
 
 Puts a release on the node.
@@ -202,7 +238,7 @@ Puts a release on the node.
 2. Choose a **Role**. Only roles that the release lists for your board appear. On ESP32-S3 boards the
    page does not offer the sensor, the KISS modem and the uplink roles (repeater and room server with
    MQTT) yet. A line under the roles names what a release has for your board but the page cannot
-   install, with a link to that release.
+   install. You can get those files under [Download the firmware](#download-the-firmware).
 3. **Node data**:
    - **Keep identity and contacts** leaves the node's identity, contacts and Bluetooth pairings
      alone. This is the default.

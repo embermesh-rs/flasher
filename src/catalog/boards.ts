@@ -8,6 +8,7 @@ import { isCp2102 } from "../transport/usb-ids";
 import { boardData } from "./board-data";
 import { boardUi } from "./boards-ui";
 import {
+  downloadsFor,
   gdfuFor,
   gdfuPin,
   gdfuTested,
@@ -167,6 +168,7 @@ export function withRelease(
     defaultRole: roles.includes("companion") ? "companion" : (roles[0] ?? "companion"),
     images: Object.fromEntries(roles.map((r) => [r, images[r]?.path ?? ""])),
     notOffered: rolesNotOffered(files, { name: b.id, chip: b.chip }),
+    downloads: downloadsFor(files, b.id),
     otafixImage: otafixFor(files, b.id)?.path ?? null,
     otafixPin: otafixFor(files, b.id)?.bootloader ?? null,
     gdfu: gdfuRules && b.chip === "nRF52840" ? uiGdfu(b.id, files) : null,

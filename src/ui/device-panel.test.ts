@@ -42,6 +42,7 @@ describe("what to know before connecting", () => {
       releaseTag: null,
       locked: false,
       noFirmware: null,
+      firmware: null,
       wipe: null,
       onConnect: () => undefined,
       onDisconnect: () => undefined,
