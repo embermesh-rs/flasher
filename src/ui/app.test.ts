@@ -98,11 +98,15 @@ vi.mock("../backup/archive", async (original) => ({
 let doc: FakeDocument;
 let root: FakeElement;
 const windowListeners = new Map<string, (e: Event) => void>();
-const UNTESTED = "lilygo-tdeck";
+/** An untested ESP32-S3 board, whichever the vendored board list still has. */
+let UNTESTED = "";
 const TESTED = "xiao-esp32s3";
 
 beforeEach(async () => {
   loadEm();
+  const untested = catalogBoards().find((b) => b.status === "untested" && b.chip === "ESP32-S3");
+  if (untested === undefined) throw new Error("the board list has no untested ESP32-S3 board");
+  UNTESTED = untested.id;
   doc = installFakeDom({});
   const el = doc.createElement("div");
   doc.body.append(el);
