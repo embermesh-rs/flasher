@@ -10,7 +10,7 @@ import { appImage, mergedImage, oursTable } from "../../test/ops/esp-image";
 import { foreignMerged, foreignTable } from "../../test/ops/esp-image-foreign";
 import { opsDeps, setOpsDeps } from "../ops/deps";
 import type { BoardInfo, Verdict } from "../wasm/types";
-import { MAX_LOCAL_BYTES, readDroppedFirmware } from "./files";
+import { MAX_LOCAL_BYTES, readDropped, readDroppedFirmware } from "./files";
 import { inspectFile, type FileCheck } from "./inspect-file";
 
 let esp: BoardInfo;
@@ -90,6 +90,9 @@ describe("files that can be installed", () => {
       namesBoard: false,
       text: "Firmware only: checked against the node when you connect. The file doesn't say which board it is for: check its name.",
     });
+    // Connected, but a run may have changed the table since.
+    const later = await inspectFile(esp, { name: "f", bytes: appImage(0x22) }, undefined, true);
+    expect(later.text).toMatch(/^Firmware only: checked against the node when the run starts\./);
     const named = await check(v3, appFor("embermesh-hv3-companion"));
     expect(named).toMatchObject({ ok: true, kind: "app", namesBoard: true });
     expect(named.text).toContain("Made for this board.");
@@ -204,13 +207,18 @@ describe("refused files", () => {
   it("a UF2 that em-web takes but the install does not", async () => {
     // All erased: there is no app to send.
     const blank = currentUf2(new Uint8Array(4096).fill(0xff), nrf.app.addr);
-    const got = await check(nrf, blank);
-    expect(got.ok).toBe(false);
+    expect(opsDeps().em.checkForeign(nrf.name, blank).refusals).toEqual([]);
+    await no(nrf, blank, "E_EMPTY", /is empty/);
   });
 
   it("a HEX file with no end record or with more than the install reads", async () => {
     const text = new TextEncoder().encode(rec(0, 0, code(data.subarray(0, 16))) + "\r\n");
-    expect((await check(nrf54, text)).ok).toBe(false);
+    await no(nrf54, text, "E_HEX_MALFORMED", /damaged/);
+    // em-web takes this one: a good file, padded past the install's own limit of 8 MiB.
+    const long = new Uint8Array(8 * 1024 * 1024 + 1).fill(0x0a);
+    long.set(hex());
+    expect(opsDeps().em.checkForeign(nrf54.name, long).refusals).toEqual([]);
+    await no(nrf54, long, "E_HEX", /HEX file is too large/);
   });
 
   /** em-web answering one refusal, for the codes no small file here produces. */
@@ -255,6 +263,17 @@ describe("a dropped file", () => {
   it("is read like a chosen one", async () => {
     const got = await readDroppedFirmware(new File([new Uint8Array([1, 2])], "a.uf2"));
     expect(got).toEqual({ name: "a.uf2", bytes: new Uint8Array([1, 2]) });
+  });
+
+  it("has a name that can't break up a dialog, short enough to show", async () => {
+    const name = async (n: string): Promise<string> =>
+      (await readDroppedFirmware(new File([], n))).name;
+    expect(await name("a\n\nb\u202ec\u2028d\u0000.uf2")).toBe("a__b_c_d_.uf2");
+    expect((await readDropped(new File([], "x\ny.embackup"))).name).toBe("x_y.embackup");
+    expect(await name(`${"a".repeat(116)}.uf2`)).toBe(`${"a".repeat(116)}.uf2`);
+    expect(await name(`${"a".repeat(117)}.uf2`)).toBe(`${"a".repeat(116)}.uf2`);
+    expect(await name(`x.${"b".repeat(300)}`)).toHaveLength(120);
+    expect(Array.from(await name("\u{1f4e1}".repeat(200)))).toHaveLength(120);
   });
 
   it("is refused over the size limit, before it is read", async () => {

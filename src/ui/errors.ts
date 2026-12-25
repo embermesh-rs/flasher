@@ -52,12 +52,17 @@ function causedByCancel(e: unknown): boolean {
 /**
  * Turn a thrown value into text for the run log. `DeviceError`s thrown by an operation already
  * carry its advice for the device's state; pass the `connecting` board for errors that did not pass
- * through one, so the state advice is added.
+ * through one, so the state advice is added. `wrote`: the run had begun to change the node, so a
+ * dialog closed then is no harmless cancel, and what the error says about going on is kept.
  */
 export function describeError(
   e: unknown,
   connecting: Pick<BoardInfo, "name" | "chip"> | null = null,
+  wrote = false,
 ): Described {
+  if (wrote && causedByCancel(e) && (e instanceof DeviceError || e instanceof OpError)) {
+    return { kind: "stopped", text: plain(e.message), code: e.code };
+  }
   // A driver wraps the user's "Cancel" in its own error (with the cause attached): still a cancel.
   if (causedByCancel(e)) return { kind: "cancelled", text: "Cancelled.", code: null };
   if (e instanceof UserCancelledError) return { kind: "cancelled", text: "Cancelled.", code: null };

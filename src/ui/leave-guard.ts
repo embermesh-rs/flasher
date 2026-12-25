@@ -21,10 +21,15 @@ export function guardLeaving(isRunning: () => boolean): void {
  * stays, the history has already moved, so it goes back to the entry of the page still shown: the
  * one behind after a link or Forward. Only the Navigation API tells that
  * they stayed; going back without knowing would cancel the reload of someone who left.
+ * `samePage`: the new route is another view of the page shown, which draws it itself.
  */
-export function followRoute(): void {
+export function followRoute(samePage = false): void {
   if (returning) {
     returning = false;
+    return;
+  }
+  if (samePage) {
+    shown = "navigation" in window ? window.navigation.currentEntry?.key : undefined;
     return;
   }
   const key = shown;

@@ -1,6 +1,6 @@
 // Picking a firmware file of the user's own. Call from a click handler: the picker opens
 // synchronously, inside the user's gesture.
-import { FsaError, MAX_OPEN_BYTES } from "../transport/fsa";
+import { displayName, FsaError, MAX_OPEN_BYTES } from "../transport/fsa";
 
 /** The biggest file accepted: a merged ESP32-S3 image is at most 16 MB. */
 export const MAX_LOCAL_BYTES = 32 * 1024 * 1024;
@@ -30,15 +30,15 @@ export function pickLocalFirmware(): Promise<{ name: string; bytes: Uint8Array }
 /** A firmware file of the user's own, chosen or dropped: both have the same size cap. */
 export async function readDroppedFirmware(f: File): Promise<{ name: string; bytes: Uint8Array }> {
   if (f.size > MAX_LOCAL_BYTES) {
-    throw new FsaError("E_FILE_TOO_BIG", `${f.name} is too large to be firmware.`);
+    throw new FsaError("E_FILE_TOO_BIG", `${displayName(f.name)} is too large to be firmware.`);
   }
-  return { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+  return { name: displayName(f.name), bytes: new Uint8Array(await f.arrayBuffer()) };
 }
 
 /** A backup file dropped on the page: same size cap as the file picker. */
 export async function readDropped(f: File): Promise<{ name: string; bytes: Uint8Array }> {
   if (f.size > MAX_OPEN_BYTES) {
-    throw new FsaError("E_FILE_TOO_BIG", `${f.name} is too large to be a backup.`);
+    throw new FsaError("E_FILE_TOO_BIG", `${displayName(f.name)} is too large to be a backup.`);
   }
-  return { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+  return { name: displayName(f.name), bytes: new Uint8Array(await f.arrayBuffer()) };
 }

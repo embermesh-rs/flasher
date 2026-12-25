@@ -19,7 +19,7 @@ import { FakeProbe, FakeTarget } from "../drivers/nrf54/fake-dap";
 import { hexOf, pattern } from "../drivers/nrf54/helpers";
 import { BOARD, BONDS, LFS, appImage } from "./esp-image";
 import { foreignMerged } from "./esp-image-foreign";
-import { FakeEsp, MAC, makeCtx } from "./fake-driver";
+import { FakeEsp, MAC, board as boardInfo, makeCtx } from "./fake-driver";
 import { NrfRig, startsWith } from "./nrf-rig";
 import { PASS, foreignFlash, journal, oursFlash, useOps } from "./setup";
 
@@ -61,13 +61,19 @@ function stopAt(ctx: RunCtx, ac: AbortController, step: string): RunCtx {
   };
 }
 
-function expectOneFullConfirm(titles: string[], body: string, erase: boolean): void {
+const TOOL_TEXT =
+  "A small tool runs in place of the app while the page reads the node. Your data is not changed, and the new firmware is not installed, until the file is saved. Keep it plugged in.";
+
+function expectOneFullConfirm(titles: string[], body: string, erase: boolean, nrf = false): void {
   expect(titles).toEqual(["Install firmware"]);
   expect(body).toContain("Install an unverified file: ");
   expect(body).toContain("is not from a signed release");
   expect(body).toContain("Board not confirmed: ");
   expect(body).toContain("Back up first: ");
-  expect(body).toContain("Nothing is written to the node before that file is saved.");
+  // Reading an nRF52840 sends a tool over its app, so there the plain promise would be untrue.
+  const untouched = "Nothing is written to the node before that file is saved.";
+  expect(body.includes(untouched)).toBe(!nrf);
+  expect(body.includes(TOOL_TEXT)).toBe(nrf);
   expect(body.includes("Erase contacts and identity: ")).toBe(erase);
 }
 
@@ -223,6 +229,46 @@ describe("backupFirst on ESP32-S3", () => {
     expect(t.logs.at(-1)?.text).toContain("Disconnect to start it");
   });
 
+  it("behind a USB-UART bridge, starts the app after a save that was closed", async () => {
+    for (const how of ["closed", "stopped once saved"]) {
+      const d = new FakeEsp(oursFlash().flash, { ...boardInfo(), usb: "uart-bridge" });
+      let started = 0;
+      const t = makeCtx();
+      const first = saver(() => {
+        if (how === "closed") return closed();
+        t.ac.abort();
+      });
+      const driver = Object.assign(d, {
+        startApp: () => {
+          started++;
+          return Promise.resolve();
+        },
+      });
+      await expect(flash(driver, full(first), newSession(), t.ctx), how).rejects.toThrow();
+      expect(d.wrote()).toBe(false);
+      // A saved backup serves the next try only while the node does not run.
+      expect(started).toBe(how === "closed" ? 1 : 0);
+      expect(t.logs.at(-1)?.text).toContain(
+        how === "closed"
+          ? "does not start its firmware by itself, press RST"
+          : "Disconnect to start",
+      );
+    }
+  });
+
+  it("says that the node's keys go only where it runs EmberMesh", async () => {
+    for (const [d, ember] of [
+      [oursFlash(), true],
+      [foreignFlash(), false],
+    ] as const) {
+      const t = makeCtx();
+      await flash(d, full(saver()), newSession(), t.ctx);
+      const body = t.ui.asked[0]?.body ?? "";
+      expect(body.includes("erases the node's keys and contacts")).toBe(ember);
+      expect(body.includes("other firmware saved elsewhere may stay in the flash")).toBe(!ember);
+    }
+  });
+
   it("a Stop during the reads or the save writes nothing", async () => {
     for (const during of ["read", "save"]) {
       const d = oursFlash();
@@ -331,6 +377,7 @@ describe("backupFirst on nRF52840", () => {
     expectOneFullConfirm(
       r.confirms.map((c) => c.title),
       r.bodies[0] ?? "",
+      true,
       true,
     );
     expect(r.bodies[0]).toContain("may erase, reformat or misread the data");
@@ -473,6 +520,19 @@ describe("backupFirst on nRF52840", () => {
       expect(startsWith(r.fb.appArea, appBytes(r))).toBe(true);
       for (const reg of r.fb.regions.values()) expect(blank(reg)).toBe(true);
       expect(journal()).toBeNull();
+    });
+
+    it("refuses to save without saying how, before the node is touched", async () => {
+      const r = await rig();
+      const unsaid = update(r);
+      delete unsaid.passphrase;
+      for (const op of [otafixUpdate, otafixFinish]) {
+        await expect(op(r.driver(), unsaid, r.session, r.ctx().ctx)).rejects.toMatchObject({
+          code: "E_BAD_REQUEST",
+        });
+      }
+      expect(r.fb.touches).toBe(0);
+      expect(r.confirms).toEqual([]);
     });
 
     it("refuses a bad file, and stops at a closed save or a declined question, before the updater", async () => {

@@ -24,6 +24,7 @@ const NAMED = "Made for this board.";
 const UNNAMED =
   "Right chip, and it fits the memory. The file doesn't say which board it is for: check its name.";
 const LATER = "Firmware only: checked against the node when you connect.";
+const LATER_IN_RUN = "Firmware only: checked against the node when the run starts.";
 const LATER_UNNAMED = "The file doesn't say which board it is for: check its name.";
 
 const OTHER_CHIP = "This file is for another kind of chip.";
@@ -136,6 +137,7 @@ async function inspectEsp(
   board: BoardInfo,
   bytes: Uint8Array,
   espTable: Uint8Array | undefined,
+  connected: boolean,
 ): Promise<FileCheck> {
   const layout = ownLayout(board, bytes);
   let app: Uint8Array | null = null;
@@ -166,7 +168,7 @@ async function inspectEsp(
   if (no !== undefined) return refused(board, no.code, no.detail);
   if (v.needsNodeTable) {
     const namesBoard = marked(board, bytes);
-    const text = `${LATER} ${namesBoard ? NAMED : LATER_UNNAMED}`;
+    const text = `${connected ? LATER_IN_RUN : LATER} ${namesBoard ? NAMED : LATER_UNNAMED}`;
     return { ok: true, kind: "app", namesBoard, text };
   }
   if (v.plan === null) return refused(board, "E_REFUSED", "This file has no install plan.");
@@ -217,16 +219,20 @@ function inspectNrf54(board: BoardInfo, bytes: Uint8Array): FileCheck {
   return passed("app", false, "");
 }
 
-/** `espTable`: the connected node's partition table (Identity.espTable); not given before. */
+/**
+ * `espTable`: the connected node's partition table (Identity.espTable); not given before Connect,
+ * nor while `connected` once a run may have changed it.
+ */
 export async function inspectFile(
   board: BoardInfo,
   f: LocalFile,
   espTable?: Uint8Array,
+  connected = false,
 ): Promise<FileCheck> {
   try {
     switch (board.chip) {
       case "ESP32-S3":
-        return await inspectEsp(board, f.bytes, espTable);
+        return await inspectEsp(board, f.bytes, espTable, connected);
       case "nRF52840":
         return inspectNrf(board, f.bytes);
       case "nRF54L15":

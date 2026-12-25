@@ -48,6 +48,8 @@ export interface RunCtx {
   progress(p: { step: string; done: number; total: number }): void;
   /** The step last reported by `progress` is over (before the user is asked something). */
   endStep?(): void;
+  /** Called by an operation before each step that may change the node. */
+  wrote?(): void;
   log(level: "info" | "warn" | "error", text: string): void; // never payload bytes or keys
   ui: UserPort;
 }

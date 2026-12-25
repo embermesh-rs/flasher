@@ -638,3 +638,47 @@ describe("other", () => {
     expect(runTitle("recover", board("ESP32-S3", "xiao-esp32s3"))).toBe("Recover · xiao-esp32s3");
   });
 });
+
+describe("a file of the user's own from the other view", () => {
+  const local = { name: "own.uf2", bytes: new Uint8Array([7]) };
+  const own = { src: "local", local, localAck: true, pw1: "0123456789" } as const;
+
+  it("passes backupFirst, sealed, and reports the file it saved", async () => {
+    const calls: Call[] = [];
+    const i = input({ ...own, keep: false, backupFirst: true });
+    const b = makeBackup(i.board.id, i.board.deviceId, new Map());
+    const session = newSession();
+    session.add(b);
+    const ops: Ops = {
+      ...fakeOps(calls),
+      flash: async (_d, req) => {
+        calls.push({ op: "flash", req });
+        await req.backupFirst?.save("b.embackup", new Uint8Array(5));
+        b.savedSha256 = "cd".repeat(32);
+      },
+    };
+    const out = await runAction(
+      "install",
+      { ...i, session, save: () => Promise.resolve("chosen.embackup") },
+      ops,
+    );
+    expect(calls[0]?.req).toMatchObject({
+      keepData: false,
+      skipBackup: false,
+      image: { verified: false, name: "own.uf2", acknowledged: true },
+      backupFirst: { passphrase: "0123456789" },
+    });
+    expect(out.backup).toMatchObject({ name: "chosen.embackup", enc: true });
+  });
+
+  it("takes no backup of its own for the Install tab, nor when it is refused the file", async () => {
+    const calls: Call[] = [];
+    const out = await runAction("install", input({ ...own }), fakeOps(calls));
+    expect(calls[0]?.req).not.toHaveProperty("backupFirst");
+    expect(out.backup).toBeNull();
+    await expect(
+      runAction("install", input({ ...own, localAck: false }), fakeOps(calls)),
+    ).rejects.toMatchObject({ code: "E_NOT_ACKNOWLEDGED" });
+    expect(calls).toHaveLength(1);
+  });
+});

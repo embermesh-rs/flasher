@@ -82,10 +82,14 @@ function action(key: string, label: string, disabled: boolean, onClick: () => vo
   return button;
 }
 
-/** The notes of the board and the Connect button, until the node is connected. */
-function beforeConnect(host: HTMLElement, board: UiBoard, deps: DevicePanelDeps): HTMLElement {
+/** What both views show of a board that is not connected, in the order they like. */
+export function connectParts(
+  host: HTMLElement,
+  board: UiBoard,
+  deps: Pick<DevicePanelDeps, "connection" | "onConnect">,
+): { notes: HTMLElement | null; button: HTMLElement; result: Child[]; missing: HTMLElement } {
   const c = deps.connection;
-  const connect = h(
+  const button = h(
     "button",
     {
       type: "button",
@@ -95,29 +99,63 @@ function beforeConnect(host: HTMLElement, board: UiBoard, deps: DevicePanelDeps)
     },
     c.status === "connecting" ? "Connecting" : "Connect",
   );
-  connect.addEventListener("click", () => {
+  button.addEventListener("click", () => {
     deps.onConnect();
   });
   const notes = board.notes ?? [];
+  return {
+    notes:
+      notes.length === 0
+        ? null
+        : h(
+            "section",
+            { class: "notes", "aria-labelledby": "notes-h" },
+            h("h3", { id: "notes-h" }, "Before you connect"),
+            h("ul", {}, ...notes.map((n) => h("li", {}, n))),
+          ),
+    button,
+    result: [
+      c.error === null ? null : h("div", { class: "warn danger mt-14", role: "alert" }, c.error),
+      c.note === null ? null : h("p", { class: "plain-note mt-14", role: "status" }, c.note),
+    ],
+    missing: fold(
+      host,
+      "fold-missing",
+      "The node is not in the list",
+      false,
+      h("p", {}, missingText(board.chip)),
+      h("p", { class: "mute" }, `Connection: ${board.via}. Flash: ${board.flash}.`),
+    ),
+  };
+}
+
+/** The warning about a board nobody has proven on hardware; `what`: what is not proven. */
+export function untestedWarning(board: UiBoard, releaseTag: string | null, what: string): Child {
+  if (board.status !== "untested") return null;
+  return h(
+    "div",
+    { class: "warn mt-14", id: UNTESTED_WARN_ID, title: UNTESTED_TITLE },
+    h("b", {}, "Untested board."),
+    ` ${what} Expect bugs, and do not use it on a node you rely on. Back up first. `,
+    reportLink(board.name, releaseTag, REPORT_LINK_TEXT),
+  );
+}
+
+/** The notes of the board and the Connect button, until the node is connected. */
+function beforeConnect(host: HTMLElement, board: UiBoard, deps: DevicePanelDeps): HTMLElement {
+  const c = deps.connection;
+  const parts = connectParts(host, board, deps);
   return h(
     "div",
     { class: "prep" },
-    notes.length === 0
-      ? null
-      : h(
-          "section",
-          { class: "notes", "aria-labelledby": "notes-h" },
-          h("h3", { id: "notes-h" }, "Before you connect"),
-          h("ul", {}, ...notes.map((n) => h("li", {}, n))),
-        ),
+    parts.notes,
     h(
       "section",
       { class: "plug", "aria-labelledby": "plug-h" },
       h("h3", { id: "plug-h" }, "Plug it in and connect"),
       h("p", { class: "mute" }, connectText(board.chip)),
-      connect,
-      c.error === null ? null : h("div", { class: "warn danger mt-14", role: "alert" }, c.error),
-      c.note === null ? null : h("p", { class: "plain-note mt-14", role: "status" }, c.note),
+      parts.button,
+      ...parts.result,
       board.chip === "nRF52840" && c.status === "disconnected" ? pickStepList(CONNECT_STEPS) : null,
       h(
         "p",
@@ -126,14 +164,7 @@ function beforeConnect(host: HTMLElement, board: UiBoard, deps: DevicePanelDeps)
           ? "Connect reads which port the node is on and the firmware version it reports, and leaves it running. An action then checks the board properly (and restarts it into its bootloader). Nothing is written until you choose an action and confirm it."
           : "Connect reads the node and shows what it is running. Nothing is written until you choose an action and confirm it.",
       ),
-      fold(
-        host,
-        "fold-missing",
-        "The node is not in the list",
-        false,
-        h("p", {}, missingText(board.chip)),
-        h("p", { class: "mute" }, `Connection: ${board.via}. Flash: ${board.flash}.`),
-      ),
+      parts.missing,
       deps.firmware === null
         ? null
         : fold(host, "fold-download", "Download the firmware", false, deps.firmware),
@@ -216,15 +247,11 @@ export function renderDevicePanel(host: HTMLElement, board: UiBoard, deps: Devic
           )
         : null,
     ),
-    untested
-      ? h(
-          "div",
-          { class: "warn mt-14", id: UNTESTED_WARN_ID, title: UNTESTED_TITLE },
-          h("b", {}, "Untested board."),
-          " This firmware has not been proven on this hardware yet. Expect bugs, and do not use it on a node you rely on. Back up first. ",
-          reportLink(board.name, deps.releaseTag, REPORT_LINK_TEXT),
-        )
-      : null,
+    untestedWarning(
+      board,
+      deps.releaseTag,
+      "This firmware has not been proven on this hardware yet.",
+    ),
     board.status === "soon"
       ? h(
           "div",

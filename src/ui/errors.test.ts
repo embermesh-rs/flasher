@@ -61,6 +61,19 @@ describe("describeError", () => {
     );
     expect(describeError(e, ESP)).toEqual({ kind: "cancelled", text: "Cancelled.", code: null });
   });
+  it("keeps the advice when the dialog was closed after the run had begun to write", () => {
+    const msg = "Install: Cancelled by the user. Reconnect it and restore your backup.";
+    const e = new DeviceError("INSTALL_FAILED", "in-bootloader", msg, {
+      cause: new UserCancelledError(),
+    });
+    expect(describeError(e, null, true)).toEqual({
+      kind: "stopped",
+      text: msg,
+      code: "INSTALL_FAILED",
+    });
+    // Nothing to add: the dialog itself is all there is.
+    expect(describeError(new UserCancelledError(), null, true).kind).toBe("cancelled");
+  });
   it("shows a stop with the board waiting in its bootloader, with the way back, as stopped", () => {
     const msg = "Stopped. The rak3401-1w is waiting in its bootloader; nothing was written to it.";
     const d = describeError(new DeviceError("WAITING_IN_BOOTLOADER", "in-bootloader", msg), NRF);

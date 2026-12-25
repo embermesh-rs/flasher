@@ -1,11 +1,13 @@
 // Bootstrap: mount the UI, or the "use Chrome or Edge" state when Web Serial is missing.
-// `#/backup` is the backup viewer, which needs no Web Serial. Moving between the two pages
-// reloads, so nothing from one stays in memory in the other.
+// `#/backup` is the backup viewer, which needs no Web Serial. Moving between it and the flasher
+// reloads, so nothing from one stays in memory in the other. The flasher's own two views
+// (ui/view.ts) do not reload: the node stays connected.
 import "./ui/styles.css";
 import { mountBackupViewer } from "./backup-viewer/page";
 import { mountApp, mountUnsupported } from "./ui/app";
 import { followRoute } from "./ui/leave-guard";
 import { skipLabel } from "./ui/skip";
+import { viewOf } from "./ui/view";
 
 const root = document.getElementById("app");
 if (root === null) {
@@ -23,15 +25,22 @@ if (skip !== null) {
     main.focus();
   });
 }
+/** The flasher is up and draws its views itself. */
+let flasher = false;
 addEventListener("hashchange", () => {
-  followRoute();
+  followRoute(flasher && viewOf(location.hash) !== null);
 });
 if (location.hash === "#/backup") {
   mountBackupViewer(root);
 } else if ("serial" in navigator) {
-  mountApp(root).catch((e: unknown) => {
-    console.error(e);
-  });
+  mountApp(root).then(
+    (up) => {
+      flasher = up;
+    },
+    (e: unknown) => {
+      console.error(e);
+    },
+  );
 } else {
   mountUnsupported(root);
 }

@@ -56,6 +56,7 @@ import {
   sessionBackupFor,
   takeBackup,
   unproven,
+  WAITS_IN_LOADER,
   windowText,
   type Ask,
   type NrfDriver,
@@ -256,10 +257,16 @@ export function skipBackupAsk(blank: boolean): Ask {
   };
 }
 
-/** The confirm line for an install that takes its own backup. `doubt`: why it is unverified. */
-function backupFirstAsk(doubt: ReturnType<typeof unproven>): Ask {
-  const lead =
-    "A full backup of this node is taken first, and you save it as an encrypted file. Nothing is written to the node before that file is saved.";
+/**
+ * The confirm line for an install that takes its own backup. `doubt`: why it is unverified. `nrf`:
+ * an nRF52840, whose data can only be read by a tool that is sent over the app area.
+ */
+function backupFirstAsk(doubt: ReturnType<typeof unproven>, nrf: boolean): Ask {
+  const lead = `A full backup of this node is taken first, and you save it as an encrypted file. ${
+    nrf
+      ? "A small tool runs in place of the app while the page reads the node. Your data is not changed, and the new firmware is not installed, until the file is saved. Keep it plugged in."
+      : "Nothing is written to the node before that file is saved."
+  }`;
   return {
     title: "Back up first",
     body:
@@ -269,14 +276,24 @@ function backupFirstAsk(doubt: ReturnType<typeof unproven>): Ask {
   };
 }
 
+/**
+ * What starting fresh erases. Only the areas where EmberMesh keeps its data are blanked, and other
+ * firmware may keep keys anywhere, so only for EmberMesh does it say that the node's keys go.
+ */
+function erasedText(id: Identity): string {
+  return id.firmware === "embermesh"
+    ? "This install also erases the node's keys and contacts."
+    : "This install also erases the areas where EmberMesh keeps its keys and contacts. Keys and passwords that other firmware saved elsewhere may stay in the flash.";
+}
+
 /** `startFreshAsk` for an install that takes its own backup. */
-function freshAfterBackupAsk(unverified: boolean): Ask {
+function freshAfterBackupAsk(id: Identity, unverified: boolean): Ask {
   return {
     title: "Erase contacts and identity",
-    body: `This install also erases the node's keys and contacts. ${
+    body: `${erasedText(id)} ${
       unverified
-        ? "The backup saved first is UNVERIFIED: it may hold only a part of them."
-        : "The backup saved first has them; restore it to get them back."
+        ? "The backup saved first is UNVERIFIED: it may hold only a part of what is erased."
+        : "The backup saved first has what is erased; restore it to get it back."
     }`,
   };
 }
@@ -285,14 +302,16 @@ function freshAfterBackupAsk(unverified: boolean): Ask {
  * What starting fresh does, as part of the install's confirm. `saved`: the session backup was
  * written to a file, so it is not the only copy. `unverified`: it may not hold everything.
  */
-export function startFreshAsk(saved: boolean, unverified = false): Ask {
+export function startFreshAsk(id: Identity, saved: boolean, unverified: boolean): Ask {
   return {
     title: "Erase contacts and identity",
-    body: unverified
-      ? `This install also erases the node's keys and contacts. The backup ${saved ? "you saved" : "in this tab"} is UNVERIFIED: it may hold only a part of them.`
-      : saved
-        ? "This install also erases the node's keys and contacts. Your session backup was saved to a file; restore it to get them back."
-        : "This install also erases the node's keys and contacts. Your session backup is the only copy.",
+    body: `${erasedText(id)} ${
+      unverified
+        ? `The backup ${saved ? "you saved" : "in this tab"} is UNVERIFIED: it may hold only a part of what is erased.`
+        : saved
+          ? "Your session backup was saved to a file; restore it to get back what is erased."
+          : "Your session backup is the only copy."
+    }`,
   };
 }
 
@@ -861,7 +880,7 @@ async function backupBeforeWrite(
     b = await takeBackup(d, id, s, ctx);
   } catch (e) {
     // On nRF52, takeBackup has put the app back already.
-    if (!isNrf(d)) await leaveUnwritten(d, ctx);
+    if (!isNrf(d)) await leaveUnwritten(d, false, ctx);
     throw e;
   }
   try {
@@ -869,7 +888,7 @@ async function backupBeforeWrite(
     await saveBackup(b, first.passphrase, first.save, id.source, ctx);
     checkAbort(ctx);
   } catch (e) {
-    await leaveUnwritten(d, ctx);
+    await leaveUnwritten(d, b.savedSha256 !== null, ctx);
     throw e;
   }
   return b;
@@ -877,9 +896,11 @@ async function backupBeforeWrite(
 
 /**
  * The node was only read and the run ends: nRF52 gets its app back and an nRF54L15 is restarted
- * (its core was halted), both best effort. An ESP32-S3 stays in its loader, as after Back up.
+ * (its core was halted), both best effort. An ESP32-S3 on its own USB stays in its loader, as after
+ * Back up. Behind a USB-UART bridge its app is started again, unless the backup was `saved`: that
+ * one can serve the next try only while the node does not run and change its data.
  */
-async function leaveUnwritten(d: DeviceDriver, ctx: RunCtx): Promise<void> {
+async function leaveUnwritten(d: DeviceDriver, saved: boolean, ctx: RunCtx): Promise<void> {
   if (isNrf(d)) {
     await leaveNrf(d, ctx);
   } else if (isNrf54(d)) {
@@ -888,7 +909,17 @@ async function leaveUnwritten(d: DeviceDriver, ctx: RunCtx): Promise<void> {
     } catch (e) {
       ctx.log("warn", `Nothing was written, but the node could not be restarted: ${messageOf(e)}`);
     }
-  } else sayWaitsInLoader(d, ctx);
+  } else if (d.board.usb !== "uart-bridge") {
+    sayWaitsInLoader(d, ctx);
+  } else if (saved) {
+    ctx.log("info", WAITS_IN_LOADER);
+  } else {
+    await d.startApp?.();
+    ctx.log(
+      "info",
+      "The new firmware was not installed. If the node does not start its firmware by itself, press RST.",
+    );
+  }
 }
 
 export async function flash(
@@ -1012,7 +1043,7 @@ async function confirmAndInstall(
   const noBackup = skip && backup === null && file === null;
   const parts = [
     ...plan.asks,
-    ...(first === null ? [] : [backupFirstAsk(unproven(d, id))]),
+    ...(first === null ? [] : [backupFirstAsk(unproven(d, id), nrf)]),
     ...(noBackup ? [skipBackupAsk(id.firmware === "blank")] : []),
     ...(file === null
       ? []
@@ -1028,11 +1059,12 @@ async function confirmAndInstall(
           noBackup
             ? {
                 title: "Erase contacts and identity",
-                body: "This install also erases the node's keys and contacts. There is no backup.",
+                body: `${erasedText(id)} There is no backup.`,
               }
             : first !== null
-              ? freshAfterBackupAsk(unproven(d, id) !== null)
+              ? freshAfterBackupAsk(id, unproven(d, id) !== null)
               : startFreshAsk(
+                  id,
                   backup !== null && backup.savedSha256 !== null,
                   backup?.unverified !== undefined,
                 ),

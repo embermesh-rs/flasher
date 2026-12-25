@@ -424,7 +424,7 @@ describe("folded detail beside the options", () => {
     const patches: Partial<UiState>[] = [];
     const over = { update: (p: Partial<UiState>) => void patches.push(p) };
     const release = render({ tab: "install" }, false, BOARD, over);
-    expect(release.textContent).toContain("Install a file from my computer instead");
+    expect(release.textContent).toContain("Install my own EmberMesh build");
     expect(find(release, "choose-local")).toBeNull();
     find(release, "src-local")?.click();
     const local = render({ tab: "install", src: "local" }, false, BOARD, over);

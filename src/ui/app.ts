@@ -8,6 +8,7 @@ import { hasMagic } from "../backup/envelope";
 import { catalogBoards, withRelease } from "../catalog/boards";
 import { loadRelease, type Release } from "../catalog/manifest";
 import { defaultTag, loadReleaseTags, shippedPolicy, tagLabels } from "../catalog/releases";
+import type { BootKind } from "../catalog/types";
 import { compareTags } from "../../scripts/lib/releases-list.mjs";
 import { createDriver } from "../drivers";
 import { DeviceError, type DeviceDriver, type Identity } from "../drivers/types";
@@ -19,25 +20,37 @@ import { offerBootloader } from "./boot-offer";
 import { bootKindOfVersion } from "../drivers/nrf52/hints";
 import { UNVERIFIED_NAME } from "../ops/common";
 import { appToPutBack } from "../ops/unproven";
-import { journalClear, journalRead, newSession } from "../ops/session";
+import { journalClear, journalRead, newSession, sha256Hex } from "../ops/session";
+import type { SessionBackup } from "../ops/types";
 import { openBackupFile, saveFile } from "../transport/fsa";
 import * as em from "../wasm/em";
 import { runAction, runTitle } from "./actions";
 import { modeFact, renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
 import { fill, forgetFolds, h, snapshotFocus } from "./dom";
 import { describeError, journalNotice } from "./errors";
-import { pickLocalFirmware, readDropped } from "./files";
+import { pickLocalFirmware, readDropped, readDroppedFirmware } from "./files";
 import { firmwareFiles } from "./firmware-files";
 import { createFlashMap } from "./flashmap";
 import { downloadBytes } from "./download";
 import { formatSize } from "./format";
-import { header } from "./header";
+import { header, pageNav } from "./header";
+import { inspectFile } from "./inspect-file";
 import { guardLeaving } from "./leave-guard";
+import { OTHER_TITLE, renderOther, runsText } from "./other-panel";
+import { otherBlocked, otherBoot, otherRun, putBackRun, sameId, type MappedRun } from "./other-run";
 import { createBoardList } from "./picker";
 import { createRecents } from "./recents";
 import { bootAsksAfterRun, lightingFor } from "./rules";
 import { createRunPanel, makeRunCtx, type RunView } from "./run-log";
-import { initialState, TAB_NAMES, type TabId, type UiBoard, type UiState } from "./state";
+import {
+  initialState,
+  TAB_NAMES,
+  type SavedBackup,
+  type SealedBackup,
+  type TabId,
+  type UiBoard,
+  type UiState,
+} from "./state";
 import {
   ackBlocks,
   ackKey,
@@ -49,6 +62,7 @@ import {
 } from "./untested";
 import { OTHER_TAB_TEXT, holdNode } from "./tab-lock";
 import { ACTION_STEPS, CONNECT_STEPS, INSTALL_STEPS, createUserPort } from "./userport";
+import { VIEW_HREF, VIEW_TITLE, viewOf, type ViewId } from "./view";
 
 /** `?demo=1`: simulated node and runs, for screenshots. Decided once, at load. */
 export function isDemoUrl(search: string): boolean {
@@ -67,11 +81,23 @@ const FIRMWARE_LABEL: Record<Identity["firmware"], string> = {
   unknown: "Unknown",
 };
 
+/** A run of the "Flash other firmware" view. */
+interface OtherRunNow {
+  does: "flash" | "back";
+  tab: TabId;
+  boot: BootKind | null;
+}
+
 /** The connection to a node: its driver, what it said it is, and whether we wrote since. */
 interface Connected {
   driver: DeviceDriver;
   identity: Identity;
   stale: boolean;
+  /**
+   * nRF52: a bootloader update paused with the new bootloader on. The drive read before shows the
+   * old one, so what it said no longer counts.
+   */
+  paused?: boolean;
   /** Lets another tab connect (tab-lock.ts). */
   unlock: () => void;
 }
@@ -330,13 +356,14 @@ function journalBanner(
   return banner;
 }
 
-export async function mountApp(root: HTMLElement): Promise<void> {
+/** Mount the flasher. False when it could not start and shows why instead. */
+export async function mountApp(root: HTMLElement): Promise<boolean> {
   const demo = isDemoUrl(location.search);
   try {
     await em.initEm();
   } catch (e) {
     mountBroken(root, e instanceof Error ? e.message : "unknown error");
-    return;
+    return false;
   }
   // The simulated runs are a separate chunk, fetched only for ?demo=1.
   const demoMod = demo ? await import("./demo") : null;
@@ -368,6 +395,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     if (ev.key === null || ev.key.startsWith(ackKey(""))) renderAll();
   });
   let abort: AbortController | null = null;
+  /** The action of the run going on; only read while `state.running`. */
+  let runningTab: TabId = "install";
   let conn: Connected | null = null;
   /** The last connection's close, until Connect has waited for it. */
   let closing: Promise<void> | null = null;
@@ -377,6 +406,11 @@ export async function mountApp(root: HTMLElement): Promise<void> {
 
   const deviceHost = h("section", { id: "device" });
   const actionHost = h("section", { id: "action" });
+  // "Flash other firmware": the other view of this page, in place of the hosts above.
+  const otherHost = h("section", { id: "other" });
+  // Outside the hosts, which are rebuilt: a screen reader hears what a chosen file's check says.
+  const said = h("p", { class: "sr-only", role: "status" });
+  let view: ViewId = viewOf(location.hash) ?? "install";
 
   const boardById = (id: string | null): UiBoard | null => boards.find((b) => b.id === id) ?? null;
   /** The chosen board with the loaded release's roles and what the connected node reported. */
@@ -403,9 +437,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         out,
         release?.manifest.files ?? null,
         {
-          firmware: conn.identity.firmware,
+          firmware: conn.paused === true ? "unknown" : conn.identity.firmware,
           app: conn.identity.app ?? null,
-          drive: info !== null && text !== null ? { info, text } : null,
+          drive: conn.paused !== true && info !== null && text !== null ? { info, text } : null,
           deviceId: conn.driver.deviceId,
         },
         journalRead(),
@@ -479,7 +513,17 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   }
 
   function renderAll(): void {
-    boardList.element.hidden = state.boardId !== null;
+    const install = view === "install";
+    boardList.element.hidden = !install || state.boardId !== null;
+    otherLink.hidden = boardList.element.hidden;
+    otherHost.hidden = install;
+    if (install) fill(otherHost);
+    else {
+      for (const host of [deviceHost, actionHost]) {
+        host.hidden = true;
+        fill(host);
+      }
+    }
     renderDevice();
     renderAction();
   }
@@ -534,8 +578,17 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     Object.assign(state, initialState(boardId), { tab, downloads });
   }
 
+  /** Focus the heading of what is shown now. */
   const focusBoard = (): void => {
-    document.getElementById("device-h")?.focus();
+    const id =
+      view === "other"
+        ? isConnected() && state.otherDone !== null
+          ? "other-done-h"
+          : "other-h"
+        : state.boardId === null
+          ? "pick-h"
+          : "device-h";
+    document.getElementById(id)?.focus();
   };
 
   /**
@@ -547,10 +600,11 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     closeConnection();
     const want = tab ?? state.tab;
     resetChoices(b.id, b.tabs.includes(want) ? want : "install");
-    demoConnected = true;
-    recents.add(b.id);
+    demoConnected = view === "install";
+    if (view === "install") recents.add(b.id);
     renderAll();
-    focusBoard();
+    // In the other view the board is chosen in a list box, which keeps the focus.
+    if (view === "install") focusBoard();
     return true;
   }
 
@@ -573,6 +627,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     closeConnection();
     demoConnected = false;
     resetChoices(state.boardId, state.tab);
+    // That run was on the last node.
+    if (view === "other") runPanel.clear();
     renderAll();
     focusBoard();
   }
@@ -580,6 +636,156 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   const boardList = createBoardList(boards, recents, (b) => {
     chooseBoard(b);
   });
+
+  const otherLink = h(
+    "p",
+    { class: "other-link" },
+    "Not EmberMesh? ",
+    h("a", { href: VIEW_HREF.other }, OTHER_TITLE),
+  );
+
+  /** Show the view of the hash. The node stays connected, and a run goes on. */
+  function followView(): void {
+    const next = viewOf(location.hash);
+    if (next === null || next === view) return;
+    view = next;
+    // Each view asks for the bootloader in its own way: a choice made in one is none in the other.
+    if (!state.running) resetBootAsks();
+    showView();
+    renderAll();
+    focusBoard();
+  }
+
+  function showView(): void {
+    document.title = VIEW_TITLE[view];
+    root.querySelector(".pagenav")?.replaceWith(pageNav(view));
+  }
+
+  /**
+   * Whether this tab holds a backup of the connected node: any, one that was also saved as a file,
+   * or the saved one that finishing a stopped bootloader update goes by.
+   */
+  function holdsBackup(which: "any" | "file" | "finish"): boolean {
+    const b = current();
+    if (b === null) return false;
+    // nRF52 may not know its id yet (maint reads it); then any backup of the board stands.
+    return session.backups.some(
+      (x) =>
+        x.board === b.id &&
+        (which === "any" || x.savedSha256 !== null) &&
+        (which !== "finish" || x.forFinish === true) &&
+        (b.deviceId === "" || x.deviceId.toUpperCase() === b.deviceId.toUpperCase()),
+    );
+  }
+
+  /** `held` of the other view (other-panel.ts). */
+  const otherHeld = (): boolean =>
+    holdsBackup(current()?.lockedBoot === undefined ? "file" : "finish");
+
+  /** The tag that "Flash other firmware" may go by; the demo needs no release. */
+  const otherTag = (): string | null => release?.tag ?? (demo ? "demo" : null);
+
+  function renderOtherView(): void {
+    const board = current();
+    // The release only matters here where it is missing: an nRF52840 needs a tool from it.
+    rel.element.hidden = !(board?.chip === "nRF52840" && otherTag() === null);
+    const restore = snapshotFocus(otherHost);
+    renderOther(otherHost, board, {
+      getState: () => state,
+      update: (patch) => {
+        deps.update(patch);
+      },
+      quiet: (patch) => {
+        deps.quiet(patch);
+      },
+      boards,
+      connection:
+        board === null
+          ? {
+              status: "disconnected",
+              error: null,
+              note: null,
+              facts: [],
+              stale: false,
+              simulated: demo,
+            }
+          : connectionView(board),
+      runs:
+        conn !== null
+          ? conn.stale
+            ? ""
+            : runsText(conn.identity)
+          : demo && board !== null && state.otherDone === null
+            ? `Runs ${board.firmware} now.`
+            : "",
+      locked: connecting,
+      releaseTag: otherTag(),
+      releaseLoading,
+      held: otherHeld(),
+      chooseBoard(id) {
+        const b = boardById(id);
+        if (b !== null) chooseBoard(b);
+      },
+      connect() {
+        if (state.boardId !== null) recents.add(state.boardId);
+        void connect();
+      },
+      disconnect,
+      chooseFile: () => {
+        deps.chooseLocal();
+      },
+      dropFile(file) {
+        takeFile(readDroppedFirmware(file));
+      },
+      start() {
+        const b = current();
+        if (b === null) return;
+        const held = otherHeld();
+        if (otherBlocked(b, state, otherTag(), releaseLoading, held) !== null) return;
+        void begin({ ...otherRun(b, state, held), does: "flash" });
+      },
+      putBack() {
+        const b = current();
+        const run = b === null ? null : putBackRun(b, state);
+        if (run !== null) void begin({ ...run, does: "back" });
+      },
+    });
+    restore();
+  }
+
+  /** A firmware file was chosen or dropped: show it, and say whether it fits the board. */
+  function takeFile(file: Promise<{ name: string; bytes: Uint8Array }>): void {
+    whenRead(
+      file,
+      (f) => {
+        deps.update({ local: f, localAck: false, fileCheck: null });
+        void checkFile(f);
+      },
+      (d) => {
+        if (view === "install") {
+          runPanel.log("error", d.text);
+          return;
+        }
+        deps.update({
+          local: null,
+          localAck: false,
+          fileCheck: { ok: false, text: d.text, code: d.code },
+        });
+        said.textContent = d.text;
+      },
+    );
+  }
+
+  async function checkFile(f: NonNullable<UiState["local"]>): Promise<void> {
+    const info = em.boards().find((b) => b.name === state.boardId);
+    if (info === undefined) return;
+    const table = conn?.identity.espTable;
+    const fileCheck = await inspectFile(info, f, table, conn !== null);
+    // Another file or board was chosen meanwhile, or a run made the table out of date.
+    if (state.local !== f || conn?.identity.espTable !== table) return;
+    deps.update({ fileCheck });
+    if (view === "other") said.textContent = fileCheck.text;
+  }
 
   function connectionView(board: UiBoard): ConnectionView {
     if (demoMod !== null && demoConnected) {
@@ -610,7 +816,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     // are of the app that is no longer running, so the current state replaces them.
     const now = modeFact(
       isNrf(conn.driver) ? conn.driver.mode : undefined,
-      state.running ? TAB_NAMES[state.tab].toLowerCase() : null,
+      state.running ? TAB_NAMES[runningTab].toLowerCase() : null,
     );
     const shown = conn.identity.facts.map((f) => ({
       label: f.label,
@@ -637,6 +843,11 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   }
 
   function renderDevice(): void {
+    if (view === "other") {
+      renderOtherView();
+      return;
+    }
+    rel.element.hidden = false;
     const board = current();
     deviceHost.hidden = board === null;
     if (board === null) {
@@ -727,6 +938,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
   }
 
   function renderAction(): void {
+    // One panel shows all of the other view, and renderDevice draws it.
+    if (view === "other") return;
     const board = current();
     // The actions appear once a node is connected.
     actionHost.hidden = board === null || !isConnected();
@@ -829,7 +1042,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     getState: () => state,
     update(patch) {
       Object.assign(state, patch);
-      renderAction();
+      if (view === "other") renderOtherView();
+      else renderAction();
       updateMap();
     },
     quiet(patch) {
@@ -854,16 +1068,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     },
     connected: isConnected,
     flashMap: map.element,
-    hasBackup() {
-      const b = current();
-      if (b === null) return false;
-      // nRF52 may not know its id yet (maint reads it); then any backup of the board stands.
-      return session.backups.some(
-        (x) =>
-          x.board === b.id &&
-          (b.deviceId === "" || x.deviceId.toUpperCase() === b.deviceId.toUpperCase()),
-      );
-    },
+    hasBackup: () => holdsBackup("any"),
     demo,
     releaseTag: () => release?.tag ?? null,
     releaseLoading: () => releaseLoading,
@@ -912,15 +1117,12 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       void checkBackup();
     },
     chooseLocal() {
-      whenRead(
-        pickLocalFirmware(),
-        (f) => {
-          deps.update({ local: f, localAck: false });
-        },
-        (d) => {
-          runPanel.log("error", d.text);
-        },
-      );
+      const b = current();
+      if (demoMod !== null) {
+        if (b !== null) deps.update(demoMod.sampleFirmware(b));
+        return;
+      }
+      takeFile(pickLocalFirmware());
     },
     async copy(text) {
       try {
@@ -932,8 +1134,12 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     },
   };
 
-  /** Hand a backup file to the user. The dialog's button gives the save picker a fresh gesture. */
-  async function save(name: string, bytes: Uint8Array): Promise<string> {
+  /**
+   * Hand a backup file to the user. The dialog's button gives the save picker a fresh gesture.
+   * `relied`: the run goes on to change the node, so a download, which the page can't follow, needs
+   * the user's word that the file is there.
+   */
+  async function save(name: string, bytes: Uint8Array, relied: boolean): Promise<string> {
     await ui.instruct({
       title: "Save the backup file",
       body: name.startsWith(UNVERIFIED_NAME)
@@ -941,7 +1147,15 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         : `Choose where to keep ${name}. Keep it somewhere you can find again: it is the way back if something goes wrong.`,
       action: "Save file…",
     });
-    return saveFile(name, bytes);
+    if (!relied) return saveFile(name, bytes);
+    return saveFile(name, bytes, () =>
+      ui.confirm({
+        title: "Is the backup file saved?",
+        body: `Your browser downloads ${name}, but the page can't see whether it arrives. Look for it in your downloads folder now. The run goes on to change the node, and this file is the way back.`,
+        action: "Yes, it is there",
+        cancel: "No",
+      }),
+    );
   }
 
   /** nRF52: Connect showed the USB ids only; an action's identify read the drive. Show those facts. */
@@ -950,6 +1164,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     const full = c.driver.identity;
     // identify reads no version: keep what Connect read (`stale` covers a write since).
     if (full !== null) {
+      delete c.paused;
       c.identity = { ...full, version: full.version ?? c.identity.version ?? null };
       return;
     }
@@ -967,14 +1182,131 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     c.identity = { ...c.identity, facts };
   }
 
-  async function begin(): Promise<void> {
+  /**
+   * A run may have changed the node: the partition table that Connect read says nothing now, and
+   * neither does what was said about a file that goes by it.
+   */
+  function forgetTable(c: Connected): void {
+    if (c.identity.espTable === undefined) return;
+    const kept = { ...c.identity };
+    delete kept.espTable;
+    c.identity = kept;
+    if (state.local === null) return;
+    state.fileCheck = null;
+    void checkFile(state.local);
+  }
+
+  /** Whether a backup holds the node's app, and whether the page could prove it whole. */
+  function worthOf(
+    board: UiBoard,
+    b: SessionBackup | null,
+  ): Pick<SealedBackup, "hasApp" | "unverified"> {
+    const app = em.boards().find((b) => b.name === board.id)?.app.addr;
+    const hasApp =
+      demo ||
+      board.chip !== "nRF52840" ||
+      (b !== null && app !== undefined && appToPutBack(b.files, app) !== undefined);
+    return { hasApp, unverified: b?.unverified !== undefined };
+  }
+
+  /** A backup that can't stand in for `kept`: it is unverified, or has no app, and `kept` isn't. */
+  function holdsLess(b: Pick<SealedBackup, "hasApp" | "unverified">, kept: SealedBackup): boolean {
+    return (b.unverified && !kept.unverified) || (kept.hasApp && !b.hasApp);
+  }
+
+  /**
+   * Keep what "Put the old firmware back" needs: a copy of the backup file just saved. Once a run
+   * has begun to change the node, its earlier copy stays: a later run backs up what a stopped write
+   * left. So does a verified one, which an unverified one can't stand in for, and one that holds
+   * the app, which one without can't.
+   */
+  function keepSealed(board: UiBoard, name: string, bytes: Uint8Array, passphrase: string): void {
+    // The newest one is what this run has just read and saved. The demo has none.
+    const b = session.current(board.id, null);
+    const next: SealedBackup = {
+      boardId: board.id,
+      deviceId: b?.deviceId ?? board.deviceId,
+      name,
+      bytes: bytes.slice(),
+      // Not awaited: the run is waiting for this save to return.
+      savedSha256: sha256Hex(bytes),
+      passphrase,
+      ...worthOf(board, b),
+      wrote: false,
+    };
+    const kept = state.sealed;
+    if (
+      kept !== null &&
+      sameId(kept.deviceId, next.deviceId) &&
+      (kept.wrote || holdsLess(next, kept))
+    ) {
+      return;
+    }
+    state.sealed = next;
+  }
+
+  /**
+   * A run is about to rely on the backup in this tab. A kept copy of another save is out of date
+   * then, unless a run has written since it was taken or the newer one holds less: that one stays
+   * the good copy.
+   */
+  async function dropStaleSealed(board: UiBoard): Promise<void> {
+    const kept = state.sealed;
+    const used = session.current(board.id, board.deviceId === "" ? null : board.deviceId);
+    if (kept === null || kept.wrote || used === null) return;
+    if (holdsLess(worthOf(board, used), kept)) return;
+    if ((await kept.savedSha256) !== used.savedSha256) state.sealed = null;
+  }
+
+  /**
+   * What a run of the other view leaves behind; its page says how it went. `harmless`: the user
+   * backed out before the run had begun to change the node.
+   */
+  function otherEnded(
+    run: OtherRunNow,
+    snapshot: UiState,
+    how: { done: true; backup: SavedBackup | null } | { done: false; harmless: boolean },
+  ): void {
+    if (run.does === "back") {
+      const d = state.otherDone;
+      if (d === null) return;
+      if (how.done) {
+        const unverified = state.sealed?.unverified === true;
+        Object.assign(state, { sealed: null, otherDone: { ...d, back: "done", unverified } });
+      } else if (!how.harmless) state.otherDone = { ...d, back: "stopped" };
+      return;
+    }
+    if (!how.done) return;
+    const boot = run.tab === "bootloader" ? run.boot : null;
+    Object.assign(state, {
+      otherDone: { file: snapshot.local?.name ?? "", backup: how.backup, boot, back: "no" },
+      // `sealed` has its own; nothing else needs them now.
+      pw1: "",
+      pw2: "",
+      local: null,
+      fileCheck: null,
+    });
+  }
+
+  /** Without `other`: the action of the Install view's tab. */
+  async function begin(other?: MappedRun & Pick<OtherRunNow, "does">): Promise<void> {
     const board = current();
     if (!board || state.running) return;
     if (demoMod === null && conn === null) return;
     const controller = new AbortController();
     abort = controller;
-    const tab = state.tab;
-    const snapshot = { ...state, wipe: { ...state.wipe } };
+    const tab = other?.tab ?? state.tab;
+    const from = other?.state ?? state;
+    const snapshot = { ...from, wipe: { ...from.wipe } };
+    const mine: OtherRunNow | null =
+      other === undefined
+        ? null
+        : { does: other.does, tab, boot: otherBoot(board, snapshot)?.kind ?? null };
+    const title =
+      mine === null
+        ? runTitle(tab, board)
+        : `${mine.does === "back" ? "Put the old firmware back" : OTHER_TITLE} · ${board.name}`;
+    runningTab = tab;
     // An install of a release on an untested board: the result asks for a report.
     const untestedInstall =
       tab === "install" && board.status === "untested" && snapshot.src === "release";
@@ -985,6 +1317,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
         const outcome = await demoMod.runDemo({
           board,
           tab,
+          title,
           state: snapshot,
           ui,
           view: runPanel,
@@ -998,7 +1331,15 @@ export async function mountApp(root: HTMLElement): Promise<void> {
             updateMap();
           },
         });
-        if (outcome.status === "done" && outcome.backup) state.lastBk = outcome.backup;
+        if (outcome.status === "done") {
+          if (outcome.backup) {
+            state.lastBk = outcome.backup;
+            if (mine !== null) {
+              keepSealed(board, outcome.backup.name, new Uint8Array(1), snapshot.pw1);
+            }
+          }
+          if (mine !== null) otherEnded(mine, snapshot, { done: true, backup: outcome.backup });
+        }
         started = outcome.status !== "declined";
         return;
       }
@@ -1012,7 +1353,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       ui.setSteps(
         board.chip === "nRF52840" ? (tab === "install" ? INSTALL_STEPS : ACTION_STEPS) : null,
       );
-      runPanel.begin(runTitle(tab, board), []);
+      runPanel.begin(title, []);
       runPanel.log(
         "info",
         board.deviceId === ""
@@ -1034,8 +1375,13 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           renderDevice();
         }
       };
+      // Whether the run had begun to change the node when it ended.
+      let wrote = false;
       const ctx: typeof runCtx = {
         ...runCtx,
+        wrote: () => {
+          wrote = true;
+        },
         log: (level, text) => {
           runCtx.log(level, text);
           syncDevice();
@@ -1045,7 +1391,10 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           syncDevice();
         },
       };
+      const saveIt = (name: string, bytes: Uint8Array): Promise<string> =>
+        save(name, bytes, tab === "install" || tab === "bootloader");
       try {
+        if (tab === "install" && !snapshot.backupFirst) await dropStaleSealed(board);
         const out = await runAction(tab, {
           board,
           state: snapshot,
@@ -1053,14 +1402,26 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           driver: c.driver,
           session,
           ctx,
-          save,
+          save:
+            mine?.does === "flash"
+              ? async (name, bytes) => {
+                  const chosen = await saveIt(name, bytes);
+                  keepSealed(board, chosen, bytes, snapshot.pw1);
+                  return chosen;
+                }
+              : saveIt,
         });
+        wrote = out.wrote;
         if (out.backup) state.lastBk = out.backup;
+        if (mine !== null) otherEnded(mine, snapshot, { done: true, backup: out.backup });
+        // The node is no longer as the other view left it.
+        else if (out.wrote) Object.assign(state, { sealed: null, otherDone: null });
         if (out.wrote) {
           c.stale = true;
           setNow(c, null);
         }
         refreshIdentity(c);
+        delete c.paused;
         runPanel.log("info", "Finished.");
         runPanel.finish("done");
         if (untestedInstall) {
@@ -1074,9 +1435,15 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           );
         }
       } catch (e) {
-        const d = describeError(e);
+        const d = describeError(e, null, wrote);
+        // Sending the tool that reads an nRF52840 was cut short, or it is still in place of the app.
+        wrote ||=
+          (e instanceof DeviceError && e.state === "interrupted") || nrfDriver?.mode === "maint";
         // Stopped mid bootloader update: what the panel showed of the node is out of date.
         if (d.code === "E_OTAFIX_PAUSED") c.stale = true;
+        if (mine !== null) {
+          otherEnded(mine, snapshot, { done: false, harmless: d.kind === "cancelled" && !wrote });
+        }
         // Disconnect does not start a node whose write was cut short, and may have no link left to
         // start one after another failure.
         if (e instanceof DeviceError) {
@@ -1088,6 +1455,7 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           );
         }
         refreshIdentity(c);
+        if (d.code === "E_OTAFIX_PAUSED") c.paused = true;
         if (d.kind === "failed") {
           runPanel.log("error", d.text);
           if (d.code !== null) runPanel.log("info", `Details: ${d.code}`);
@@ -1108,6 +1476,10 @@ export async function mountApp(root: HTMLElement): Promise<void> {
           runPanel.finish("stopped");
         }
       }
+      if (wrote) {
+        if (state.sealed !== null) state.sealed.wrote = true;
+        forgetTable(c);
+      }
     } catch (e) {
       const d = describeError(e);
       runPanel.log("error", d.text);
@@ -1117,11 +1489,18 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       abort = null;
       state.running = false;
       state.rpass = "";
-      Object.assign(state, bootAsksAfterRun(state));
+      // The other view keeps showing which bootloader was chosen: a retry must not lose it.
+      Object.assign(
+        state,
+        bootAsksAfterRun(state),
+        mine === null || view === "install" ? {} : { bootChoice: state.bootChoice },
+      );
       rel.setBusy(false);
       renderAll();
       // The button that started the run was rebuilt; put focus on the result.
-      if (started) document.getElementById("run-title")?.focus();
+      const shown = mine !== null && view === "other" ? state.otherDone : null;
+      if (started && shown !== null && shown.back !== "stopped") focusBoard();
+      else if (started) document.getElementById("run-title")?.focus();
     }
   }
 
@@ -1150,8 +1529,11 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       "div",
       { class: "wrap" },
       boardList.element,
+      otherLink,
       deviceHost,
       actionHost,
+      otherHost,
+      said,
       runPanel.element,
       h(
         "div",
@@ -1174,9 +1556,28 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       ? null
       : journalBanner(
           pending,
-          finishBoard === null ? null : () => chooseBoard(finishBoard, "bootloader"),
+          finishBoard === null
+            ? null
+            : () => {
+                const chosen = chooseBoard(finishBoard, "bootloader");
+                // The tabs are on the Install view.
+                if (chosen && view === "other") location.hash = VIEW_HREF.install;
+                return chosen;
+              },
         );
-  fill(root, header(rel, "h1", "install"), banner, note, mainEl);
+  fill(root, header(rel, "h1", view), banner, note, mainEl);
+  showView();
+  window.addEventListener("hashchange", followView);
+  // A file dropped beside its box would make the browser open it and leave the page.
+  window.addEventListener("dragover", (e) => {
+    if (e.defaultPrevented || e.dataTransfer?.types.includes("Files") !== true) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "none";
+  });
+  window.addEventListener("drop", (e) => {
+    if (e.dataTransfer?.types.includes("Files") === true) e.preventDefault();
+  });
   renderAll();
   void loadList();
+  return true;
 }

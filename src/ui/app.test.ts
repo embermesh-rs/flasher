@@ -6,10 +6,14 @@ import { loadEm } from "../../test/load-em";
 import { catalogBoards } from "../catalog/boards";
 import { DeviceError } from "../drivers/types";
 import { OpError } from "../ops/common";
-import { JOURNAL_KEY } from "../ops/session";
+import { JOURNAL_KEY, sha256Hex } from "../ops/session";
+import type { SessionBackup } from "../ops/types";
+import { FsaError } from "../transport/fsa";
 import { parseBootInfo } from "../wasm/em";
+import type { runAction as runActionType } from "./actions";
 import { mountApp } from "./app";
 import { holdNode } from "./tab-lock";
+import { UserCancelledError } from "./userport";
 
 const fake = vi.hoisted(() => ({
   close: vi.fn<() => Promise<void>>(),
@@ -27,6 +31,9 @@ const fake = vi.hoisted(() => ({
   pickLocalFirmware: vi.fn(),
   openBackupFile: vi.fn(),
   parseBackup: vi.fn(),
+  saveFile:
+    vi.fn<(name: string, bytes: Uint8Array, arrived?: () => Promise<boolean>) => Promise<string>>(),
+  inspectFile: vi.fn(),
 }));
 
 vi.mock("../drivers", async (original) => ({
@@ -80,7 +87,9 @@ vi.mock("./files", async (original) => ({
 vi.mock("../transport/fsa", async (original) => ({
   ...(await original<typeof import("../transport/fsa")>()),
   openBackupFile: fake.openBackupFile,
+  saveFile: fake.saveFile,
 }));
+vi.mock("./inspect-file", () => ({ inspectFile: fake.inspectFile }));
 vi.mock("../backup/archive", async (original) => ({
   ...(await original<typeof import("../backup/archive")>()),
   parseBackup: fake.parseBackup,
@@ -120,6 +129,8 @@ beforeEach(async () => {
   fake.manifestGate = null;
   fake.moreFiles = [];
   fake.close.mockImplementation(() => Promise.resolve());
+  fake.saveFile.mockImplementation((name) => Promise.resolve(name));
+  fake.inspectFile.mockResolvedValue({ ok: true, kind: "full", namesBoard: false, text: "Fits." });
   fake.loadReleaseTags.mockImplementation(() => Promise.resolve(["v1.0.0.1"]));
   fake.createDriver.mockImplementation((board: unknown) =>
     Promise.resolve({
@@ -1102,5 +1113,524 @@ describe("folded sections", () => {
     key("tab-backup").click();
     key("tab-install").click();
     expect(fold("fold-local").open).toBe(false);
+  });
+});
+
+describe("Flash other firmware", () => {
+  const PASS = "passphrase of node A";
+  const place = { search: "", hash: "" };
+  type Input = Parameters<typeof runActionType>[1];
+  const lastRun = (): [string, Input] => {
+    const call = fake.runAction.mock.lastCall as [string, Input] | undefined;
+    if (call === undefined) throw new Error("no run");
+    return call;
+  };
+  function go(hash: string): void {
+    place.hash = hash;
+    windowListeners.get("hashchange")?.(new Event("hashchange"));
+  }
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 4; i++) await flush();
+  }
+  async function open(id = TESTED): Promise<void> {
+    go("#/other");
+    key("other-board").value = id;
+    key("other-board").dispatch("change");
+    await connect();
+  }
+  async function chooseFile(): Promise<void> {
+    fake.pickLocalFirmware.mockResolvedValue({ name: "own.bin", bytes: new Uint8Array(4) });
+    key("other-file").click();
+    await settle();
+  }
+  /** A run that saves `bytes` as its backup, then ends as `end` says. */
+  function savesThen(byte: number, end: () => Promise<unknown>): void {
+    fake.runAction.mockImplementationOnce(async (_tab: string, i: Input) => {
+      const saving = i.save(`backup-${String(byte)}.embackup`, new Uint8Array(3).fill(byte));
+      await flush();
+      need(doc.body.byText("BUTTON", "Save file\u2026"), "save button").click();
+      await saving;
+      return end();
+    });
+  }
+  async function flashIt(): Promise<void> {
+    type("pw1", PASS);
+    type("pw2", PASS);
+    key("other-go").click();
+    await settle();
+    await settle();
+  }
+  const wrote = (): Promise<unknown> => Promise.resolve({ wrote: true, backup: null });
+  const stopped = (): Promise<unknown> =>
+    Promise.reject(new DeviceError("SERIAL_LOST", "interrupted", "Gone."));
+
+  beforeEach(async () => {
+    place.hash = "";
+    vi.stubGlobal("location", place);
+    await mount();
+  });
+
+  it("keeps the connection between the views, with its own title, nav and focus", async () => {
+    await pick(TESTED);
+    await connect();
+    go("#/other");
+    expect(doc.title).toBe("Flash other firmware - EmberMesh Flasher");
+    expect(doc.activeElement).toBe(byId("other-h"));
+    expect(byId("other").textContent).toContain("Runs other firmware now.");
+    expect(device().hidden).toBe(true);
+    expect(actions().hidden).toBe(true);
+    const current = root.all().find((e) => e.attrs.get("aria-current") === "page");
+    expect(current?.textContent).toBe("Other firmware");
+    go("#/");
+    expect(doc.title).toBe("EmberMesh Flasher");
+    expect(doc.activeElement).toBe(byId("device-h"));
+    expect(byId("other").hidden).toBe(true);
+    expect(key("tab-install").attrs.get("aria-selected")).toBe("true");
+    expect(fake.createDriver).toHaveBeenCalledTimes(1);
+    expect(fake.close).not.toHaveBeenCalled();
+  });
+
+  it("opens on this view from the address, and ignores other routes", async () => {
+    place.hash = "#/other";
+    await mount();
+    expect(listShown()).toBe(false);
+    expect(byId("other").hidden).toBe(false);
+    go("#/backup");
+    expect(byId("other").hidden).toBe(false);
+  });
+
+  it("flashes the chosen file, says it is done, and puts the first backup back", async () => {
+    await open();
+    await chooseFile();
+    expect(byId("other").textContent).toContain("Fits.");
+    savesThen(1, wrote);
+    await flashIt();
+    expect(lastRun()[0]).toBe("install");
+    expect(lastRun()[1].state).toMatchObject({ src: "local", keep: false, backupFirst: true });
+    expect(doc.activeElement).toBe(byId("other-done-h"));
+    expect(byId("other").textContent).toContain("backup-1.embackup, saved");
+
+    fake.runAction.mockImplementationOnce(wrote);
+    key("other-back").click();
+    await settle();
+    const [tab, i] = lastRun();
+    expect(tab).toBe("restore");
+    expect(i.state).toMatchObject({ clone: false, rpass: PASS });
+    expect(i.state.bk?.bytes).toEqual(new Uint8Array(3).fill(1));
+    expect(byId("other-done-h").textContent).toBe("The old firmware is back");
+  });
+
+  it("keeps the first backup when a stopped write is run again, and the file and passphrase", async () => {
+    await open();
+    await chooseFile();
+    savesThen(1, stopped);
+    await flashIt();
+    expect(byId("other").textContent).toContain("own.bin");
+    expect(byId("other").textContent).toContain("Keep backup-1.embackup");
+    expect(key("pw1").attrs.get("value")).toBe(PASS);
+    savesThen(2, wrote);
+    key("other-go").click();
+    await settle();
+    await settle();
+    fake.runAction.mockImplementationOnce(stopped);
+    key("other-back").click();
+    await settle();
+    expect(lastRun()[1].state.bk?.bytes).toEqual(new Uint8Array(3).fill(1));
+    // Cut short: still there to try again.
+    expect(byId("other-done-h").textContent).toBe("The old firmware is not back yet");
+    expect(q('[data-key="other-back"]')).not.toBeNull();
+  });
+
+  it("forgets the backup, its passphrase and the file on Disconnect", async () => {
+    await open();
+    await chooseFile();
+    savesThen(1, stopped);
+    await flashIt();
+    key("disconnect").click();
+    expect(doc.activeElement).toBe(byId("other-h"));
+    await connect();
+    expect(byId("other").textContent).not.toContain("backup-1.embackup");
+    expect(byId("other").textContent).not.toContain("own.bin");
+    expect(key("pw1").attrs.get("value") ?? "").toBe("");
+  });
+
+  it("drops the copy once a run of the Install view has changed the node", async () => {
+    await open();
+    await chooseFile();
+    savesThen(1, stopped);
+    await flashIt();
+    go("#/");
+    fake.runAction.mockImplementationOnce(wrote);
+    key("go").click();
+    await settle();
+    go("#/other");
+    expect(byId("other").textContent).not.toContain("backup-1.embackup");
+  });
+
+  it("asks for a release on an nRF52840, and shows the picker for it", async () => {
+    fake.loadReleaseTags.mockResolvedValue([]);
+    await mount();
+    fake.createDriver.mockImplementation((board: unknown) => Promise.resolve(nrfDriver(board)));
+    const rel = (): FakeElement => need(q(".rel"), "release picker");
+    await open("lilygo-techo");
+    expect(byId("other-plan").textContent).toContain("needs a tool from an EmberMesh release");
+    expect(rel().hidden).toBe(false);
+    go("#/other");
+    key("disconnect").click();
+    await open(TESTED);
+    expect(byId("other-plan").textContent).toBe("Choose a firmware file.");
+    expect(rel().hidden).toBe(true);
+  });
+
+  const RAK = "rak3401-1w";
+  /** A page with a RAK3401 that has the old bootloader, and what makes a run pause past it. */
+  async function oldBootloader(): Promise<() => Promise<unknown>> {
+    const bootloader = {
+      name: "OTAFIX",
+      version: "0.9.2-OTAFIX2.3-BP1.4",
+      boardId: "B",
+      softdevice: "S140 6.1.1",
+      upstreamUrl: "",
+      upstreamSha256: "",
+    };
+    fake.moreFiles = [{ path: "o.zip", board: RAK, role: null, kind: "otafix-dfu", bootloader }];
+    const journal = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (k: string) => journal.get(k) ?? null,
+      setItem: (k: string, v: string) => journal.set(k, v),
+      removeItem: (k: string) => journal.delete(k),
+    });
+    fake.createDriver.mockImplementation((board: unknown) => {
+      // The drive as read before the update: the old bootloader.
+      const bootInfoText = "UF2 Bootloader 0.6.1\nModel: R\nBoard-ID: B\n";
+      return Promise.resolve({
+        ...nrfDriver(board),
+        bootInfoText,
+        bootInfo: parseBootInfo(bootInfoText),
+      });
+    });
+    await mount();
+    return () => {
+      journal.set(
+        JOURNAL_KEY,
+        JSON.stringify({ op: "otafix", board: RAK, step: "double-press reset" }),
+      );
+      return Promise.reject(new OpError("E_OTAFIX_PAUSED", "Paused."));
+    };
+  }
+
+  it("offers to finish a bootloader update that paused, without connecting again", async () => {
+    const pause = await oldBootloader();
+    await open(RAK);
+    await chooseFile();
+    key("other-boot-otafix").dispatch("change");
+    savesThen(1, pause);
+    await flashIt();
+    expect(lastRun()[0]).toBe("bootloader");
+    expect(lastRun()[1].state).toMatchObject({ bootChoice: "otafix", blFw: "local" });
+    expect(byId("other").textContent).toContain("2. Finish the bootloader update");
+    expect(key("other-go").attrs.has("aria-disabled")).toBe(false);
+  });
+
+  it("offers it on the Bootloader tab too, without connecting again", async () => {
+    const pause = await oldBootloader();
+    await pick(RAK);
+    await connect();
+    key("tab-bootloader").click();
+    expect(key("go").textContent).not.toContain("Finish");
+    type("pw1", PASS);
+    type("pw2", PASS);
+    fake.runAction.mockImplementationOnce(pause);
+    key("go").click();
+    await settle();
+    expect(lastRun()[0]).toBe("bootloader");
+    expect(key("go").textContent).toContain("Finish bootloader update");
+    expect(fake.createDriver).toHaveBeenCalledTimes(1);
+  });
+
+  /** As the operation: the backup that is saved next is in the session, read from `deviceId`. */
+  function held(i: Input, over: Partial<SessionBackup>, app = 0x20): void {
+    const files = new Map([["app.bin", new Uint8Array(8).fill(app)]] as const);
+    const b = { board: i.board.id, deviceId: "N1", files, savedSha256: "00", ...over };
+    i.session.backups.push(b);
+  }
+  /** Connect to an nRF52840 and choose a file; the driver, to change what it says. */
+  async function openNrf(): Promise<{ deviceId: string | null; mode: string }> {
+    let d = { deviceId: null as string | null, mode: "app" };
+    fake.createDriver.mockImplementation((board: unknown) => {
+      d = Object.assign(nrfDriver(board), d);
+      return Promise.resolve(d);
+    });
+    await open("lilygo-techo");
+    await chooseFile();
+    return d;
+  }
+  /** Save a backup of `deviceId`, then begin to write (or not) and end as `end` says. */
+  function runs(
+    byte: number,
+    over: Partial<SessionBackup>,
+    writes: boolean,
+    end: () => Promise<unknown>,
+    app?: number,
+  ): void {
+    fake.runAction.mockImplementationOnce(async (_tab: string, i: Input) => {
+      held(i, over, app);
+      const saving = i.save(`backup-${String(byte)}.embackup`, new Uint8Array(3).fill(byte));
+      await flush();
+      need(doc.body.byText("BUTTON", "Save file\u2026"), "save button").click();
+      await saving;
+      if (writes) i.ctx.wrote?.();
+      return end();
+    });
+  }
+  const declined = (): Promise<unknown> => Promise.reject(new OpError("E_CANCELLED", "Cancelled."));
+  async function again(): Promise<void> {
+    key("other-go").click();
+    await settle();
+    await settle();
+  }
+  const shown = (): string => byId("other").textContent;
+  const logged = (): string[] =>
+    run()
+      .all()
+      .map((e) => e.textContent);
+
+  it("keeps the newer backup when the run of the first one wrote nothing", async () => {
+    await openNrf();
+    runs(1, {}, false, declined);
+    await flashIt();
+    runs(2, {}, true, wrote);
+    await again();
+    expect(shown()).toContain("backup-2.embackup brings back the old firmware");
+  });
+
+  it("does not let an unverified backup take the place of a verified one", async () => {
+    await openNrf();
+    runs(1, {}, false, declined);
+    await flashIt();
+    runs(2, { unverified: "maint" }, true, wrote);
+    await again();
+    expect(shown()).toContain("backup-1.embackup brings back the old firmware");
+  });
+
+  it("keeps the backup of the node that is there after a swap, not the first one", async () => {
+    const d = await openNrf();
+    d.deviceId = "N1";
+    runs(1, {}, true, stopped);
+    await flashIt();
+    d.deviceId = "N2";
+    runs(2, { deviceId: "N2" }, true, wrote);
+    await again();
+    expect(shown()).toContain("backup-2.embackup brings back the old firmware");
+    fake.runAction.mockImplementationOnce(wrote);
+    key("other-back").click();
+    await settle();
+    expect(lastRun()[1].state.bk?.bytes).toEqual(new Uint8Array(3).fill(2));
+  });
+
+  /** A run saves B1 and stops before writing; the Backup tab may then save another. */
+  async function flashWithTabBackup(savedAgain: boolean): Promise<void> {
+    const sha1 = await sha256Hex(new Uint8Array(3).fill(1));
+    await open();
+    await chooseFile();
+    runs(1, { deviceId: "AA:BB:CC:DD:EE:FF", savedSha256: sha1 }, false, declined);
+    await flashIt();
+    if (savedAgain) {
+      go("#/");
+      fake.runAction.mockImplementationOnce((_tab: string, i: Input) => {
+        held(i, { deviceId: "AA:BB:CC:DD:EE:FF", savedSha256: "another" });
+        return Promise.resolve({ wrote: false, backup: null });
+      });
+      key("tab-backup").click();
+      type("pw1", PASS);
+      type("pw2", PASS);
+      key("go").click();
+      await settle();
+      go("#/other");
+    }
+    key("other-tab-backup").click();
+    fake.runAction.mockImplementationOnce(wrote);
+    key("other-go").click();
+    await vi.waitFor(() => {
+      expect(byId("other-done-h")).toBeDefined();
+    });
+    expect(lastRun()[1].state.backupFirst).toBe(false);
+  }
+
+  it("drops the kept copy when the run relies on a backup saved after it", async () => {
+    await flashWithTabBackup(true);
+    expect(shown()).not.toContain("backup-1.embackup");
+    expect(shown()).toContain("Restore on the Install page brings back the old firmware");
+    expect(q('[data-key="other-back"]')).toBeNull();
+  });
+
+  it("keeps the copy when the run relies on that very backup", async () => {
+    await flashWithTabBackup(false);
+    expect(shown()).toContain("backup-1.embackup brings back the old firmware");
+    expect(q('[data-key="other-back"]')).not.toBeNull();
+  });
+
+  it.each([
+    ["the first run wrote", {}, true],
+    ["the newer one is unverified", { unverified: "unknown" }, false],
+  ] as const)(
+    "keeps the first copy when the run relies on a newer backup, but %s",
+    async (_why, over, firstWrote) => {
+      await openNrf();
+      runs(1, {}, firstWrote, firstWrote ? stopped : declined);
+      await flashIt();
+      runs(2, { ...over, savedSha256: "another" }, false, declined);
+      await again();
+      key("other-tab-backup").click();
+      fake.runAction.mockImplementationOnce(wrote);
+      await again();
+      expect(lastRun()[1].state.backupFirst).toBe(false);
+      expect(shown()).toContain("backup-1.embackup brings back the old firmware");
+      expect(q('[data-key="other-back"]')).not.toBeNull();
+    },
+  );
+
+  it("keeps the copy with the app when the next backup of the node has none", async () => {
+    await openNrf();
+    runs(1, { unverified: "unknown" }, false, declined);
+    await flashIt();
+    runs(2, { unverified: "unknown" }, true, wrote, 0xff);
+    await again();
+    expect(shown()).toContain("backup-1.embackup puts back the firmware and data");
+    fake.runAction.mockImplementationOnce(wrote);
+    key("other-back").click();
+    await settle();
+    expect(lastRun()[1].state.bk?.bytes).toEqual(new Uint8Array(3).fill(1));
+  });
+
+  it("does not offer the old firmware when the backup holds none", async () => {
+    await openNrf();
+    runs(1, { unverified: "blank" }, true, wrote, 0xff);
+    await flashIt();
+    expect(byId("other-done-h").textContent).toBe("The new firmware is on the node");
+    expect(shown()).toContain("backup-1.embackup holds the data that was on the node");
+    expect(q('[data-key="other-back"]')).toBeNull();
+  });
+
+  it("says what an unverified backup can bring back, also once it has", async () => {
+    await openNrf();
+    runs(1, { unverified: "unknown" }, true, wrote);
+    await flashIt();
+    expect(shown()).toContain("a part may be missing");
+    fake.runAction.mockImplementationOnce(wrote);
+    key("other-back").click();
+    await settle();
+    expect(byId("other-done-h").textContent).toBe("The backup is back on the node");
+    expect(shown()).toContain("couldn't tell whether they were complete");
+  });
+
+  it("a way back that is cancelled is harmless only before it has written", async () => {
+    await openNrf();
+    runs(1, {}, true, wrote);
+    await flashIt();
+    const advice = "Install: Cancelled. Reconnect it and restore your backup.";
+    const closes =
+      (writes: boolean) =>
+      (_tab: string, i: Input): Promise<never> => {
+        if (writes) i.ctx.wrote?.();
+        const cause = new UserCancelledError();
+        return Promise.reject(new DeviceError("X", "in-bootloader", advice, { cause }));
+      };
+    fake.runAction.mockImplementationOnce(closes(false));
+    key("other-back").click();
+    await settle();
+    expect(byId("other-done-h").textContent).toBe("The new firmware is on the node");
+    fake.runAction.mockImplementationOnce(closes(true));
+    key("other-back").click();
+    await settle();
+    expect(byId("other-done-h").textContent).toBe("The old firmware is not back yet");
+    expect(logged()).toContain(advice);
+    expect(q('[data-key="other-back"]')).not.toBeNull();
+  });
+
+  it("checks the file again without the node's table once a run may have changed it", async () => {
+    const espTable = new Uint8Array(4);
+    fake.createDriver.mockImplementation((board: unknown) =>
+      Promise.resolve({
+        board,
+        connect: () =>
+          Promise.resolve({ firmware: "foreign", deviceId: "AA", facts: [], espTable }),
+        close: fake.close,
+      }),
+    );
+    await mount();
+    await open();
+    await chooseFile();
+    expect(fake.inspectFile.mock.lastCall?.slice(2)).toEqual([espTable, true]);
+    savesThen(1, declined);
+    await flashIt();
+    expect(fake.inspectFile).toHaveBeenCalledTimes(1);
+    fake.inspectFile.mockResolvedValue({ ok: false, code: "E", text: "Not on this node." });
+    runs(2, { deviceId: "AA" }, true, stopped);
+    await again();
+    expect(fake.inspectFile).toHaveBeenCalledTimes(2);
+    expect(fake.inspectFile.mock.lastCall?.slice(2)).toEqual([undefined, true]);
+    expect(shown()).toContain("Not on this node.");
+    expect(key("other-go").attrs.get("aria-disabled")).toBe("true");
+  });
+
+  it.each([
+    ["Yes, it is there", true],
+    ["No", false],
+  ])("a backup that was only downloaded needs the user's word: %s", async (label, goesOn) => {
+    fake.saveFile.mockImplementationOnce(async (name, _bytes, arrived) => {
+      if ((await arrived?.()) !== true) throw new FsaError("E_NOT_SAVED", "It was not saved.");
+      return name;
+    });
+    await open();
+    await chooseFile();
+    let saved = false;
+    savesThen(1, () => {
+      saved = true;
+      return wrote();
+    });
+    await flashIt();
+    expect(saved).toBe(false);
+    expect(doc.body.textContent).toContain("Look for it in your downloads folder now.");
+    need(doc.body.byText("BUTTON", label), label).click();
+    await settle();
+    await settle();
+    expect(saved).toBe(goesOn);
+    if (goesOn) expect(byId("other-done-h").textContent).toBe("The new firmware is on the node");
+    else expect(logged()).toContain("It was not saved.");
+  });
+
+  it("asks that for the Bootloader tab, and not for Back up", async () => {
+    for (const [tab, asks] of [
+      ["bootloader", true],
+      ["backup", false],
+    ] as const) {
+      await oldBootloader();
+      await pick(RAK);
+      await connect();
+      key(`tab-${tab}`).click();
+      type("pw1", PASS);
+      type("pw2", PASS);
+      savesThen(1, declined);
+      key("go").click();
+      await settle();
+      expect(typeof fake.saveFile.mock.lastCall?.[2]).toBe(asks ? "function" : "undefined");
+    }
+  });
+
+  it("does not let a file dropped beside the box open in the browser", () => {
+    const drag = (types: string[]): Event & { dataTransfer: { dropEffect: string } } =>
+      Object.assign(new Event("dragover", { cancelable: true }), {
+        dataTransfer: { types, dropEffect: "copy" },
+      });
+    for (const [type, types, prevented] of [
+      ["dragover", ["Files"], true],
+      ["drop", ["Files"], true],
+      ["dragover", ["text/plain"], false],
+    ] as const) {
+      const e = drag([...types]);
+      windowListeners.get(type)?.(e);
+      expect(e.defaultPrevented).toBe(prevented);
+    }
   });
 });
