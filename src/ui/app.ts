@@ -1254,7 +1254,7 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
     const kept = state.sealed;
     const used = session.current(board.id, board.deviceId === "" ? null : board.deviceId);
     if (kept === null || kept.wrote || used === null) return;
-    if (holdsLess(worthOf(board, used), kept)) return;
+    if (sameId(kept.deviceId, used.deviceId) && holdsLess(worthOf(board, used), kept)) return;
     if ((await kept.savedSha256) !== used.savedSha256) state.sealed = null;
   }
 

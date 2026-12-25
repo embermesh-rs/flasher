@@ -1490,6 +1490,33 @@ describe("Flash other firmware", () => {
     },
   );
 
+  it("drops the kept copy when the run relies on another node's backup, whatever it holds", async () => {
+    await openNrf();
+    runs(1, {}, false, declined);
+    await flashIt();
+    go("#/");
+    fake.runAction.mockImplementationOnce((_tab: string, i: Input) => {
+      held(i, { deviceId: "N2", unverified: "unknown", savedSha256: "another" });
+      return Promise.resolve({ wrote: false, backup: null });
+    });
+    key("tab-backup").click();
+    type("pw1", PASS);
+    type("pw2", PASS);
+    key("go").click();
+    await settle();
+    go("#/other");
+    key("other-tab-backup").click();
+    fake.runAction.mockImplementationOnce(wrote);
+    key("other-go").click();
+    // The page hashes the kept copy first, which takes real time.
+    await vi.waitFor(() => {
+      expect(byId("other-done-h")).toBeDefined();
+    });
+    expect(lastRun()[1].state.backupFirst).toBe(false);
+    expect(shown()).not.toContain("backup-1.embackup");
+    expect(q('[data-key="other-back"]')).toBeNull();
+  });
+
   it("keeps the copy with the app when the next backup of the node has none", async () => {
     await openNrf();
     runs(1, { unverified: "unknown" }, false, declined);
