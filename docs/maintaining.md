@@ -80,9 +80,10 @@ list, and the page offers the newest 10 releases that are published (not drafts;
 carry `manifest.json` and `manifest.json.sig`, and have a tag of the form `vA.B.C.D` or
 `vA.B.C.D-rc.N`, and are at or above `"minimum"` in `firmware.json`. They are sorted by the version in
 the tag (a final release above its release candidates), not by publication date. The newest final
-release is labelled "latest" and loads first. Release candidates above it are labelled "pre-release",
-and the page never calls one an update for a node on a final. Only while there is no final release
-does the newest candidate take its place. The tag alone decides which is which, not GitHub's
+release is labelled "latest" and loads first. Release candidates are listed only when the user ticks
+"Show release candidates", and are labelled "release candidate"; the page never calls one newer than
+a final an update for a node on that final. While there is no final release, all candidates are
+listed and the newest takes the final's place. The tag alone decides which is which, not GitHub's
 pre-release flag. GitHub's list holds ten releases, so after ten candidates the final would drop off
 it: the page also reads `/firmware/latest.json` (GitHub's `releases/latest`), and keeps the final on
 the list. It waits at most 3 seconds for that file, then goes on without it. Next to the selected version the page shows the `created` date of its signed manifest, and a
@@ -317,5 +318,5 @@ and backups hold private keys, so write them to a private directory and delete t
 3. If the release changed em-web, run `node scripts/update-em-web.mjs <tag>`, check the release's images
    (section 2, "The images of the release") and commit the diff.
 4. Run `npm run lint && npm run typecheck && npm test && npm run build`.
-5. After the proxy's list cache expires (5 minutes), open the site, choose the release, check the badge
+5. After the proxy's list cache expires (5 minutes), open the site, choose the release (tick "Show release candidates" for an `-rc.<n>`), check the badge
    says **Manifest signed**, and try a board on the bench.

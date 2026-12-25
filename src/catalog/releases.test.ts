@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { defaultTag, loadReleaseTags, ReleaseListError, tagLabels } from "./releases";
+import {
+  canHideCandidates,
+  defaultTag,
+  listedTags,
+  loadReleaseTags,
+  ReleaseListError,
+  tagLabels,
+} from "./releases";
 
 const rel = (tag: string, day: number, o: { draft?: boolean; sig?: boolean } = {}) => ({
   tag_name: tag,
@@ -226,24 +233,52 @@ describe("the latest final release", () => {
 });
 
 describe("the picker's default and labels", () => {
-  it("selects the newest final and marks what is newer as a pre-release", () => {
-    const tags = ["v1.19.0.2-rc.2", "v1.19.0.2-rc.1", "v1.19.0.1", "v1.19.0.1-rc.7"];
+  const tags = ["v1.19.0.2-rc.2", "v1.19.0.2-rc.1", "v1.19.0.1", "v1.19.0.1-rc.7"];
+
+  it("selects the newest final and marks every release candidate, also an older one", () => {
     expect(defaultTag(tags)).toBe("v1.19.0.1");
     expect(tagLabels(tags).map((t) => t.label)).toEqual([
-      "v1.19.0.2-rc.2 (pre-release)",
-      "v1.19.0.2-rc.1 (pre-release)",
+      "v1.19.0.2-rc.2 (release candidate)",
+      "v1.19.0.2-rc.1 (release candidate)",
       "v1.19.0.1 (latest)",
-      "v1.19.0.1-rc.7",
+      "v1.19.0.1-rc.7 (release candidate)",
+    ]);
+    expect(tagLabels(tags).map((t) => t.candidate)).toEqual([true, true, false, true]);
+  });
+
+  it("leaves an older final unmarked", () => {
+    expect(tagLabels(["v1.19.0.2", "v1.19.0.1"]).map((t) => t.label)).toEqual([
+      "v1.19.0.2 (latest)",
+      "v1.19.0.1",
     ]);
   });
 
-  it("falls back to the newest candidate while there is no final", () => {
-    const tags = ["v1.19.0.1-rc.7", "v1.19.0.1-rc.6"];
-    expect(defaultTag(tags)).toBe("v1.19.0.1-rc.7");
-    expect(tagLabels(tags).map((t) => t.label)).toEqual([
-      "v1.19.0.1-rc.7 (latest)",
-      "v1.19.0.1-rc.6",
+  it("lists only the finals until the candidates are asked for", () => {
+    expect(canHideCandidates(tags)).toBe(true);
+    expect(listedTags(tags, false)).toEqual(["v1.19.0.1"]);
+    expect(listedTags(tags, true)).toEqual(tags);
+  });
+
+  it("has nothing to hide without candidates", () => {
+    const finals = ["v1.19.0.2", "v1.19.0.1"];
+    expect(canHideCandidates(finals)).toBe(false);
+    expect(listedTags(finals, false)).toEqual(finals);
+  });
+
+  it("lists the candidates and takes the newest while there is no final", () => {
+    const only = ["v1.19.0.1-rc.7", "v1.19.0.1-rc.6"];
+    expect(canHideCandidates(only)).toBe(false);
+    expect(listedTags(only, false)).toEqual(only);
+    expect(defaultTag(only)).toBe("v1.19.0.1-rc.7");
+    expect(tagLabels(only).map((t) => t.label)).toEqual([
+      "v1.19.0.1-rc.7 (latest, release candidate)",
+      "v1.19.0.1-rc.6 (release candidate)",
     ]);
+  });
+
+  it("copes with an empty list", () => {
+    expect(canHideCandidates([])).toBe(false);
+    expect(listedTags([], false)).toEqual([]);
     expect(defaultTag([])).toBeUndefined();
     expect(tagLabels([])).toEqual([]);
   });

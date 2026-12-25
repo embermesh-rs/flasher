@@ -71,6 +71,8 @@
   --vioTint: light-dark(#ede7fb, #251d3b);
   --amber: light-dark(#c2410c, #fb923c);
   --amberTint: light-dark(#fff1e6, #33200f);
+  --yellow: light-dark(#713f12, #fde047);
+  --yellowTint: light-dark(#fef08a, #3b2f07);
   --red: light-dark(#c8102e, #f87171);
   --redTint: light-dark(#fde8eb, #3a1519);
   --ok: light-dark(#15803d, #4ade80);
@@ -222,6 +224,28 @@ summary:focus-visible,
   font-size: 14px;
   color: var(--mute);
 }
+/* The label and badge set their own display, which would otherwise override `hidden`. */
+.rel [hidden] {
+  display: none;
+}
+.rel-rcs {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  cursor: pointer;
+}
+.rel-rcs input {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  accent-color: var(--vio);
+}
+.rel option.rc {
+  background: var(--yellowTint);
+  color: var(--yellow);
+}
 .badge {
   display: inline-flex;
   align-items: center;
@@ -235,6 +259,11 @@ summary:focus-visible,
 .b-ok {
   background: var(--okTint);
   color: var(--ok);
+}
+/* Not a warning: a release candidate. */
+.b-rc {
+  background: var(--yellowTint);
+  color: var(--yellow);
 }
 .b-warn {
   background: var(--amberTint);

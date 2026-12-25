@@ -1032,39 +1032,177 @@ describe("a file of one's own", () => {
 });
 
 describe("the release picker", () => {
+  const FINAL = "v1.0.0.1";
+  const RC = "v1.0.0.2-rc.1";
+  const OLD_RC = "v1.0.0.1-rc.2";
   const options = (): string[] =>
     byId("release")
       .all()
       .map((o) => o.textContent);
   const note = (): string => byId("release-note").textContent;
-
-  it("loads the newest final, not a newer pre-release, and does not call that one newer", async () => {
-    fake.loadReleaseTags.mockResolvedValue(["v1.0.0.2-rc.1", "v1.0.0.1", "v1.0.0.1-rc.2"]);
+  const box = (): FakeElement => byId("release-rcs");
+  const row = (): FakeElement => need(q(".rel-rcs"), "candidates row");
+  const badge = (): FakeElement =>
+    need(
+      root.all().find((e) => e.tagName === "SPAN" && e.textContent === "Release candidate"),
+      "candidate badge",
+    );
+  const choose = async (tag: string): Promise<void> => {
+    byId("release").value = tag;
+    byId("release").dispatch("change");
+    await flush();
+  };
+  const show = async (on: boolean): Promise<void> => {
+    box().checked = on;
+    box().dispatch("change");
+    await flush();
+    await flush();
+  };
+  async function listing(tags: string[]): Promise<void> {
+    fake.loadReleaseTags.mockResolvedValue(tags);
     await mount();
-    expect(options()).toEqual([
-      "v1.0.0.2-rc.1 (pre-release)",
-      "v1.0.0.1 (latest)",
-      "v1.0.0.1-rc.2",
-    ]);
-    expect(byId("release").value).toBe("v1.0.0.1");
-    expect(note()).toBe("Released 2026-01-01.");
+  }
 
-    const choose = async (tag: string): Promise<void> => {
-      byId("release").value = tag;
-      byId("release").dispatch("change");
-      await flush();
-    };
-    await choose("v1.0.0.2-rc.1");
+  it("lists only finals at first, with an unticked box to show the candidates", async () => {
+    await listing([RC, FINAL, OLD_RC]);
+    expect(options()).toEqual(["v1.0.0.1 (latest)"]);
+    expect(byId("release").value).toBe(FINAL);
+    expect(row().hidden).toBe(false);
+    expect(row().textContent).toBe("Show release candidates");
+    expect(row().attrs.get("for")).toBe("release-rcs");
+    expect(box().checked).toBe(false);
+    expect(box().disabled).toBe(false);
+    expect(badge().hidden).toBe(true);
     expect(note()).toBe("Released 2026-01-01.");
-    await choose("v1.0.0.1-rc.2");
-    expect(note()).toBe("Released 2026-01-01. A newer release is available (v1.0.0.1).");
   });
 
-  it("loads the newest pre-release while there is no final", async () => {
-    fake.loadReleaseTags.mockResolvedValue(["v1.0.0.1-rc.2", "v1.0.0.1-rc.1"]);
-    await mount();
-    expect(options()).toEqual(["v1.0.0.1-rc.2 (latest)", "v1.0.0.1-rc.1"]);
+  it("lists every offered tag when ticked, without changing the selection", async () => {
+    await listing([RC, FINAL, OLD_RC]);
+    await show(true);
+    expect(options()).toEqual([
+      "v1.0.0.2-rc.1 (release candidate)",
+      "v1.0.0.1 (latest)",
+      "v1.0.0.1-rc.2 (release candidate)",
+    ]);
+    expect(
+      byId("release")
+        .all()
+        .map((o) => o.attrs.get("class") ?? null),
+    ).toEqual(["rc", null, "rc"]);
+    expect(byId("release").value).toBe(FINAL);
+  });
+
+  it("does not load a manifest again for a tick that keeps the selection", async () => {
+    await listing([RC, FINAL, OLD_RC]);
+    const status = (): string => need(q(".rel"), "release controls").textContent;
+    await show(true);
+    expect(status()).toContain("Manifest signed");
+    fake.manifestGate = new Promise<void>(() => undefined);
+    await show(false);
+    await show(true);
+    expect(status()).toContain("Manifest signed");
+    expect(status()).not.toContain("Checking manifest");
+  });
+
+  it("labels a selected candidate, and points only an older one at the latest final", async () => {
+    await listing([RC, FINAL, OLD_RC]);
+    await show(true);
+    await choose(RC);
+    expect(badge().hidden).toBe(false);
+    expect(note()).toBe("Released 2026-01-01.");
+    await choose(OLD_RC);
+    expect(badge().hidden).toBe(false);
+    expect(note()).toBe("Released 2026-01-01. A newer release is available (v1.0.0.1).");
+    await choose(FINAL);
+    expect(badge().hidden).toBe(true);
+  });
+
+  it("goes back to the latest final and loads it when unticked on a candidate", async () => {
+    await listing([RC, FINAL, OLD_RC]);
+    await show(true);
+    await choose(OLD_RC);
+    box().focus();
+    await show(false);
+    expect(options()).toEqual(["v1.0.0.1 (latest)"]);
+    expect(byId("release").value).toBe(FINAL);
+    expect(badge().hidden).toBe(true);
+    // The note is the one of the final's manifest: it was loaded.
+    expect(note()).toBe("Released 2026-01-01.");
+    expect(doc.activeElement).toBe(box());
+  });
+
+  it("only shortens the list when unticked on a final, also an older one", async () => {
+    await listing(["v1.0.0.3-rc.1", "v1.0.0.2", FINAL]);
+    await show(true);
+    await choose(FINAL);
+    await show(false);
+    expect(options()).toEqual(["v1.0.0.2 (latest)", FINAL]);
+    expect(byId("release").value).toBe(FINAL);
+  });
+
+  it("has no box while there is no final, and labels the selected candidate", async () => {
+    await listing(["v1.0.0.1-rc.2", "v1.0.0.1-rc.1"]);
+    expect(options()).toEqual([
+      "v1.0.0.1-rc.2 (latest, release candidate)",
+      "v1.0.0.1-rc.1 (release candidate)",
+    ]);
     expect(byId("release").value).toBe("v1.0.0.1-rc.2");
+    expect(row().hidden).toBe(true);
+    expect(badge().hidden).toBe(false);
+  });
+
+  it("has no box without candidates", async () => {
+    await listing(["v1.0.0.2", FINAL]);
+    expect(row().hidden).toBe(true);
+    expect(badge().hidden).toBe(true);
+  });
+
+  it("is off and hidden while the list loads, and keeps its tick over a Retry", async () => {
+    let arrive: (tags: string[]) => void = () => undefined;
+    fake.loadReleaseTags
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockReturnValueOnce(new Promise((done) => (arrive = done)));
+    await mount();
+    expect(row().hidden).toBe(true);
+    expect(badge().hidden).toBe(true);
+    box().checked = true;
+    key("release-retry").click();
+    expect(box().disabled).toBe(true);
+    expect(row().hidden).toBe(true);
+    arrive([RC, FINAL]);
+    await flush();
+    await flush();
+    expect(box().disabled).toBe(false);
+    expect(box().checked).toBe(true);
+    expect(options()).toEqual(["v1.0.0.2-rc.1 (release candidate)", "v1.0.0.1 (latest)"]);
+    expect(byId("release").value).toBe(FINAL);
+  });
+
+  it("is off during a run", async () => {
+    await listing([RC, FINAL]);
+    let end: (v: unknown) => void = () => undefined;
+    fake.runAction.mockReturnValue(new Promise((done) => (end = done)));
+    await pick(TESTED);
+    await connect();
+    key("tab-backup").click();
+    type("pw1", "passphrase of node A");
+    type("pw2", "passphrase of node A");
+    key("go").click();
+    await flush();
+    expect(box().disabled).toBe(true);
+    expect(byId("release").disabled).toBe(true);
+    end({ wrote: false });
+    await flush();
+    await flush();
+    expect(box().disabled).toBe(false);
+  });
+
+  it("starts unticked again after a reload", async () => {
+    await listing([RC, FINAL]);
+    await show(true);
+    await mount();
+    expect(box().checked).toBe(false);
+    expect(options()).toEqual(["v1.0.0.1 (latest)"]);
   });
 });
 
