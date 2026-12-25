@@ -46,6 +46,7 @@ import {
   isNrf54,
   leaveNrf,
   planConfirmAsks,
+  restartAfter,
   sessionBackupFor,
   takeBackup,
   unproven,
@@ -971,6 +972,6 @@ async function confirmAndInstall(
       }
     }
     run.step("reset", false);
-    await d.reset(ctx);
+    await restartAfter(d, "Installed", ctx);
   });
 }

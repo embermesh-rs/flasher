@@ -517,6 +517,28 @@ export async function leaveNrf(d: DeviceDriver, ctx: RunCtx): Promise<boolean> {
   }
 }
 
+/**
+ * The last step of a run whose writes are all done and checked: restart the node. An ESP32-S3 on
+ * its own USB that does not restart, or a Stop here, takes nothing from what was written, so it is
+ * reported, not raised. `done`: what the run did, as in "Installed". Elsewhere `reset` may still
+ * have work to do (nRF52: put the app back), and a failure is the run's.
+ */
+export async function restartAfter(d: DeviceDriver, done: string, ctx: RunCtx): Promise<void> {
+  if (!isEsp(d) || d.board.usb === "uart-bridge") {
+    await d.reset(ctx);
+    return;
+  }
+  try {
+    await d.reset(ctx);
+  } catch (e) {
+    ctx.log("info", `Restart: ${messageOf(e)}`);
+    ctx.log(
+      "warn",
+      `${done} and checked, but the board did not restart. Press RST (or unplug it and plug it in) to start it.`,
+    );
+  }
+}
+
 /** What an unverified backup's file name starts with. */
 export const UNVERIFIED_NAME = "UNVERIFIED-";
 /** What the `source` line in its board.txt starts with. */

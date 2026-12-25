@@ -436,6 +436,50 @@ describe("Finish bootloader update, after two runs in one connection", () => {
   });
 });
 
+describe("what Connect said the node is doing", () => {
+  const WAITS = "Waiting for you";
+  /** Connect to a node that waits, and run an action (which one does not matter here). */
+  async function act(outcome: () => Promise<unknown>): Promise<void> {
+    fake.createDriver.mockImplementation((board: unknown) =>
+      Promise.resolve({
+        board,
+        connect: () =>
+          Promise.resolve({
+            firmware: "foreign",
+            deviceId: "AA:BB:CC:DD:EE:FF",
+            facts: [{ label: "Now", value: WAITS }],
+          }),
+        close: fake.close,
+      }),
+    );
+    await pick(TESTED);
+    await connect();
+    expect(device().textContent).toContain(WAITS);
+    key("tab-backup").click();
+    type("pw1", "passphrase of node A");
+    type("pw2", "passphrase of node A");
+    fake.runAction.mockImplementationOnce(outcome);
+    key("go").click();
+    await flush();
+    await flush();
+    expect(fake.runAction).toHaveBeenCalledTimes(1);
+  }
+
+  it("goes after a write, finished or cut short", async () => {
+    await act(() => Promise.resolve({ wrote: true, backup: null }));
+    expect(device().textContent).not.toContain(WAITS);
+    fake.runAction.mockClear();
+    await mount();
+    await act(() => Promise.reject(new DeviceError("SERIAL_LOST", "interrupted", "Gone.")));
+    expect(device().textContent).not.toContain(WAITS);
+  });
+
+  it("stays after an action that wrote nothing", async () => {
+    await act(() => Promise.reject(new DeviceError("ESP_TIMEOUT", "untouched", "No answer.")));
+    expect(device().textContent).toContain(WAITS);
+  });
+});
+
 describe("the backup of a node that had no app", () => {
   it.each([
     ["erased", 0xff, false],
@@ -766,7 +810,10 @@ describe("connecting again", () => {
     vi.useFakeTimers();
     try {
       key("connect").click();
-      await vi.advanceTimersByTimeAsync(2000);
+      // An ESP32-S3's close() can take 3 s.
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(fake.createDriver).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(500);
       expect(fake.createDriver).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();

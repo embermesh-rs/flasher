@@ -3,7 +3,7 @@
 // (APPROTECT), so its FICR id is unreadable until ERASEALL has run; then the id is read again and
 // compared with the backup's before anything is written.
 import type { DeviceDriver, RunCtx } from "../drivers/types";
-import { OpError, Run, ask, begin, isEsp, isNrf54 } from "./common";
+import { OpError, Run, ask, begin, isEsp, isNrf54, restartAfter } from "./common";
 import { recoverAsk } from "./esp-board";
 import { openBackup } from "./unproven";
 import type { RecoverRequest, Session } from "./types";
@@ -86,7 +86,7 @@ export async function recover(
       run.step("write", true);
       await d.writeData(writes, ctx, { skipPreRead: true });
       run.step("reset", false);
-      await d.reset(ctx);
+      await restartAfter(d, "Recovered", ctx);
     });
   } finally {
     for (const f of parsed.files.values()) f.fill(0);

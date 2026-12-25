@@ -7,7 +7,7 @@ import { flash } from "../../src/ops/flash";
 import { makeBackup, newSession } from "../../src/ops/session";
 import { BOARD, BONDS, LFS, appImage, mergedImage } from "./esp-image";
 import { foreignMerged, foreignTable } from "./esp-image-foreign";
-import { MAC, makeCtx, type FakeEsp } from "./fake-driver";
+import { FakeEsp, MAC, makeCtx } from "./fake-driver";
 import { archiveOf, foreignFlash, journal, oursFlash, useOps } from "./setup";
 import { verified } from "./verified";
 
@@ -68,6 +68,45 @@ describe("flash, verified image", () => {
     expect(d.flash.slice(BONDS.addr, BONDS.addr + BONDS.len)).toEqual(bonds);
     expect(d.flash.slice(LFS.addr, LFS.addr + LFS.len)).toEqual(lfs);
     expect(journal()).toBeNull();
+  });
+
+  it("a board that does not restart after it is a warning, not a failure", async () => {
+    const d = oursFlash();
+    d.failOn = {
+      method: "reset",
+      error: new DeviceError("ESP_RESET_FAILED", "interrupted", "Reset: no answer."),
+    };
+    const t = makeCtx();
+    await flash(d, { image: await release(), role: null, keepData: true }, newSession(), t.ctx);
+    expect(journal()).toBeNull();
+    const warn = t.logs.filter((l) => l.level === "warn").map((l) => l.text);
+    expect(warn.at(-1)).toContain(
+      "Installed and checked, but the board did not restart. Press RST",
+    );
+  });
+
+  it("a Stop during the restart does not make it an interrupted write", async () => {
+    const d = oursFlash();
+    const t = makeCtx();
+    d.reset = () => {
+      t.ac.abort();
+      return Promise.reject(new DeviceError("SERIAL_ABORTED", "interrupted", "Cancelled."));
+    };
+    await flash(d, { image: await release(), role: null, keepData: true }, newSession(), t.ctx);
+    expect(journal()).toBeNull();
+  });
+
+  it("behind a USB-UART bridge a failed reset still fails the run", async () => {
+    const t = makeCtx();
+    const base = oursFlash();
+    const d = new FakeEsp(base.flash, { ...base.board, usb: "uart-bridge" });
+    d.failOn = {
+      method: "reset",
+      error: new DeviceError("ESP_RESET_FAILED", "interrupted", "Reset: no answer."),
+    };
+    await expect(
+      flash(d, { image: await release(), role: null, keepData: true }, newSession(), t.ctx),
+    ).rejects.toMatchObject({ code: "ESP_RESET_FAILED" });
   });
 
   it("takes the app from a verified .ota body when the release has one", async () => {

@@ -31,7 +31,7 @@ import {
   standInChecks,
   standInTableKind,
 } from "../esp-boards";
-import { FakeSerial, asPort, asSerial, type FakePort } from "../transport/fake-serial";
+import { FakePort, FakeSerial, asPort, asSerial } from "../transport/fake-serial";
 import { appDesc, emberTable, otaEntry } from "./esp-fixtures";
 
 const FLASH = 0x40_0000; // 4 MiB
@@ -52,6 +52,27 @@ const board: BoardInfo = {
   ],
 };
 
+const OPTION1 = 0x6000_812c;
+const WDTCONFIG0 = 0x6000_8098;
+const WDTCONFIG1 = 0x6000_809c;
+const WDTWPROTECT = 0x6000_80b0;
+
+/** The watchdog reset, as writes: clear force-download, unlock, timeout, enable. No lock. */
+const WATCHDOG = [
+  [OPTION1, 0, 1],
+  [WDTWPROTECT, 0x50d8_3aa1],
+  [WDTCONFIG1, 20000],
+  [WDTCONFIG0, 0xd000_0102],
+];
+
+/** A native USB port across a reset: it drops off the bus and comes back. */
+function restarts(port: FakePort): () => void {
+  return () => {
+    port.unplug();
+    port.replug();
+  };
+}
+
 class Hw {
   flash: Uint8Array = new Uint8Array(FLASH).fill(0xff);
   chipName = "ESP32-S3";
@@ -68,19 +89,35 @@ class Hw {
   /** The next flash read fails with this. */
   readError: Error | null = null;
   corruptAfterWrite = false;
+  /** Opening this port fails. */
+  badPort: SerialPort | null = null;
+  /** Register writes get no answer. */
+  writeRegHangs = false;
+  /** Register writes are answered once this resolves. */
+  writeRegHold: Promise<void> | null = null;
   onReset: () => void = () => undefined;
   /** eFuse words by address; an Error fails that read. */
   regs = new Map<number, unknown>();
   regReads: number[] = [];
   resetModes: unknown[][] = [];
+  /** Every register write: address, value, and the mask when one is given. */
+  regWrites: number[][] = [];
+  /** A register write to one of these addresses fails with its error. */
+  writeRegErrors = new Map<number, Error>();
   links: EspLink[] = [];
+  /** The port of every session. */
+  ports: SerialPort[] = [];
 
-  factory: EspSessionFactory = (_port, link) => {
+  factory: EspSessionFactory = (port, link) => {
+    this.ports.push(port);
     this.sessions++;
     this.links.push(link);
     const loader: EspLoaderLike = {
       chip: { CHIP_NAME: this.chipName, readMac: () => Promise.resolve(this.mac) },
       main: () => {
+        if (port === this.badPort) {
+          return Promise.reject(new DOMException("Failed to open serial port.", "NetworkError"));
+        }
         return this.connectError ? Promise.reject(this.connectError) : Promise.resolve("ok");
       },
       detectFlashSize: () => Promise.resolve(this.sizeText),
@@ -115,6 +152,18 @@ class Hw {
         this.regReads.push(addr);
         const v = this.regs.get(addr);
         return v instanceof Error ? Promise.reject(v) : Promise.resolve(v);
+      },
+      writeReg: (addr, value, mask) => {
+        this.regWrites.push(mask === undefined ? [addr, value] : [addr, value, mask]);
+        if (this.writeRegHangs) return new Promise(() => undefined);
+        if (this.writeRegHold !== null) return this.writeRegHold;
+        const err = this.writeRegErrors.get(addr);
+        // The watchdog is enabled: the chip goes (a failed write may or may not have got there).
+        if (addr === WDTCONFIG0) {
+          this.resets++;
+          this.onReset();
+        }
+        return err === undefined ? Promise.resolve() : Promise.reject(err);
       },
       after: (...a) => {
         this.resets++;
@@ -154,6 +203,7 @@ function setup(kind: TableKind = { kind: "ours" }): {
   const hw = new Hw();
   const serial = new FakeSerial();
   const port = serial.add(0x303a, 0x1001);
+  hw.onReset = restarts(port);
   const ac = new AbortController();
   const progress: { step: string; done: number; total: number }[] = [];
   const hook: { fn: ((p: { step: string; done: number; total: number }) => void) | null } = {
@@ -181,6 +231,22 @@ function setup(kind: TableKind = { kind: "ours" }): {
     { broker: new PortBroker(asSerial(serial)), session: hw.factory, reacquireGraceMs: 50 },
   );
   return { hw, drv, serial, port, ctx, ac, progress, logs, hook };
+}
+
+/** Another driver on the same hardware, as the page makes at every Connect. */
+function secondDriver(hw: Hw, serial: FakeSerial, onOpen: () => void = () => undefined): Esp32s3 {
+  return new Esp32s3(
+    board,
+    { boards: () => [board], espTableKind: () => ({ kind: "ours" }), espChecks: null },
+    {
+      broker: new PortBroker(asSerial(serial)),
+      session: (p, link) => {
+        onOpen();
+        return hw.factory(p, link);
+      },
+      reacquireGraceMs: 50,
+    },
+  );
 }
 
 async function fails(p: Promise<unknown>): Promise<DeviceError> {
@@ -264,7 +330,7 @@ describe("identify", () => {
 });
 
 describe("connect", () => {
-  it("reads like identify, then hard-resets so the node runs its app again", async () => {
+  it("reads like identify, then resets so the node runs its app again", async () => {
     const { hw, drv, ctx } = setup();
     const id = await drv.connect(ctx);
     expect(id.firmware).toBe("embermesh");
@@ -274,6 +340,42 @@ describe("connect", () => {
     // The next action connects again (and checks the MAC).
     await drv.identify(ctx);
     expect(hw.sessions).toBe(2);
+  });
+
+  it("leaves a node with other firmware, or none, in its loader and usable; close starts it", async () => {
+    for (const kind of [{ kind: "foreign", why: "no ota" }, { kind: "blank" }] as const) {
+      const { hw, drv, ctx } = setup(kind);
+      const id = await drv.connect(ctx);
+      expect(id.firmware).toBe(kind.kind);
+      const now = id.facts.find((f) => f.label === "Now")?.value;
+      if (kind.kind === "foreign") expect(now).toContain("Disconnect starts it again");
+      else expect(now).toBeUndefined();
+      expect(hw.regWrites).toEqual([]);
+      expect(hw.resetModes).toEqual([]);
+      await drv.identify(ctx);
+      await drv.read(["bond.bin"], ctx);
+      expect(hw.sessions).toBe(1);
+      expect(hw.disconnects).toBe(0);
+      await drv.close();
+      expect(hw.regWrites).toEqual(WATCHDOG);
+    }
+  });
+  it("connects without a question when the app comes back with another USB id", async () => {
+    const { hw, drv, ctx, port, serial } = setup();
+    hw.onReset = () => {
+      port.unplug();
+      serial.add(0x303a, 0x4001);
+    };
+    // pickPort rejects in this setup.
+    const id = await drv.connect(ctx);
+    expect(id.facts.map((f) => f.label)).not.toContain("Now");
+  });
+  it("still connects when the board does not restart, and says to press RST", async () => {
+    const { hw, drv, ctx } = setup();
+    hw.writeRegErrors.set(WDTWPROTECT, new Error("boom"));
+    const id = await drv.connect(ctx);
+    expect(id.facts.find((f) => f.label === "Now")?.value).toContain("Press RST");
+    await drv.identify(ctx);
   });
 
   it("reads the booted slot's app descriptor before the one reset, and writes nothing", async () => {
@@ -543,7 +645,128 @@ describe("eraseChip", () => {
 });
 
 describe("reset and re-acquire", () => {
-  it("hard-resets, re-acquires the port and checks the MAC on the next operation", async () => {
+  it("resets by the watchdog: these register writes in order, and no RTS reset", async () => {
+    const { hw, drv, ctx } = setup();
+    await drv.identify(ctx);
+    expect(hw.regWrites).toEqual([]);
+    await drv.reset(ctx);
+    expect(hw.regWrites).toEqual(WATCHDOG);
+    expect(hw.resetModes).toEqual([]);
+  });
+  it("sends the enable value as 0xd0000102, the bytes esptool sends", async () => {
+    const m = await import("esptool-js");
+    const l = new m.ESPLoader({
+      transport: new m.Transport(asPort(new FakeSerial().add(0x303a, 0x1001))),
+      baudrate: 115200,
+    });
+    const sent: number[][] = [];
+    l.command = (_op, data) => {
+      sent.push([...(data ?? [])]);
+      return Promise.resolve([0, Uint8Array.from([0, 0])]);
+    };
+    const value = ((1 << 31) | (5 << 28) | (1 << 8) | 2) >>> 0;
+    expect(value).toBe(WATCHDOG[3]?.[1]);
+    await l.writeReg(WDTCONFIG0, value);
+    expect(sent[0]?.slice(0, 12)).toEqual([
+      0x98, 0x80, 0x00, 0x60, 0x02, 0x01, 0x00, 0xd0, 0xff, 0xff, 0xff, 0xff,
+    ]);
+  });
+  it("does not ask the broker while the old port is still there", async () => {
+    const { hw, drv, ctx, port, serial } = setup();
+    await drv.identify(ctx);
+    let next: FakePort | undefined;
+    hw.onReset = () => {
+      setTimeout(() => {
+        serial.granted.delete(port);
+        port.unplug();
+        next = serial.add(0x303a, 0x1001);
+      }, 50);
+    };
+    await drv.reset(ctx);
+    expect(next).toBeDefined();
+    await drv.identify(ctx);
+    expect(hw.ports[1]).toBe(next);
+  });
+  it("counts a lost reply as a reset when the port went away", async () => {
+    const lost = new Error("Serial data stream stopped: Possible serial noise or corruption.");
+    for (const later of [false, true]) {
+      const { hw, drv, ctx, port } = setup();
+      await drv.identify(ctx);
+      hw.writeRegErrors.set(WDTCONFIG0, lost);
+      if (later) {
+        hw.onReset = () => {
+          setTimeout(() => {
+            port.unplug();
+            setTimeout(() => {
+              port.replug();
+            }, 10);
+          }, 20);
+        };
+      }
+      await drv.reset(ctx);
+      expect(hw.disconnects).toBe(1);
+      await drv.read(["bond.bin"], ctx);
+      expect(hw.sessions).toBe(2);
+    }
+  });
+  it("fails when the chip stays: enable write failed or acknowledged", async () => {
+    for (const err of [new Error("Serial data stream stopped"), null]) {
+      const { hw, drv, ctx } = setup();
+      await drv.identify(ctx);
+      hw.onReset = () => undefined;
+      if (err !== null) hw.writeRegErrors.set(WDTCONFIG0, err);
+      const e = await fails(drv.reset(ctx));
+      expect(e.code).toBe("ESP_RESET_FAILED");
+      expect(e.message).toContain("did not go away");
+      expect(hw.disconnects).toBe(1);
+      // Still in its loader, and still usable.
+      await drv.read(["bond.bin"], ctx);
+      expect(hw.sessions).toBe(2);
+    }
+  }, 15_000);
+  it("a Stop while the port is to go, or to come back, ends the wait and lets go", async () => {
+    for (const goes of [false, true]) {
+      const { hw, drv, ctx, ac, port } = setup();
+      await drv.identify(ctx);
+      hw.onReset = () => {
+        if (goes) port.unplug();
+        setTimeout(() => {
+          ac.abort();
+        }, 5);
+      };
+      const from = Date.now();
+      await drv.reset(ctx);
+      expect(Date.now() - from).toBeLessThan(1000);
+      expect(hw.disconnects).toBe(1);
+      await drv.close();
+      expect(hw.disconnects).toBe(1);
+    }
+  });
+  it("a Stop does not hide that the enable write failed", async () => {
+    const { hw, drv, ctx, ac } = setup();
+    await drv.identify(ctx);
+    hw.writeRegErrors.set(WDTCONFIG0, new Error("boom"));
+    hw.onReset = () => {
+      ac.abort();
+    };
+    expect((await fails(drv.reset(ctx))).code).toBe("ESP_RESET_FAILED");
+    expect(hw.disconnects).toBe(1);
+  });
+  it("resets even when clearing the force-download bit fails", async () => {
+    const { hw, drv, ctx } = setup();
+    await drv.identify(ctx);
+    hw.writeRegErrors.set(OPTION1, new Error("boom"));
+    await drv.reset(ctx);
+    expect(hw.regWrites).toEqual(WATCHDOG);
+  });
+  it("fails when the watchdog cannot be unlocked, and does not enable it", async () => {
+    const { hw, drv, ctx } = setup();
+    await drv.identify(ctx);
+    hw.writeRegErrors.set(WDTWPROTECT, new Error("boom"));
+    expect((await fails(drv.reset(ctx))).code).toBe("ESP_RESET_FAILED");
+    expect(hw.resets).toBe(0);
+  });
+  it("re-acquires the port and checks the MAC on the next operation", async () => {
     const { hw, drv, ctx, port } = setup();
     await drv.identify(ctx);
     hw.onReset = () => {
@@ -567,21 +790,53 @@ describe("reset and re-acquire", () => {
     expect(e.code).toBe("DEVICE_CHANGED");
     expect(hw.disconnects).toBeGreaterThanOrEqual(2);
   });
-  it("falls back to the picker when the port does not come back by itself", async () => {
+  it("asks for nothing when the port does not come back; the next action asks", async () => {
+    // The app shows nothing, or another USB id.
+    for (const pid of [null, 0x4001]) {
+      const { hw, drv, ctx, port, serial } = setup();
+      await drv.identify(ctx);
+      await drv.install(
+        {
+          kind: "esp",
+          writes: [{ addr: 0x10000, data: new Uint8Array(0x1000) }],
+          blankOtadata: null,
+        },
+        ctx,
+      );
+      hw.onReset = () => {
+        port.unplug();
+        if (pid !== null) serial.add(0x303a, pid);
+      };
+      let asked = 0;
+      const next = new FakePort(0x303a, 0x1001, serial);
+      ctx.ui.pickPort = (r) => {
+        asked++;
+        expect(r.filters).toEqual([{ usbVendorId: 0x303a, usbProductId: 0x1001 }]);
+        return Promise.resolve(asPort(next));
+      };
+      await drv.reset(ctx);
+      expect(asked).toBe(0);
+      await drv.identify(ctx);
+      expect(asked).toBe(1);
+      expect(hw.ports[1]).toBe(next);
+    }
+  }, 10_000);
+  it("looks the port up once more when the one it took cannot be opened", async () => {
     const { hw, drv, ctx, port, serial } = setup();
     await drv.identify(ctx);
-    hw.onReset = () => {
-      serial.granted.delete(port);
-      port.unplug();
-    };
-    let asked = 0;
-    ctx.ui.pickPort = (r) => {
-      asked++;
-      expect(r.filters).toEqual([{ usbVendorId: 0x303a, usbProductId: 0x1001 }]);
-      return Promise.resolve(asPort(port));
-    };
     await drv.reset(ctx);
-    expect(asked).toBe(1);
+    // The ROM's port was taken; the app's has replaced it since.
+    port.unplug();
+    const next = serial.add(0x303a, 0x1001);
+    hw.badPort = asPort(port);
+    await drv.identify(ctx);
+    expect(hw.ports.slice(1)).toEqual([port, next]);
+    // Once only.
+    hw.onReset = restarts(next);
+    await drv.reset(ctx);
+    hw.badPort = asPort(next);
+    expect((await fails(drv.identify(ctx))).code).toBe("SERIAL_LOST");
+    expect(hw.ports.slice(3)).toEqual([next, next]);
   });
   it("close releases the session", async () => {
     const { hw, drv, ctx } = setup();
@@ -589,6 +844,86 @@ describe("reset and re-acquire", () => {
     await drv.close();
     expect(hw.disconnects).toBe(1);
     await drv.close();
+    expect(hw.disconnects).toBe(1);
+  });
+  it("close restarts the board it left in the loader, and does not wait for long if the port stays", async () => {
+    const { hw, drv, ctx } = setup();
+    await drv.identify(ctx);
+    await drv.read(["bond.bin"], ctx);
+    expect(hw.regWrites).toEqual([]);
+    hw.onReset = () => undefined;
+    await drv.close();
+    expect(hw.regWrites).toEqual(WATCHDOG);
+    expect(hw.disconnects).toBe(1);
+  });
+  it("a Connect right after close finds the node, not the port that is about to go", async () => {
+    const { hw, drv, ctx, port, serial } = setup({ kind: "foreign", why: "no ota" });
+    await drv.connect(ctx);
+    let next: FakePort | undefined;
+    hw.onReset = () => {
+      setTimeout(() => {
+        port.unplug();
+        setTimeout(() => {
+          next = serial.add(0x303a, 0x1001);
+        }, 50);
+      }, 150);
+    };
+    await drv.close();
+    expect(serial.attached.has(port)).toBe(false);
+    const second = secondDriver(hw, serial);
+    await second.identify(ctx);
+    expect(next).toBeDefined();
+    expect(hw.ports).toEqual([port, next]);
+  });
+  it("a remembered port that cannot be opened is looked up once more; a picked one is not", async () => {
+    const { hw, ctx, port, serial } = setup();
+    let next: FakePort | undefined;
+    const stale = secondDriver(hw, serial, () => {
+      if (next !== undefined) return;
+      port.unplug();
+      next = serial.add(0x303a, 0x1001);
+    });
+    hw.badPort = asPort(port);
+    await stale.identify(ctx);
+    expect(hw.ports).toEqual([port, next]);
+    serial.granted.clear();
+    hw.ports = [];
+    ctx.ui.pickPort = () => Promise.resolve(asPort(port));
+    expect((await fails(secondDriver(hw, serial).identify(ctx))).code).toBe("SERIAL_LOST");
+    expect(hw.ports).toEqual([port]);
+  });
+  it("close writes nothing more once it gave up on the chip", async () => {
+    const { hw, drv, ctx } = setup();
+    await drv.identify(ctx);
+    let answer = (): void => undefined;
+    hw.writeRegHold = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    await drv.close();
+    expect(hw.regWrites).toEqual(WATCHDOG.slice(0, 1));
+    answer();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(hw.regWrites).toEqual(WATCHDOG.slice(0, 1));
+    expect(hw.resets).toBe(0);
+  });
+  it("close neither throws nor hangs when the chip does not answer", async () => {
+    for (const answer of [new Error("boom"), "never"] as const) {
+      const { hw, drv, ctx } = setup();
+      await drv.identify(ctx);
+      if (answer === "never") hw.writeRegHangs = true;
+      else hw.writeRegErrors.set(WDTWPROTECT, answer);
+      await drv.close();
+      expect(hw.resets).toBe(0);
+      expect(hw.disconnects).toBe(1);
+    }
+  });
+  it("close does not restart a board with a write that did not finish", async () => {
+    const { hw, drv, ctx } = setup();
+    await drv.identify(ctx);
+    hw.corruptAfterWrite = true;
+    await fails(drv.writeData([{ file: "bond.bin", data: new Uint8Array(0x8000) }], ctx));
+    await drv.close();
+    expect(hw.regWrites).toEqual([]);
     expect(hw.disconnects).toBe(1);
   });
 });
@@ -629,6 +964,7 @@ function checked(
   const id = b.usbIds?.[0] ?? { vid: 0x303a, pid: 0x1001 };
   const serial = new FakeSerial();
   const port = serial.add(id.vid, id.pid);
+  if (b.usb !== "uart-bridge") hw.onReset = restarts(port);
   const picks: { purpose: string; filters: SerialPortFilter[] }[] = [];
   const logs: string[] = [];
   const ac = new AbortController();
@@ -873,6 +1209,31 @@ describe("a session that broke", () => {
 });
 
 describe("an unplug", () => {
+  it("of a node that waits in its loader: the next action finds it again", async () => {
+    const { hw, drv, ctx, port } = setup({ kind: "foreign", why: "no ota" });
+    await drv.connect(ctx);
+    port.unplug();
+    port.replug();
+    await drv.identify(ctx);
+    expect(hw.sessions).toBe(2);
+    expect(hw.disconnects).toBe(1);
+  });
+  it("in the middle of an action fails it, and writes nothing to what is plugged in now", async () => {
+    const { hw, drv, ctx, port } = setup();
+    await drv.identify(ctx);
+    port.unplug();
+    port.replug();
+    const data = new Uint8Array(0x8000);
+    const e = await fails(drv.writeData([{ file: "bond.bin", data }], ctx));
+    expect(e.code).toBe("SERIAL_LOST");
+    expect(e.message).toContain("went away");
+    expect(hw.sessions).toBe(1);
+    expect(hw.writes).toEqual([]);
+    await drv.identify(ctx);
+    port.unplug();
+    await drv.close();
+    expect(hw.regWrites).toEqual([]);
+  });
   it("drops the dead port after a failed connect on USB-Serial-JTAG", async () => {
     const hw = new Hw();
     const serial = new FakeSerial();
@@ -946,7 +1307,21 @@ describe("behind a USB-UART bridge (Heltec V3)", () => {
     const v4 = checked(V4, { psram: "none" });
     await fails(v4.drv.identify(v4.ctx));
     await v4.drv.startApp();
+    await v4.drv.close();
     expect(v4.hw.resetModes).toEqual([]);
+    expect(v4.hw.regWrites).toEqual([]);
+    // Refused by the operations, from what identify read: its firmware is for another board.
+    const other = checked(SUPREME, { flash: nodeFlash(SUPREME.flashSize, appFor(projectOf(V3))) });
+    expect((await other.drv.identify(other.ctx)).espNode?.gate).toBe("E_ESP_OTHER_BOARD");
+    await other.drv.close();
+    expect(other.hw.regWrites).toEqual([]);
+    // Connect leaves it in its loader too, and says how to start it. Table: this board's own.
+    const own = checked(V4, { flash: nodeFlash(V4.flashSize, appFor(projectOf(G2))) });
+    const id = await own.drv.connect(own.ctx);
+    expect(id.espNode?.gate).toBe("E_ESP_OTHER_BOARD");
+    expect(id.facts.find((f) => f.label === "Now")?.value).toContain("Press RST to start it");
+    await own.drv.close();
+    expect(own.hw.regWrites).toEqual([]);
   });
   it("startApp and close start the app, once, but not after a write that did not finish", async () => {
     const a = checked(V3);
@@ -992,6 +1367,7 @@ describe("behind a USB-UART bridge (Heltec V3)", () => {
     const { drv, ctx, picks, hw } = checked(V3);
     await drv.connect(ctx);
     expect(hw.resetModes).toEqual([["custom_reset", undefined, "D0|R1|W100|R0"]]);
+    expect(hw.regWrites).toEqual([]);
     await drv.read(["bond.bin"], ctx);
     expect(picks).toHaveLength(1);
     expect(hw.sessions).toBe(2);
@@ -1023,10 +1399,11 @@ describe("behind a USB-UART bridge (Heltec V3)", () => {
     await drv.identify(ctx);
     expect(picks).toHaveLength(2);
   });
-  it("USB-Serial-JTAG boards keep the hard reset and the port search", async () => {
+  it("USB-Serial-JTAG boards get the watchdog reset and the port search", async () => {
     const { drv, ctx, hw, picks } = checked(G2);
     await drv.connect(ctx);
-    expect(hw.resetModes).toEqual([["hard_reset"]]);
+    expect(hw.regWrites).toEqual(WATCHDOG);
+    expect(hw.resetModes).toEqual([]);
     expect(hw.links).toEqual([{ bridge: false }]);
     expect(picks).toEqual([]);
   });

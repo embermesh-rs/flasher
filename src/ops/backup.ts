@@ -10,6 +10,7 @@ import {
   ask,
   begin,
   cleanupCtx,
+  isEsp,
   isNrf,
   isNrf54,
   leaveNrf,
@@ -81,6 +82,13 @@ export async function backup(
           `The backup is saved, but the node could not be restarted: ${messageOf(e)}`,
         );
       }
+    }
+    // Left in its loader, so that its data stays as backed up.
+    if (isEsp(d) && d.board.usb !== "uart-bridge") {
+      ctx.log(
+        "info",
+        "The node waits and does not run its firmware. Disconnect, or press RST, to start it.",
+      );
     }
     return b;
   });

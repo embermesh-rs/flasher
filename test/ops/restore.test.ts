@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { localImage, type VerifiedImage } from "../../src/catalog/manifest";
+import { DeviceError } from "../../src/drivers/types";
 import { boards, boardText, packArchive } from "../../src/wasm/em";
 import { restore } from "../../src/ops/restore";
 import { newSession } from "../../src/ops/session";
@@ -42,6 +43,22 @@ describe("restore", () => {
     // writeData verifies what it wrote: no second full read after it.
     expect(d.calls).toEqual(["identify", "read", "read", "writeData", "reset"]);
     expect(journal()).toBeNull();
+  });
+
+  it("a board that does not restart after it is a warning, not a failure", async () => {
+    const { bytes, session } = await archiveOf(oursFlash(5));
+    for (const b of session.backups) b.forFinish = true;
+    const d = oursFlash(9);
+    d.failOn = {
+      method: "reset",
+      error: new DeviceError("ESP_RESET_FAILED", "interrupted", "Reset: no answer."),
+    };
+    const t = makeCtx();
+    await restore(d, req(bytes), session, t.ctx);
+    expect(journal()).toBeNull();
+    expect(session.backups.some((b) => b.forFinish === true)).toBe(false);
+    const warn = t.logs.filter((l) => l.level === "warn").map((l) => l.text);
+    expect(warn.at(-1)).toContain("Restored and checked, but the board did not restart. Press RST");
   });
 
   it("data-only: writes bond then lfs only and leaves the app", async () => {

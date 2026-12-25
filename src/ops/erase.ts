@@ -13,6 +13,7 @@ import {
   boardFileNames,
   isNrf,
   leaveNrf,
+  restartAfter,
   saveBackup,
   takeBackup,
 } from "./common";
@@ -106,6 +107,6 @@ export async function erase(
       );
     }
     run.step("reset", false);
-    await d.reset(ctx);
+    await restartAfter(d, "Erased", ctx);
   });
 }
