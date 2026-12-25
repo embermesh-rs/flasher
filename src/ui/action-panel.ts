@@ -22,7 +22,7 @@ import {
   passphraseProblem,
   skipBackupChosen,
 } from "./rules";
-import { describeError } from "./errors";
+import { fileDownload, fileName, firmwareFiles } from "./firmware-files";
 import { verifyLines } from "./restore-text";
 import { updateHint } from "./update-hint";
 import { ACK_WHY_TEXT, ackBlocks, needsUntestedAck } from "./untested";
@@ -133,25 +133,15 @@ function roleChoice(
 }
 
 /**
- * What the release has for this board but the page cannot install, with a link to it; null when that
- * is nothing. Names the manifest gives go in as text.
+ * What the release has for this board but the page cannot install, with where to download it; null
+ * when that is nothing. Names the manifest gives go in as text.
  */
 function notOfferedLine(roles: readonly string[], tag: string | null): HTMLElement | null {
   if (roles.length === 0 || tag === null) return null;
   return h(
     "p",
     { class: "hint", "data-key": "not-offered" },
-    `This release also has firmware for this board that this page cannot install yet: ${roles.map(roleName).join(", ")}. `,
-    h(
-      "a",
-      {
-        href: `https://github.com/embermesh-rs/embermesh/releases/tag/${encodeURIComponent(tag)}`,
-        target: "_blank",
-        rel: "noopener",
-        "data-key": "not-offered-link",
-      },
-      "Find it in the release (GitHub, opens in a new tab)",
-    ),
+    `This release also has firmware for this board that this page cannot install yet: ${roles.map(roleName).join(", ")}. The files are under "Download the firmware".`,
   );
 }
 
@@ -360,56 +350,19 @@ function localFileBox(s: UiState, deps: ActionDeps): HTMLElement {
   );
 }
 
-/**
- * The button that saves a wipe UF2 of the loaded release. The file is fetched and checked against
- * the signed manifest first; a failure is shown next to the button and nothing is saved.
- */
-function wipeDownload(
-  name: string,
-  path: string,
-  note: string | null,
-  deps: ActionDeps,
-): HTMLElement {
-  const button = h(
-    "button",
-    { type: "button", class: "btn small", "data-key": "wipe-uf2" },
-    `Download ${name}`,
-  );
-  // The board this file is for: a late answer must not show on another one.
-  const boardId = deps.getState().boardId;
-  const stillHere = (): boolean => deps.getState().boardId === boardId;
-  const status = h("p", { class: "hint", role: "status" }, note ?? "");
-  button.addEventListener("click", () => {
-    button.disabled = true;
-    status.textContent = "Checking the file against the signed release…";
-    deps
-      .downloadVerified(path, name)
-      .then(() => {
-        status.textContent = "";
-        if (note !== null && stillHere()) deps.update({ wipeNote: null });
-      })
-      .catch((e: unknown) => {
-        // Kept in the state, so a re-render does not lose it.
-        const text = `Not saved: ${describeError(e).text}`;
-        status.textContent = text;
-        if (stillHere()) deps.update({ wipeNote: text });
-      })
-      .finally(() => {
-        button.disabled = false;
-      });
-  });
-  return h("div", {}, button, status);
-}
-
 /** The wipe UF2 of the loaded release with its warnings, or null when there is none. */
 export function wipeUf2Field(
   board: UiBoard,
   tag: string | null,
-  note: string | null,
   deps: ActionDeps,
 ): HTMLElement | null {
   if (!board.wipeUf2 || tag === null) return null;
-  const name = board.wipeUf2.slice(board.wipeUf2.lastIndexOf("/") + 1);
+  const name = fileName(board.wipeUf2);
+  const file = fileDownload(deps, {
+    path: board.wipeUf2,
+    key: "wipe-uf2",
+    text: `Download ${name}`,
+  });
   return h(
     "div",
     { class: "field" },
@@ -424,7 +377,7 @@ export function wipeUf2Field(
       { class: "warn danger" },
       h("b", {}, "Back up first: this erases identity and contacts."),
     ),
-    wipeDownload(name, board.wipeUf2, note, deps),
+    h("div", {}, file.button, file.status),
   );
 }
 
@@ -785,6 +738,16 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
       );
     }
     side.push(flashMapFold());
+    // The chosen role's files, and those of roles that cannot be chosen above.
+    const files = firmwareFiles(
+      board,
+      deps.releaseTag(),
+      deps,
+      (r) => r === role || !board.roles.some((chosen) => chosen === r),
+    );
+    if (files !== null) {
+      side.push(fold(host, "fold-download", "Download the firmware", false, files));
+    }
     if (!deps.demo) {
       side.push(
         fold(
@@ -1444,7 +1407,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
         ),
       );
     }
-    body.push(wipeUf2Field(board, tag, s.wipeNote, deps));
+    body.push(wipeUf2Field(board, tag, deps));
     goLabel = finishing
       ? "Finish bootloader update"
       : none

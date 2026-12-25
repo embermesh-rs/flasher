@@ -27,6 +27,7 @@ import { modeFact, renderDevicePanel, type ConnectionView, type Fact } from "./d
 import { fill, forgetFolds, h, snapshotFocus } from "./dom";
 import { describeError, journalNotice } from "./errors";
 import { pickLocalFirmware, readDropped } from "./files";
+import { firmwareFiles } from "./firmware-files";
 import { createFlashMap } from "./flashmap";
 import { downloadBytes } from "./download";
 import { formatSize } from "./format";
@@ -421,6 +422,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     const seq = ++loadSeq;
     release = null;
     releaseLoading = true;
+    // What was said about the old release's files goes, and a late answer saves nothing.
+    state.downloads = new Map();
     rel.show("loading");
     renderAll();
     try {
@@ -445,6 +448,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
     const seq = ++loadSeq;
     release = null;
     releaseLoading = true;
+    // What was said about the old release's files goes, and a late answer saves nothing.
+    state.downloads = new Map();
     rel.listLoading();
     renderAll();
     let tags: string[];
@@ -521,7 +526,9 @@ export async function mountApp(root: HTMLElement): Promise<void> {
    */
   function resetChoices(boardId: string | null, tab: TabId): void {
     choices += 1;
-    Object.assign(state, initialState(boardId), { tab });
+    // Downloads belong to the board and release, not the node: they stay while the board does.
+    const downloads = state.boardId === boardId ? state.downloads : new Map();
+    Object.assign(state, initialState(boardId), { tab, downloads });
   }
 
   const focusBoard = (): void => {
@@ -642,8 +649,8 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       locked: state.running || connecting,
       noFirmware: board.roles.length === 0 ? noFirmwareText(tag, releaseLoading) : null,
       // Connected, the Bootloader tab offers the same file.
-      wipe:
-        connection.status === "connected" ? null : wipeUf2Field(board, tag, state.wipeNote, deps),
+      firmware: connection.status === "connected" ? null : firmwareFiles(board, tag, deps),
+      wipe: connection.status === "connected" ? null : wipeUf2Field(board, tag, deps),
       onConnect: () => {
         void connect();
       },
@@ -862,8 +869,10 @@ export async function mountApp(root: HTMLElement): Promise<void> {
       if (loaded === null || entry === undefined) {
         throw new Error("This file is not in the loaded release.");
       }
+      const asked = state.downloads;
       const img = await loaded.fetchVerified(entry);
-      downloadBytes(name, img.bytes);
+      // Another board or release was chosen meanwhile: drop the file, never save it unannounced.
+      if (asked === state.downloads) downloadBytes(name, img.bytes);
     },
     loadSampleBackup(same, fileName) {
       if (demoMod === null) return;

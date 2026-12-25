@@ -122,7 +122,7 @@ describe("action panel", () => {
     expect(box?.attrs.has("checked")).toBe(false);
   });
 
-  it("names the released roles it cannot install, as text, with a link to the release", () => {
+  it("names the released roles it cannot install, as text, and where to download them", () => {
     const board: UiBoard = { ...BOARD, roles: ["companion"], notOffered: ["sensor", "<b>x</b>"] };
     const at = (b: UiBoard, patch: Partial<UiState> = {}): FakeElement | null =>
       render({ tab: "install", ...patch }, false, b, {
@@ -130,11 +130,7 @@ describe("action panel", () => {
       }).querySelector('[data-key="not-offered"]');
     const line = at(board);
     expect(line?.textContent).toContain("cannot install yet: Sensor, <b>x</b>.");
-    const link = line?.querySelector('[data-key="not-offered-link"]');
-    expect(link?.attrs.get("href")).toBe(
-      "https://github.com/embermesh-rs/embermesh/releases/tag/v1.19.0.1",
-    );
-    expect(link?.attrs.get("rel")).toBe("noopener");
+    expect(line?.textContent).toContain('under "Download the firmware"');
     expect(at({ ...board, notOffered: [] })).toBeNull();
     expect(at(board, { src: "local" })).toBeNull();
     expect(at(BOARD)).toBeNull();
@@ -266,11 +262,46 @@ describe("action panel", () => {
       });
       const b = wipeButton(host);
       b?.click();
-      expect(b?.disabled).toBe(true);
+      expect(b?.attrs.get("aria-disabled")).toBe("true");
       await flush();
-      expect(b?.disabled).toBe(false);
-      expect(host.textContent).toContain("Not saved:");
+      expect(b?.attrs.has("aria-disabled")).toBe(false);
+      expect(host.textContent).toContain(
+        "Not saved (xiao_nrf52840_WIPE-identity-and-contacts.uf2):",
+      );
       expect(host.textContent).toContain("does not match its SHA-256");
+    });
+  });
+
+  describe("firmware download on Install", () => {
+    const esp: UiBoard = {
+      ...BOARD,
+      id: "xiao-esp32s3",
+      chip: "ESP32-S3",
+      roles: ["companion", "repeater"],
+      downloads: [
+        { role: "companion", files: [{ kind: "esp-ota", path: "x_companion.ota" }] },
+        { role: "repeater", files: [{ kind: "esp-ota", path: "x_repeater.ota" }] },
+        { role: "sensor", files: [{ kind: "esp-merged", path: "x_sensor-merged.bin" }] },
+      ],
+    };
+    const fold = (host: FakeElement): string =>
+      host.querySelector('[data-fold="fold-download"]')?.textContent ?? "";
+
+    it("has the chosen role's files and those of roles that cannot be chosen", () => {
+      const host = render({ tab: "install", role: "repeater" }, false, esp, {
+        releaseTag: () => "v1.0.0.1",
+      });
+      expect(fold(host)).toContain("From release v1.0.0.1.");
+      expect(host.querySelector('[data-key="dl-x_repeater.ota"]')).not.toBeNull();
+      expect(host.querySelector('[data-key="dl-x_sensor-merged.bin"]')).not.toBeNull();
+      expect(host.querySelector('[data-key="dl-x_companion.ota"]')).toBeNull();
+    });
+
+    it("is not there without a release, without files, or on another tab", () => {
+      expect(fold(render({ tab: "install" }, false, esp))).toBe("");
+      const tag = { releaseTag: () => "v1.0.0.1" };
+      expect(fold(render({ tab: "install" }, false, { ...esp, downloads: [] }, tag))).toBe("");
+      expect(fold(render({ tab: "backup" }, false, esp, tag))).toBe("");
     });
   });
 

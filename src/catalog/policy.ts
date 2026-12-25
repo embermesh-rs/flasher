@@ -1,6 +1,6 @@
 // Which boards and roles the site lists (FLASHER-DESIGN.md, "Board catalog").
 import type { BoardInfo, Chip } from "../wasm/types";
-import type { RoleId } from "../ui/state";
+import type { FirmwareKind, RoleId, UiRoleFiles } from "../ui/state";
 import { boardData } from "./board-data";
 import { GDFU_BANDS, type GdfuBand, type GdfuBootloader, type ManifestFile } from "./types";
 
@@ -110,8 +110,48 @@ export function rolesFor(
   return ROLE_ORDER.filter((r) => images[r] !== undefined);
 }
 
-/** The kinds of file that are a role's firmware. */
-const ROLE_KINDS: readonly string[] = ["esp-merged", "esp-ota", "nrf-dfu", "nrf-uf2", "nrf54-hex"];
+/** The kinds of file that are a role's firmware: what installs first, then the whole flash. */
+const ROLE_KINDS: readonly FirmwareKind[] = [
+  "nrf-uf2",
+  "nrf-dfu",
+  "esp-ota",
+  "esp-merged",
+  "nrf54-hex",
+];
+
+function asFirmwareKind(kind: string): FirmwareKind | null {
+  return ROLE_KINDS.find((k) => k === kind) ?? null;
+}
+
+/**
+ * The known roles in the order the site shows their downloads: the ones it installs, each uplink
+ * role (named by `roleName`, not installed by this page) after its plain one.
+ */
+const DOWNLOAD_ORDER: readonly string[] = ROLE_ORDER.flatMap((r) =>
+  r === "repeater" || r === "room-server" ? [r, `${r}-uplink`] : [r],
+);
+
+/**
+ * The firmware files of a board, by role: every manifest entry bound to it (by `board` and `role`,
+ * never by file name) that is a role's firmware, whether or not the page can install the role.
+ * Roles this site does not know come last, in the manifest's order.
+ */
+export function downloadsFor(files: readonly ManifestFile[], board: string): UiRoleFiles[] {
+  const roles = new Map<string, { kind: FirmwareKind; path: string }[]>();
+  for (const f of files) {
+    const kind = asFirmwareKind(f.kind);
+    if (f.board !== board || f.role === null || kind === null) continue;
+    roles.set(f.role, [...(roles.get(f.role) ?? []), { kind, path: f.path }]);
+  }
+  const rank = (role: string): number => {
+    const at = DOWNLOAD_ORDER.indexOf(role);
+    return at === -1 ? DOWNLOAD_ORDER.length : at;
+  };
+  return Array.from(roles, ([role, found]) => ({
+    role,
+    files: found.sort((a, b) => ROLE_KINDS.indexOf(a.kind) - ROLE_KINDS.indexOf(b.kind)),
+  })).sort((a, b) => rank(a.role) - rank(b.role));
+}
 
 /**
  * The roles the release has firmware of for this board but the site does not offer, as the manifest
@@ -125,7 +165,7 @@ export function rolesNotOffered(
   const offered: readonly string[] = rolesFor(files, board);
   const out = new Set<string>();
   for (const f of files) {
-    if (f.board !== board.name || f.role === null || !ROLE_KINDS.includes(f.kind)) continue;
+    if (f.board !== board.name || f.role === null || asFirmwareKind(f.kind) === null) continue;
     if (!offered.includes(f.role)) out.add(f.role);
   }
   return [...out];

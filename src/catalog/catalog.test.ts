@@ -260,4 +260,76 @@ describe("boards", () => {
     expect(b.images).toEqual({ repeater: "a.ota", kiss: "k.ota" });
     expect(b.otafixImage).toBeNull();
   });
+
+  const downloads = (name: string, files: ManifestFile[]) => {
+    const base = shown(name);
+    if (!base) throw new Error("missing board");
+    return withRelease(base, files).downloads?.map((r) => [r.role, r.files.map((f) => f.path)]);
+  };
+
+  it.each([
+    [
+      "xiao-esp32s3",
+      [
+        ["esp-merged", "c-merged.bin"],
+        ["esp-ota", "c.ota"],
+      ],
+      ["c.ota", "c-merged.bin"],
+    ],
+    [
+      "xiao-nrf52840",
+      [
+        ["nrf-dfu", "c-ota.zip"],
+        ["nrf-uf2", "c.uf2"],
+      ],
+      ["c.uf2", "c-ota.zip"],
+    ],
+    ["xiao-nrf54l15", [["nrf54-hex", "c.hex"]], ["c.hex"]],
+  ])("lists every firmware file of a role for %s", (board, files, want) => {
+    const list = files.map(([kind = "", path = ""]) => entry(board, kind, "companion", path));
+    expect(downloads(board, list)).toEqual([["companion", want]]);
+  });
+
+  it("lists roles in the site's order, merged-only and uplink ones too", () => {
+    const esp = "xiao-esp32s3";
+    expect(
+      downloads(esp, [
+        entry(esp, "esp-merged", "sensor", "s-merged.bin"),
+        entry(esp, "esp-ota", "repeater-uplink", "u.ota"),
+        entry(esp, "esp-ota", "repeater", "r.ota"),
+      ]),
+    ).toEqual([
+      ["repeater", ["r.ota"]],
+      ["repeater-uplink", ["u.ota"]],
+      ["sensor", ["s-merged.bin"]],
+    ]);
+  });
+
+  it("leaves out other boards and tools", () => {
+    const nrf = "xiao-nrf52840";
+    expect(
+      downloads(nrf, [
+        entry("heltec-t1", "nrf-uf2", "companion"),
+        entry(nrf, "wipe-uf2", null),
+        entry(nrf, "maint-dfu", null),
+        entry(nrf, "wipe-dfu", "companion"),
+        entry(nrf, "otafix-dfu", null),
+      ]),
+    ).toEqual([]);
+  });
+
+  it("lists roles the site does not know after the known ones, in the manifest's order", () => {
+    const nrf = "xiao-nrf52840";
+    expect(
+      downloads(nrf, [
+        entry(nrf, "nrf-uf2", "zz-new", "z.uf2"),
+        entry(nrf, "nrf-uf2", "bridge-x", "b.uf2"),
+        entry(nrf, "nrf-uf2", "kiss", "k.uf2"),
+      ]),
+    ).toEqual([
+      ["kiss", ["k.uf2"]],
+      ["zz-new", ["z.uf2"]],
+      ["bridge-x", ["b.uf2"]],
+    ]);
+  });
 });

@@ -48,6 +48,8 @@ export interface DevicePanelDeps {
   locked: boolean;
   /** Why there is nothing to install on this board, said before connecting; null otherwise. */
   noFirmware: string | null;
+  /** The firmware downloads, which need no connection; null when the release has none. */
+  firmware: HTMLElement | null;
   /** The wipe file download, which needs no connection; null when the release has none. */
   wipe: HTMLElement | null;
   onConnect(): void;
@@ -132,6 +134,9 @@ function beforeConnect(host: HTMLElement, board: UiBoard, deps: DevicePanelDeps)
         h("p", {}, missingText(board.chip)),
         h("p", { class: "mute" }, `Connection: ${board.via}. Flash: ${board.flash}.`),
       ),
+      deps.firmware === null
+        ? null
+        : fold(host, "fold-download", "Download the firmware", false, deps.firmware),
       deps.wipe === null
         ? null
         : fold(host, "fold-wipe", "Wipe file for this board", false, deps.wipe),
