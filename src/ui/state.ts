@@ -192,6 +192,8 @@ export interface OtherDone {
   file: string;
   /** The backup file saved by that run; null when it used the one in this tab. */
   backup: SavedBackup | null;
+  /** A bootloader update that was finished with an earlier file: see actions.ts `ActionResult`. */
+  earlier?: string | null;
   /** The bootloader that went on with it, if any. */
   boot: BootKind | null;
   /** "Put the old firmware back": not tried, cut short, or done. */
@@ -259,6 +261,11 @@ export interface UiState {
   backupFirst: boolean;
   /** Other firmware: use the backup held in this tab, where that is offered. */
   useTabBackup: boolean;
+  /**
+   * The id of the ESP32-S3 whose partition table a run may have changed since the last Back up. An
+   * install refuses the backups taken before that.
+   */
+  tableChanged: string | null;
   otherDone: OtherDone | null;
   /**
    * Kept across retries once a run has begun to change the node: after a write that stopped, the
@@ -300,6 +307,7 @@ export function initialState(boardId: string | null): UiState {
     fileCheck: null,
     backupFirst: false,
     useTabBackup: false,
+    tableChanged: null,
     otherDone: null,
     sealed: null,
   };

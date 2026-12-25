@@ -535,6 +535,29 @@ describe("bootloader", () => {
     expect((calls[0]?.req as Record<string, unknown>)["after"]).toBe("restore");
   });
 
+  it.each([["first.embackup"], [null], [undefined]])(
+    "says which earlier backup a finish went by: %s",
+    async (name) => {
+      const ops: Ops = {
+        ...fakeOps([]),
+        otafixFinish: (_d, r) => {
+          if (name !== undefined) r.goesBy?.(name);
+          return Promise.resolve();
+        },
+      };
+      const out = await runAction(
+        "bootloader",
+        {
+          ...nrfInput({ blFw: "companion", blSave: false }, fakeRelease(files).release),
+          board: { ...nrfBoard(), otafix: "current", otafixFinish: true },
+        },
+        ops,
+      );
+      expect(out.backup).toBeNull();
+      expect(out.earlier).toBe(name);
+    },
+  );
+
   it("on a board offered no new update: finishes, but does not start one", async () => {
     setOtafixEnabled(false);
     try {

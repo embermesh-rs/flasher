@@ -21,6 +21,7 @@ import type {
   BackupRequest,
   RecoverRequest,
   RestoreRequest,
+  FlashRequest,
   SaveFile,
   Session,
   SessionBackup,
@@ -63,11 +64,18 @@ export interface ActionInput {
   ctx: RunCtx;
   /** Hands a finished backup file to the user (a save dialog or download). */
   save: SaveFile;
+  /** Install of the user's own file: which session backups it may rely on; absent: any. */
+  accepts?: NonNullable<FlashRequest["accepts"]>;
 }
 
 export interface ActionResult {
   /** Set when a backup file was saved. */
   backup: SavedBackup | null;
+  /**
+   * Finishing a bootloader update: the file saved earlier that the run went by, in place of a new
+   * one; null when its name is not known. Absent: there was none.
+   */
+  earlier?: string | null;
   /** True when the device was written to and its facts are out of date. */
   wrote: boolean;
 }
@@ -161,6 +169,7 @@ async function installRequest(i: ActionInput, saved: Saved): Promise<FlashReques
       ota: null,
       skipBackup,
     };
+    if (i.accepts !== undefined) req.accepts = i.accepts;
     if (s.backupFirst) req.backupFirst = { passphrase: s.pw1, save: noteSave(i, saved) };
     return req;
   }
@@ -304,17 +313,27 @@ async function run(tab: TabId, i: ActionInput, ops: Ops): Promise<ActionResult> 
     }
     case "bootloader": {
       const saved: Saved = {};
+      const by: Pick<ActionResult, "earlier"> = {};
       const req = await otafixRequest(i, saved);
       if (finishingBoot(board, s)) {
         // A backup file opened on the Restore tab is where the data comes back from.
         const bytes = s.bk?.bytes;
-        const fin: OtafixFinishRequestNrf =
-          bytes === undefined
-            ? req
-            : { ...req, archive: { bytes, passphrase: passOf(s), name: s.bk?.name ?? "" } };
+        const fin: OtafixFinishRequestNrf = {
+          ...req,
+          goesBy: (name) => {
+            by.earlier = name;
+          },
+        };
+        if (bytes !== undefined) {
+          fin.archive = { bytes, passphrase: passOf(s), name: s.bk?.name ?? "" };
+        }
         await ops.otafixFinish(driver, fin, session, ctx);
       } else await ops.otafix(driver, req, session, ctx);
-      return { backup: savedAs(i, saved, { enc: s.enc, viaBootloader: true }), wrote: true };
+      return {
+        backup: savedAs(i, saved, { enc: s.enc, viaBootloader: true }),
+        ...by,
+        wrote: true,
+      };
     }
   }
 }

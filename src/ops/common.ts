@@ -599,7 +599,8 @@ export async function saveBackup(
     const name = b.unverified === undefined ? built.name : `${UNVERIFIED_NAME}${built.name}`;
     const chosen = await save(name, built.bytes);
     b.savedSha256 = await sha256Hex(built.bytes);
-    ctx.log("info", `Saved ${typeof chosen === "string" ? chosen : name}, sha256 ${b.savedSha256}`);
+    b.savedName = typeof chosen === "string" ? chosen : name;
+    ctx.log("info", `Saved ${b.savedName}, sha256 ${b.savedSha256}`);
   } finally {
     built.bytes.fill(0);
   }

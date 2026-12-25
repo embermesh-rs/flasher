@@ -22,7 +22,7 @@ import { UNVERIFIED_NAME } from "../ops/common";
 import { appToPutBack } from "../ops/unproven";
 import { journalClear, journalRead, newSession, sha256Hex } from "../ops/session";
 import type { SessionBackup } from "../ops/types";
-import { openBackupFile, saveFile } from "../transport/fsa";
+import { openBackupFile, saveFile, seesSaves } from "../transport/fsa";
 import * as em from "../wasm/em";
 import { runAction, runTitle } from "./actions";
 import { modeFact, renderDevicePanel, type ConnectionView, type Fact } from "./device-panel";
@@ -37,7 +37,15 @@ import { header, pageNav } from "./header";
 import { inspectFile } from "./inspect-file";
 import { guardLeaving } from "./leave-guard";
 import { OTHER_TITLE, renderOther, runsText } from "./other-panel";
-import { otherBlocked, otherBoot, otherRun, putBackRun, sameId, type MappedRun } from "./other-run";
+import {
+  mayChangeTable,
+  otherBlocked,
+  otherBoot,
+  otherRun,
+  putBackRun,
+  sameId,
+  type MappedRun,
+} from "./other-run";
 import { createBoardList } from "./picker";
 import { createRecents } from "./recents";
 import { bootAsksAfterRun, lightingFor } from "./rules";
@@ -45,6 +53,7 @@ import { createRunPanel, makeRunCtx, type RunView } from "./run-log";
 import {
   initialState,
   TAB_NAMES,
+  type OtherDone,
   type SavedBackup,
   type SealedBackup,
   type TabId,
@@ -545,24 +554,36 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
 
   /** Counts the resets below, so a file chosen before one is not used after it. */
   let choices = 0;
+  /** Counts the reads, and which one gave the file shown now: an earlier one comes too late. */
+  let reads = 0;
+  const shownRead = { firmware: 0, backup: 0 };
 
   /**
    * Hand on a file once it is read, or why it could not be. Nothing happens if the person went on
-   * to another node in the meantime.
+   * to another node in the meantime, or if a file of this kind chosen after it was read first. (A
+   * later choice that was cancelled changes nothing.)
    */
   function whenRead<T>(
+    kind: keyof typeof shownRead,
     file: Promise<T>,
     use: (f: T) => void,
     fail: (d: ReturnType<typeof describeError>) => void,
   ): void {
     const asked = choices;
+    const nth = ++reads;
+    /** Whether this is still the latest one; from then on, an earlier one is not. */
+    const latest = (): boolean => {
+      if (asked !== choices || nth < shownRead[kind]) return false;
+      shownRead[kind] = nth;
+      return true;
+    };
     file.then(
       (f) => {
-        if (asked === choices) use(f);
+        if (latest()) use(f);
       },
       (e: unknown) => {
         const d = describeError(e);
-        if (asked === choices && d.kind !== "cancelled") fail(d);
+        if (d.kind !== "cancelled" && latest()) fail(d);
       },
     );
   }
@@ -575,7 +596,9 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
     choices += 1;
     // Downloads belong to the board and release, not the node: they stay while the board does.
     const downloads = state.boardId === boardId ? state.downloads : new Map();
-    Object.assign(state, initialState(boardId), { tab, downloads });
+    // By node, as the backups in this tab, which stay too.
+    const { tableChanged } = state;
+    Object.assign(state, initialState(boardId), { tab, downloads, tableChanged });
   }
 
   /** Focus the heading of what is shown now. */
@@ -661,26 +684,39 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
     root.querySelector(".pagenav")?.replaceWith(pageNav(view));
   }
 
+  /** Hashes of backup files that were only downloaded, without the user's word that they arrived. */
+  const unseen = new Set<string>();
+  /** Whether a session backup is known to be on the user's disk. */
+  const onDisk = (b: SessionBackup): boolean =>
+    b.savedSha256 !== null && !unseen.has(b.savedSha256);
+
   /**
-   * Whether this tab holds a backup of the connected node: any, one that was also saved as a file,
-   * or the saved one that finishing a stopped bootloader update goes by.
+   * Whether this tab holds a backup of the connected node: any, or the saved one that finishing a
+   * stopped bootloader update goes by.
    */
-  function holdsBackup(which: "any" | "file" | "finish"): boolean {
+  function holdsBackup(which: "any" | "finish"): boolean {
     const b = current();
     if (b === null) return false;
     // nRF52 may not know its id yet (maint reads it); then any backup of the board stands.
     return session.backups.some(
       (x) =>
         x.board === b.id &&
-        (which === "any" || x.savedSha256 !== null) &&
-        (which !== "finish" || x.forFinish === true) &&
+        (which === "any" || (x.savedSha256 !== null && x.forFinish === true)) &&
         (b.deviceId === "" || x.deviceId.toUpperCase() === b.deviceId.toUpperCase()),
     );
   }
 
-  /** `held` of the other view (other-panel.ts). */
-  const otherHeld = (): boolean =>
-    holdsBackup(current()?.lockedBoot === undefined ? "file" : "finish");
+  /**
+   * `held` of the other view (other-panel.ts). An install uses the newest backup of the node, so
+   * that one counts, not an older one that was saved.
+   */
+  function otherHeld(): boolean {
+    const b = current();
+    if (b === null) return false;
+    if (b.lockedBoot !== undefined) return holdsBackup("finish");
+    const newest = session.current(b.id, b.deviceId === "" ? null : b.deviceId);
+    return newest !== null && onDisk(newest);
+  }
 
   /** The tag that "Flash other firmware" may go by; the demo needs no release. */
   const otherTag = (): string | null => release?.tag ?? (demo ? "demo" : null);
@@ -756,6 +792,7 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
   /** A firmware file was chosen or dropped: show it, and say whether it fits the board. */
   function takeFile(file: Promise<{ name: string; bytes: Uint8Array }>): void {
     whenRead(
+      "firmware",
       file,
       (f) => {
         deps.update({ local: f, localAck: false, fileCheck: null });
@@ -1104,12 +1141,12 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
     },
     chooseBackup() {
       // openBackupFile opens its picker before its first await: inside this click.
-      whenRead(openBackupFile(), useBackup, (d) => {
+      whenRead("backup", openBackupFile(), useBackup, (d) => {
         deps.update({ bkError: d.text });
       });
     },
     dropBackup(file) {
-      whenRead(readDropped(file), useBackup, (d) => {
+      whenRead("backup", readDropped(file), useBackup, (d) => {
         deps.update({ bkError: d.text });
       });
     },
@@ -1147,7 +1184,11 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
         : `Choose where to keep ${name}. Keep it somewhere you can find again: it is the way back if something goes wrong.`,
       action: "Save file…",
     });
-    if (!relied) return saveFile(name, bytes);
+    if (!relied) {
+      const chosen = await saveFile(name, bytes);
+      if (!seesSaves()) unseen.add(await sha256Hex(bytes));
+      return chosen;
+    }
     return saveFile(name, bytes, () =>
       ui.confirm({
         title: "Is the backup file saved?",
@@ -1265,27 +1306,33 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
   function otherEnded(
     run: OtherRunNow,
     snapshot: UiState,
-    how: { done: true; backup: SavedBackup | null } | { done: false; harmless: boolean },
+    how:
+      | { done: true; backup: SavedBackup | null; earlier?: string | null }
+      | { done: false; harmless: boolean },
   ): void {
+    // `sealed` has its own passphrase; nothing else needs these after a run that is done.
+    const forget = { pw1: "", pw2: "", local: null, fileCheck: null };
     if (run.does === "back") {
       const d = state.otherDone;
-      if (d === null) return;
       if (how.done) {
         const unverified = state.sealed?.unverified === true;
-        Object.assign(state, { sealed: null, otherDone: { ...d, back: "done", unverified } });
-      } else if (!how.harmless) state.otherDone = { ...d, back: "stopped" };
+        // From the form there is no install that went before.
+        const before = d ?? { file: "", backup: null, boot: null };
+        const otherDone = { ...before, back: "done", unverified };
+        Object.assign(state, { ...forget, sealed: null, otherDone });
+      } else if (d !== null && !how.harmless) state.otherDone = { ...d, back: "stopped" };
       return;
     }
     if (!how.done) return;
     const boot = run.tab === "bootloader" ? run.boot : null;
-    Object.assign(state, {
-      otherDone: { file: snapshot.local?.name ?? "", backup: how.backup, boot, back: "no" },
-      // `sealed` has its own; nothing else needs them now.
-      pw1: "",
-      pw2: "",
-      local: null,
-      fileCheck: null,
-    });
+    const otherDone: OtherDone = {
+      file: snapshot.local?.name ?? "",
+      backup: how.backup,
+      boot,
+      back: "no",
+    };
+    if (how.earlier !== undefined) otherDone.earlier = how.earlier;
+    Object.assign(state, { ...forget, otherDone });
   }
 
   /** Without `other`: the action of the Install view's tab. */
@@ -1402,6 +1449,7 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
           driver: c.driver,
           session,
           ctx,
+          ...(mine?.does === "flash" ? { accepts: onDisk } : {}),
           save:
             mine?.does === "flash"
               ? async (name, bytes) => {
@@ -1413,7 +1461,11 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
         });
         wrote = out.wrote;
         if (out.backup) state.lastBk = out.backup;
-        if (mine !== null) otherEnded(mine, snapshot, { done: true, backup: out.backup });
+        // The node is as in the backup just taken.
+        if (tab === "backup" && sameId(state.tableChanged ?? "", board.deviceId)) {
+          state.tableChanged = null;
+        }
+        if (mine !== null) otherEnded(mine, snapshot, { ...out, done: true });
         // The node is no longer as the other view left it.
         else if (out.wrote) Object.assign(state, { sealed: null, otherDone: null });
         if (out.wrote) {
@@ -1478,6 +1530,12 @@ export async function mountApp(root: HTMLElement): Promise<boolean> {
       }
       if (wrote) {
         if (state.sealed !== null) state.sealed.wrote = true;
+        if (
+          board.chip === "ESP32-S3" &&
+          mayChangeTable({ tab, does: mine?.does ?? null, keep: snapshot.keep })
+        ) {
+          state.tableChanged = board.deviceId;
+        }
         forgetTable(c);
       }
     } catch (e) {

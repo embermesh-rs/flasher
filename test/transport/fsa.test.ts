@@ -99,3 +99,10 @@ it("an opened backup file has a name that can't break up a dialog", async () => 
   vi.stubGlobal("showOpenFilePicker", () => Promise.resolve([{ getFile }]));
   expect((await openBackupFile()).name).toBe("a__b.embackup");
 });
+
+it("a second click while the open dialog is up counts as cancelled, not as a failure", async () => {
+  vi.stubGlobal("showOpenFilePicker", () =>
+    Promise.reject(new DOMException("File picker already active.", "NotAllowedError")),
+  );
+  await expect(openBackupFile()).rejects.toMatchObject({ code: "E_CANCELLED" });
+});

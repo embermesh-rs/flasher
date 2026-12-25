@@ -10,17 +10,17 @@ import { connectParts, untestedWarning, type ConnectionView } from "./device-pan
 import { fill, h, type Child } from "./dom";
 import {
   BOOT_NAME,
-  halfWritten,
   needsRelease,
   otherBlocked,
   otherBoot,
   otherPlan,
+  putBackOnForm,
   putBackRun,
   sealedOf,
   tabBackupOffered,
   usesTabBackup,
 } from "./other-run";
-import type { OtherDone, UiBoard, UiState } from "./state";
+import type { OtherDone, SealedBackup, UiBoard, UiState } from "./state";
 import { VIEW_HREF } from "./view";
 
 export interface OtherDeps {
@@ -38,8 +38,8 @@ export interface OtherDeps {
   releaseTag: string | null;
   releaseLoading: boolean;
   /**
-   * This tab holds a backup of the connected node that was saved as a file; to finish a
-   * bootloader update, the one that the update saved.
+   * The backup in this tab that an install would use is of the connected node and known to be saved
+   * as a file; to finish a bootloader update, the one that the update saved.
    */
   held: boolean;
   chooseBoard(id: string): void;
@@ -350,6 +350,40 @@ function backupText(board: UiBoard, finishing: boolean, held: boolean): string {
     : `The page reads the node and saves a backup file before it writes anything. ${lock}`;
 }
 
+/** What putting `sealed` back brings. */
+function backText(sealed: SealedBackup): string {
+  return sealed.unverified
+    ? `${sealed.name} puts back the firmware and data that the page read from the node. The page couldn't tell whether they were complete, so a part may be missing.`
+    : `${sealed.name} brings back the old firmware with its identity, contacts and settings.`;
+}
+
+/** "Put the old firmware back", and why it is off. */
+function backParts(
+  board: UiBoard,
+  deps: OtherDeps,
+): { button: HTMLButtonElement; why: HTMLElement | null } {
+  const blocked = needsRelease(board, deps.releaseTag, deps.releaseLoading);
+  const back = button("other-back", "Put the old firmware back", "btn", () => {
+    if (blocked === null) deps.putBack();
+  });
+  if (blocked === null) return { button: back, why: null };
+  back.setAttribute("aria-disabled", "true");
+  back.setAttribute("aria-describedby", "other-back-why");
+  return { button: back, why: h("p", { class: "hint", id: "other-back-why" }, blocked) };
+}
+
+/** The way back after a run that stopped part way. */
+function stoppedSection(board: UiBoard, sealed: SealedBackup, deps: OtherDeps): HTMLElement {
+  const back = backParts(board, deps);
+  return section(
+    "other-stopped-h",
+    "The last run stopped",
+    `It had begun to change the node. Flash again below, or go back: ${backText(sealed)}${board.chip === "nRF52840" ? " If a new bootloader went on, it stays." : ""}`,
+    h("div", { class: "row" }, back.button),
+    back.why,
+  );
+}
+
 function form(board: UiBoard, deps: OtherDeps): HTMLElement {
   const s = deps.getState();
   const sealed = sealedOf(board, s);
@@ -376,9 +410,11 @@ function form(board: UiBoard, deps: OtherDeps): HTMLElement {
       deps.update({ useTabBackup: on });
     });
   const offered = tabBackupOffered(board, s, deps.held);
+  const back = putBackOnForm(board, s);
   return h(
     "fieldset",
     { class: "plain other-form", disabled: s.running },
+    back === null ? null : stoppedSection(board, back, deps),
     section(
       "other-file-h",
       "1. Firmware file",
@@ -406,7 +442,7 @@ function form(board: UiBoard, deps: OtherDeps): HTMLElement {
           "other-backup-h",
           "3. Backup",
           backupText(board, otherBoot(board, s)?.finish === true, deps.held),
-          sealed !== null && halfWritten(board, s)
+          sealed?.wrote === true && board.chip === "ESP32-S3"
             ? h(
                 "p",
                 { class: "other-warn" },
@@ -468,17 +504,23 @@ function doneView(board: UiBoard, d: OtherDone, deps: OtherDeps): HTMLElement {
     );
   }
   const sealed = sealedOf(board, s);
+  // Of an update that was begun on the Bootloader tab, only the finish is known here.
+  const earlier = d.backup === null ? d.earlier : undefined;
   const saved = d.backup?.name ?? sealed?.name ?? null;
   // Only a new bootloader goes on without a backup file: on a node whose data was erased already.
-  const nothing = saved === null && d.boot !== null;
+  const nothing = saved === null && earlier === undefined && d.boot !== null;
   const rows: [string, string][] = [
     [
       "Backup",
-      saved !== null
-        ? `${saved}, saved`
-        : nothing
-          ? "None: there was no data on the node"
-          : "The one from this tab",
+      earlier !== undefined
+        ? earlier === null
+          ? "The one you saved before this run"
+          : `${earlier}, saved before this run`
+        : saved !== null
+          ? `${saved}, saved`
+          : nothing
+            ? "None: there was no data on the node"
+            : "The one from this tab",
     ],
     ...(d.boot === null
       ? []
@@ -486,14 +528,7 @@ function doneView(board: UiBoard, d: OtherDone, deps: OtherDeps): HTMLElement {
     ["Firmware", d.file],
   ];
   const canGoBack = putBackRun(board, s) !== null;
-  const blocked = needsRelease(board, deps.releaseTag, deps.releaseLoading);
-  const back = button("other-back", "Put the old firmware back", "btn", () => {
-    if (blocked === null) deps.putBack();
-  });
-  if (blocked !== null) {
-    back.setAttribute("aria-disabled", "true");
-    back.setAttribute("aria-describedby", "other-back-why");
-  }
+  const back = backParts(board, deps);
   const stopped = d.back === "stopped";
   return h(
     "fieldset",
@@ -519,23 +554,21 @@ function doneView(board: UiBoard, d: OtherDone, deps: OtherDeps): HTMLElement {
       "p",
       {},
       canGoBack && sealed !== null
-        ? `${
-            sealed.unverified
-              ? `${sealed.name} puts back the firmware and data that the page read from the node. The page couldn't tell whether they were complete, so a part may be missing.`
-              : `${sealed.name} brings back the old firmware with its identity, contacts and settings.`
-          }${d.boot === null ? "" : " The new bootloader stays."} Keep the file and its passphrase.`
+        ? `${backText(sealed)}${d.boot === null ? "" : " The new bootloader stays."} Keep the file and its passphrase.`
         : sealed !== null
           ? `${sealed.name} holds the data that was on the node but no firmware, because there was no complete one to save.${
               sealed.unverified
                 ? " The page couldn't tell whether the data was complete, so a part may be missing."
                 : ""
             } Keep the file and its passphrase.`
-          : nothing
-            ? "If you saved a backup of this node before, Restore on the Install page brings it back."
-            : "Restore on the Install page brings back the old firmware from your backup file. Keep the file and its passphrase.",
+          : earlier !== undefined
+            ? `To go back, use Restore on the Install page with ${earlier ?? "the backup you saved before this run"}. The new bootloader stays. Keep the file and its passphrase.`
+            : nothing
+              ? "If you saved a backup of this node before, Restore on the Install page brings it back."
+              : "Restore on the Install page brings back the old firmware from your backup file. Keep the file and its passphrase.",
     ),
-    h("div", { class: "row" }, again, canGoBack ? back : null),
-    canGoBack && blocked !== null ? h("p", { class: "hint", id: "other-back-why" }, blocked) : null,
+    h("div", { class: "row" }, again, canGoBack ? back.button : null),
+    canGoBack ? back.why : null,
   );
 }
 

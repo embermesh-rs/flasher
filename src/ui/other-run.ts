@@ -47,11 +47,24 @@ export function sealedOf(board: UiBoard, s: UiState): SealedBackup | null {
 }
 
 /**
- * An earlier run here saved a backup and then stopped after it began to write, maybe a full image
- * to an ESP32-S3. The backup in this tab no longer matches the node then, so it can't be used.
+ * An earlier run here began to write more than the firmware to this ESP32-S3. The backup in this
+ * tab may not match the node's partition table then, whatever file is chosen now, so an install
+ * would refuse it.
  */
 export function halfWritten(board: UiBoard, s: UiState): boolean {
-  return board.chip === "ESP32-S3" && sealedOf(board, s)?.wrote === true && !appOnly(board, s);
+  return (
+    board.chip === "ESP32-S3" && s.tableChanged !== null && sameId(s.tableChanged, board.deviceId)
+  );
+}
+
+/** Whether a run may have changed the partition table of an ESP32-S3, had it begun to write. */
+export function mayChangeTable(run: {
+  tab: TabId;
+  does: "flash" | "back" | null;
+  keep: boolean;
+}): boolean {
+  // Of the other view's installs, only firmware alone keeps the rest of the node.
+  return run.tab !== "erase" && !(run.does === "flash" && run.keep);
 }
 
 /**
@@ -134,6 +147,16 @@ export function putBackRun(board: UiBoard, s: UiState): MappedRun | null {
   };
 }
 
+/**
+ * `putBackRun` for the form: after a run that stopped once it had begun to change the node. A
+ * bootloader update is finished first.
+ */
+export function putBackOnForm(board: UiBoard, s: UiState): SealedBackup | null {
+  const from = sealedOf(board, s);
+  if (from?.wrote !== true || otherBoot(board, s)?.finish === true) return null;
+  return putBackRun(board, s) === null ? null : from;
+}
+
 /** Why this node can't be read or written for want of a release, or null. */
 export function needsRelease(
   board: UiBoard,
@@ -201,7 +224,7 @@ export function otherPlan(board: UiBoard, s: UiState, held = false): string {
     return `${start}, installs ${BOOT_NAME[boot.kind]}, erases the node, then installs the firmware. ${ask}`;
   }
   if (appOnly(board, s)) {
-    return `${start}, then replaces only the firmware. The node's keys and contacts stay on it, and this firmware can read them. It takes a few minutes.`;
+    return `${start}, then replaces only the firmware. The node's keys and contacts stay on it. This firmware can read them, but may not understand them. It takes a few minutes.`;
   }
   const what = board.chip === "ESP32-S3" ? "the firmware and its bootloader" : "the firmware";
   return `${start}, then installs ${what}. Expect to set up the node again.`;

@@ -8,6 +8,7 @@ import { localImage } from "../../src/catalog/manifest";
 import { Nrf54 } from "../../src/drivers/nrf54/driver";
 import { DeviceError, type RunCtx } from "../../src/drivers/types";
 import { opsDeps } from "../../src/ops/deps";
+import { backup } from "../../src/ops/backup";
 import { flash } from "../../src/ops/flash";
 import { otafixFinish, otafixUpdate, type OtafixRequestNrf } from "../../src/ops/otafix";
 import { newSession } from "../../src/ops/session";
@@ -155,6 +156,35 @@ describe("backupFirst on ESP32-S3", () => {
       expect(d.calls).toEqual(["identify"]);
       expect(t.ui.titles()).toEqual([]);
     }
+  });
+
+  it("goes by the newest backup in the tab only when that very one is accepted", async () => {
+    const d = oursFlash();
+    const s = newSession();
+    await backup(
+      d,
+      { passphrase: PASS, save: () => Promise.resolve("a.embackup") },
+      s,
+      makeCtx().ctx,
+    );
+    const newest = s.current(BOARD, MAC);
+    expect(newest?.savedName).toBe("a.embackup");
+    const before = d.flash.slice();
+    const asked: unknown[] = [];
+    const t = makeCtx();
+    const answer = (yes: boolean) => ({
+      ...full(),
+      accepts: (b: unknown) => {
+        asked.push(b);
+        return yes;
+      },
+    });
+    await expect(flash(d, answer(false), s, t.ctx)).rejects.toMatchObject({ code: "E_NO_BACKUP" });
+    expect(asked).toEqual([newest]);
+    expect(t.ui.titles()).toEqual([]);
+    expect(same(d.flash, before)).toBe(true);
+    await flash(d, answer(true), s, makeCtx().ctx);
+    expect(same(d.flash, before)).toBe(false);
   });
 
   it("refuses a bad file before anything is read or asked", async () => {
@@ -457,6 +487,29 @@ describe("backupFirst on nRF52840", () => {
     }
   });
 
+  it("asks again about the backup that the device id leads to, before it erases", async () => {
+    const r = await rig();
+    const app = r.fb.appArea.slice();
+    const before = r.regions();
+    await flash(r.driver(), fresh(r, saver(closed)), r.session, r.ctx().ctx).catch(() => undefined);
+    const mine = r.session.backups[0];
+    if (mine === undefined) throw new Error("no backup");
+    // The newest with the same app is another node's.
+    const other = { ...mine, deviceId: "0011223344556677", savedSha256: "00" };
+    r.session.backups.push(other);
+    const asked: unknown[] = [];
+    const accepts = (b: unknown): boolean => {
+      asked.push(b);
+      return b === other;
+    };
+    const run = flash(r.driver(), { ...fresh(r), accepts }, r.session, r.ctx().ctx);
+    await expect(run).rejects.toMatchObject({ code: "E_NO_BACKUP" });
+    expect(asked).toHaveLength(2);
+    expect(asked[1] === mine).toBe(true);
+    expect(r.regions()).toEqual(before);
+    appBack(r, app);
+  });
+
   it("after a Stop during the erase, the backup in the tab serves the next try", async () => {
     const r = await rig();
     const before = r.regions();
@@ -554,17 +607,45 @@ describe("backupFirst on nRF52840", () => {
       appBack(r, app);
     });
 
-    it("a run paused at the double-press is finished with the same file", async () => {
+    it("on a node that is wiped already, a finish names the file the stopped run went by", async () => {
       const r = await rig();
       r.closeTap = true;
       await expect(
         otafixUpdate(r.driver(), update(r), r.session, r.ctx().ctx),
       ).rejects.toMatchObject({ code: "E_OTAFIX_PAUSED" });
+      r.closeTap = false;
+      r.inBle = false;
+      r.fb.doubleTap();
+      const { board, deviceId } = r.session.backups[0] ?? { board: "", deviceId: "" };
+      r.session.backups = [];
+      r.session.fileForFinish = { board, deviceId, name: "opened.embackup" };
+      for (const reg of r.fb.regions.values()) reg.fill(0xff);
+      const again = saver();
+      const by: (string | null)[] = [];
+      const goesBy = (name: string | null): void => void by.push(name);
+      await otafixFinish(r.driver(), { ...update(r, again), goesBy }, r.session, r.ctx().ctx);
+      expect(again.files).toEqual([]);
+      expect(by).toEqual(["opened.embackup"]);
+    });
+
+    it("a run paused at the double-press is finished with the same file", async () => {
+      const r = await rig();
+      r.closeTap = true;
+      const first = saver();
+      await expect(
+        otafixUpdate(r.driver(), update(r, first), r.session, r.ctx().ctx),
+      ).rejects.toMatchObject({ code: "E_OTAFIX_PAUSED" });
       expect(r.wipes).toBe(0);
       r.closeTap = false;
       r.inBle = false;
       r.fb.doubleTap();
-      await otafixFinish(r.driver(), update(r), r.session, r.ctx().ctx);
+      const again = saver();
+      const by: (string | null)[] = [];
+      const goesBy = (name: string | null): void => void by.push(name);
+      await otafixFinish(r.driver(), { ...update(r, again), goesBy }, r.session, r.ctx().ctx);
+      // It saves no new file, and says which one it went by.
+      expect(again.files).toEqual([]);
+      expect(by).toEqual([first.files[0]?.name]);
       expect(r.updates).toBe(1);
       expect(startsWith(r.fb.appArea, appBytes(r))).toBe(true);
       for (const reg of r.fb.regions.values()) expect(blank(reg)).toBe(true);

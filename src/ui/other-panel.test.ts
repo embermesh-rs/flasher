@@ -242,13 +242,46 @@ describe("the form", () => {
   });
 
   it("after a stopped full image, says which backup is the good one", () => {
-    const { host } = render(ESP, { ...ready, sealed: SEALED }, { held: true });
+    const { host } = render(ESP, { ...ready, sealed: SEALED, tableChanged: "AA" }, { held: true });
     expect(host.textContent).toContain("Keep first.embackup: it is your good backup.");
     expect(host.querySelector('[data-key="other-tab-backup"]')).toBeNull();
     const nrf = render(NRF, { ...ready, sealed: { ...SEALED, boardId: "nrf" } }, { held: true });
     expect(nrf.key("other-tab-backup").textContent).toBe("Use the backup in this tab");
     const unwritten = render(ESP, { ...ready, sealed: { ...SEALED, wrote: false } });
     expect(unwritten.host.textContent).not.toContain("Keep first.embackup");
+  });
+});
+
+describe("after a run that stopped part way", () => {
+  it("offers the way back on the form", () => {
+    const putBack = vi.fn();
+    const { host, key } = render(ESP, { ...ready, sealed: SEALED }, { putBack });
+    expect(host.textContent).toContain("It had begun to change the node.");
+    expect(host.textContent).toContain("first.embackup brings back the old firmware");
+    key("other-back").click();
+    expect(putBack).toHaveBeenCalledOnce();
+    expect(key("other-go").textContent).toBe("Back up and flash");
+  });
+
+  it("promises nothing whole from an unverified backup, and needs the release's tool", () => {
+    const putBack = vi.fn();
+    const sealed = { ...SEALED, boardId: "nrf", unverified: true };
+    const { host, key } = render(NRF, { ...ready, sealed }, { putBack, releaseTag: null });
+    expect(host.textContent).toContain("so a part may be missing");
+    expect(key("other-back").attrs.get("aria-disabled")).toBe("true");
+    key("other-back").click();
+    expect(putBack).not.toHaveBeenCalled();
+  });
+
+  it("does not offer it when nothing was written or an update is to be finished", () => {
+    const unwritten = render(ESP, { ...ready, sealed: { ...SEALED, wrote: false } });
+    const paused = render(
+      { ...NRF, lockedBoot: "otafix" },
+      { ...ready, sealed: { ...SEALED, boardId: "nrf" } },
+    );
+    for (const { host } of [unwritten, paused]) {
+      expect(host.querySelector('[data-key="other-back"]')).toBeNull();
+    }
   });
 });
 
@@ -338,6 +371,19 @@ describe("when it is done", () => {
     expect(key("other-back").attrs.get("aria-disabled")).toBe("true");
     key("other-back").click();
     expect(putBack).not.toHaveBeenCalled();
+  });
+
+  it("after a finish that went by an earlier backup, names it and says how to go back", () => {
+    const text = (earlier?: string | null): string =>
+      render(NRF, { otherDone: done({ boot: "otafix", earlier }) }).host.textContent;
+    expect(text("boot.embackup")).toContain("boot.embackup, saved before this run");
+    expect(text("boot.embackup")).toContain("Restore on the Install page with boot.embackup.");
+    expect(text(null)).toContain("The one you saved before this run");
+    expect(text(null)).toContain("with the backup you saved before this run.");
+    for (const t of [text("boot.embackup"), text(null)]) {
+      expect(t).not.toContain("there was no data on the node");
+    }
+    expect(text()).toContain("None: there was no data on the node");
   });
 
   it("does not call a half finished way back done", () => {

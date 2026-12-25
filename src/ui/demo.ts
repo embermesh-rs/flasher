@@ -89,7 +89,7 @@ function plan(b: UiBoard, tab: TabId, s: UiState): PlanStep[] {
       if (nrf) {
         add("Reset to bootloader (1200-baud touch)", 4);
         add("Pick the bootloader port", 3);
-        add(`Send ${s.local?.name ?? role} over serial DFU`, 14);
+        add(`Send ${(s.src === "local" ? s.local?.name : null) ?? role} over serial DFU`, 14);
       } else if (esp) {
         add("Stop in ROM loader", 3);
         add("Write bootloader + partition table", 5);

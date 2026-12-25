@@ -7,6 +7,8 @@ import {
   otherBoot,
   otherPlan,
   otherRun,
+  mayChangeTable,
+  putBackOnForm,
   putBackRun,
   tabBackupOffered,
 } from "./other-run";
@@ -146,10 +148,15 @@ describe("what the button runs", () => {
     expect(first(esp, state({ useTabBackup: true }), false)).toBe(true);
     expect(first(esp, state(), true)).toBe(true);
     // After a stopped full image the node no longer matches it: a new backup is taken.
-    const stopped = { useTabBackup: true, sealed: sealed() };
+    const stopped = { useTabBackup: true, sealed: sealed(), tableChanged: "" };
     expect(halfWritten(esp, state(stopped))).toBe(true);
     expect(first(esp, state(stopped), true)).toBe(true);
-    expect(first(esp, state({ ...stopped, fileCheck: good("app") }), true)).toBe(false);
+    // Also for another file: the install would refuse that backup all the same.
+    expect(first(esp, state({ ...stopped, fileCheck: good("app") }), true)).toBe(true);
+    // After firmware alone it still matches, and serves any file.
+    const appOnly = { useTabBackup: true, sealed: sealed() };
+    expect(first(esp, state(appOnly), true)).toBe(false);
+    expect(first(esp, state({ ...appOnly, fileCheck: good("app") }), true)).toBe(false);
     expect(first(nrf(), state(stopped), true)).toBe(false);
     // It still matches when that run wrote nothing.
     const unwritten = { useTabBackup: true, sealed: sealed({ wrote: false }) };
@@ -179,12 +186,37 @@ describe("putting the old firmware back", () => {
   });
 
   it("is not possible on another node of the same board", () => {
-    const s = state({ sealed: sealed() });
+    const s = state({ sealed: sealed(), tableChanged: "AA" });
+    expect(halfWritten(board("ESP32-S3", { deviceId: "aa" }), s)).toBe(true);
     expect(putBackRun(board("ESP32-S3", { deviceId: "BB" }), s)).toBeNull();
     expect(putBackRun(board("ESP32-S3", { deviceId: "aa" }), s)).not.toBeNull();
     // Another node is not half written either.
     expect(halfWritten(board("ESP32-S3", { deviceId: "BB" }), s)).toBe(false);
   });
+});
+
+describe("the way back on the form", () => {
+  const b = nrf({ deviceId: "AA" });
+  it("is there only for this node's firmware, once a run has begun to write", () => {
+    expect(putBackOnForm(b, state({ sealed: sealed() }))?.name).toBe("first.embackup");
+    for (const over of [{ wrote: false }, { hasApp: false }, { deviceId: "BB" }]) {
+      expect(putBackOnForm(b, state({ sealed: sealed(over) }))).toBeNull();
+    }
+    expect(putBackOnForm(b, state())).toBeNull();
+  });
+
+  it("waits until a paused bootloader update is finished", () => {
+    const paused = nrf({ deviceId: "AA", lockedBoot: "otafix" });
+    expect(putBackOnForm(paused, state({ sealed: sealed() }))).toBeNull();
+  });
+});
+
+it("only firmware alone and Erase leave the partition table as it was", () => {
+  expect(mayChangeTable({ tab: "install", does: "flash", keep: true })).toBe(false);
+  expect(mayChangeTable({ tab: "erase", does: null, keep: true })).toBe(false);
+  expect(mayChangeTable({ tab: "install", does: "flash", keep: false })).toBe(true);
+  expect(mayChangeTable({ tab: "install", does: null, keep: true })).toBe(true);
+  expect(mayChangeTable({ tab: "restore", does: "back", keep: true })).toBe(true);
 });
 
 describe("why the button is off", () => {
@@ -238,7 +270,7 @@ describe("why the button is off", () => {
     for (const t of texts) expect(t).toMatch(/^Saves a backup/);
     expect(texts.join(" ")).not.toMatch(/everything|\u2014/);
     expect(texts[1]).toContain(
-      "The node's keys and contacts stay on it, and this firmware can read them.",
+      "The node's keys and contacts stay on it. This firmware can read them, but may not understand them.",
     );
     expect(texts[3]).toContain("installs OTAFIX, erases the node");
     expect(otherPlan(esp, state({ useTabBackup: true }), true)).toMatch(/^Uses the backup in this/);

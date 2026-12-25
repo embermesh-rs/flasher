@@ -55,6 +55,11 @@ function ownBytes(b: Uint8Array): Uint8Array<ArrayBuffer> {
   return o;
 }
 
+/** Whether `saveFile` knows that the file was written: not for a download. */
+export function seesSaves(): boolean {
+  return win().showSaveFilePicker !== undefined;
+}
+
 /**
  * Save through the save dialog; fall back to a download link. Resolves with the name the file was
  * saved under: the one the user chose in the dialog (which may differ from `name`), or `name` for
@@ -146,7 +151,10 @@ export async function openBackupFile(): Promise<{ name: string; bytes: Uint8Arra
       if (!h) throw new FsaError("E_CANCELLED", "Selection cancelled.");
       file = await h.getFile();
     } catch (e) {
-      if (isAbort(e)) throw new FsaError("E_CANCELLED", "Selection cancelled.", { cause: e });
+      // NotAllowedError: a second click while the dialog is open. That dialog still counts.
+      if (isAbort(e) || (e instanceof DOMException && e.name === "NotAllowedError")) {
+        throw new FsaError("E_CANCELLED", "Selection cancelled.", { cause: e });
+      }
       throw e;
     }
   } else {

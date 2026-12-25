@@ -1267,6 +1267,79 @@ describe("Flash other firmware", () => {
     expect(byId("other").textContent).not.toContain("backup-1.embackup");
   });
 
+  type Read = { name: string; bytes: Uint8Array };
+  /** Choose a file that is still being read; the returned functions end the read. */
+  function slowFile(): {
+    read: (name: string) => Promise<void>;
+    fail: (e: Error) => Promise<void>;
+  } {
+    let resolve: (f: Read) => void = () => undefined;
+    let reject: (e: Error) => void = () => undefined;
+    fake.pickLocalFirmware.mockReturnValueOnce(
+      new Promise<Read>((yes, no) => {
+        resolve = yes;
+        reject = no;
+      }),
+    );
+    key("other-file").click();
+    return {
+      read: async (name) => {
+        resolve({ name, bytes: new Uint8Array(4) });
+        await settle();
+      },
+      fail: async (e) => {
+        reject(e);
+        await settle();
+      },
+    };
+  }
+
+  it("keeps the file chosen last when an earlier one is read, or fails, after it", async () => {
+    await open();
+    const [first, second, third] = [slowFile(), slowFile(), slowFile()];
+    await third.read("third.bin");
+    expect(byId("other").textContent).toContain("third.bin");
+    await first.read("first.bin");
+    await second.fail(new Error("unreadable"));
+    expect(byId("other").textContent).toContain("third.bin");
+    expect(byId("other").textContent).not.toContain("first.bin");
+    expect(fake.inspectFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the failure of the file chosen last, and a cancelled choice changes nothing", async () => {
+    await open();
+    const [first, second] = [slowFile(), slowFile()];
+    await second.fail(new Error("unreadable"));
+    await first.read("first.bin");
+    expect(byId("other").textContent).toContain("unreadable");
+    expect(byId("other").textContent).not.toContain("first.bin");
+    const [third, closed] = [slowFile(), slowFile()];
+    await closed.fail(new FsaError("E_CANCELLED", "Selection cancelled."));
+    await third.read("third.bin");
+    expect(byId("other").textContent).toContain("third.bin");
+  });
+
+  it("puts the old firmware back from the form after a run that stopped part way", async () => {
+    await open();
+    await chooseFile();
+    savesThen(1, stopped);
+    await flashIt();
+    // Cut short: the form stays, with both ways to go on.
+    fake.runAction.mockImplementationOnce(stopped);
+    key("other-back").click();
+    await settle();
+    expect(lastRun()[0]).toBe("restore");
+    expect(key("other-go").textContent).toBe("Back up and flash");
+    fake.runAction.mockImplementationOnce(wrote);
+    key("other-back").click();
+    await vi.waitFor(() => {
+      expect(byId("other-done-h").textContent).toBe("The old firmware is back");
+    });
+    expect(lastRun()[1].state).toMatchObject({ clone: false, rpass: PASS });
+    expect(lastRun()[1].state.bk?.bytes).toEqual(new Uint8Array(3).fill(1));
+    expect(q('[data-key="other-back"]')).toBeNull();
+  });
+
   it("asks for a release on an nRF52840, and shows the picker for it", async () => {
     fake.loadReleaseTags.mockResolvedValue([]);
     await mount();
@@ -1330,6 +1403,29 @@ describe("Flash other firmware", () => {
     expect(lastRun()[1].state).toMatchObject({ bootChoice: "otafix", blFw: "local" });
     expect(byId("other").textContent).toContain("2. Finish the bootloader update");
     expect(key("other-go").attrs.has("aria-disabled")).toBe(false);
+    // Finish comes first.
+    expect(q('[data-key="other-back"]')).toBeNull();
+  });
+
+  it("names the backup that finishing an update of the Bootloader tab went by", async () => {
+    const pause = await oldBootloader();
+    await pick(RAK);
+    await connect();
+    key("tab-bootloader").click();
+    type("pw1", PASS);
+    type("pw2", PASS);
+    fake.runAction.mockImplementationOnce(pause);
+    key("go").click();
+    await settle();
+    go("#/other");
+    await chooseFile();
+    fake.runAction.mockResolvedValueOnce({ wrote: true, backup: null, earlier: "boot.embackup" });
+    await flashIt();
+    await vi.waitFor(() => {
+      expect(byId("other-done-h").textContent).toBe("The new firmware is on the node");
+    });
+    expect(byId("other").textContent).toContain("boot.embackup, saved before this run");
+    expect(byId("other").textContent).not.toContain("there was no data on the node");
   });
 
   it("offers it on the Bootloader tab too, without connecting again", async () => {
@@ -1517,6 +1613,103 @@ describe("Flash other firmware", () => {
     expect(q('[data-key="other-back"]')).toBeNull();
   });
 
+  const MAC = "AA:BB:CC:DD:EE:FF";
+  const offer = (): FakeElement | null => q('[data-key="other-tab-backup"]');
+
+  it.each([
+    ["a full image", "full", "app", false],
+    ["firmware alone", "app", "full", true],
+  ] as const)(
+    "after %s that stopped, the backup in the tab counts by that, not by the next file",
+    async (_what, first, next, offered) => {
+      const kind = (k: string): void => {
+        fake.inspectFile.mockResolvedValue({ ok: true, kind: k, namesBoard: false, text: "Fits." });
+      };
+      await open();
+      kind(first);
+      await chooseFile();
+      runs(1, { deviceId: MAC }, true, stopped);
+      await flashIt();
+      kind(next);
+      await chooseFile();
+      expect(offer() !== null).toBe(offered);
+    },
+  );
+
+  it("still knows after Disconnect that the table may be another one, until a new Back up", async () => {
+    await open();
+    await chooseFile();
+    runs(1, { deviceId: MAC }, true, stopped);
+    await flashIt();
+    expect(offer()).toBeNull();
+    key("disconnect").click();
+    await settle();
+    await open();
+    await chooseFile();
+    expect(offer()).toBeNull();
+    vi.stubGlobal("showSaveFilePicker", () => undefined);
+    go("#/");
+    fake.runAction.mockImplementationOnce((_tab: string, i: Input) => {
+      held(i, { deviceId: MAC });
+      return Promise.resolve({ wrote: false, backup: null });
+    });
+    key("tab-backup").click();
+    type("pw1", PASS);
+    type("pw2", PASS);
+    key("go").click();
+    await vi.waitFor(() => {
+      expect(logged()).toContain("Finished.");
+    });
+    go("#/other");
+    expect(offer()).not.toBeNull();
+  });
+
+  it("offers the backup in the tab only when the newest one was saved, and holds the run to it", async () => {
+    await openNrf();
+    runs(1, {}, false, declined);
+    await flashIt();
+    expect(offer()).not.toBeNull();
+    fake.runAction.mockImplementationOnce((_tab: string, i: Input) => {
+      held(i, { unverified: "unknown", savedSha256: null });
+      return declined();
+    });
+    await again();
+    expect(offer()).toBeNull();
+    const accepts = lastRun()[1].accepts;
+    const b = { board: "b", deviceId: "N1", files: new Map() };
+    expect(accepts?.({ ...b, savedSha256: "00" })).toBe(true);
+    expect(accepts?.({ ...b, savedSha256: null })).toBe(false);
+  });
+
+  it.each([
+    ["a download, which the page can't follow", false],
+    ["the save dialog", true],
+  ])("a backup of the Backup tab saved with %s", async (_how, dialog) => {
+    if (dialog) vi.stubGlobal("showSaveFilePicker", () => undefined);
+    await open();
+    go("#/");
+    fake.runAction.mockImplementationOnce(async (_tab: string, i: Input) => {
+      const bytes = new Uint8Array(3).fill(7);
+      const saving = i.save("tab.embackup", bytes);
+      await flush();
+      need(doc.body.byText("BUTTON", "Save file\u2026"), "save button").click();
+      await saving;
+      held(i, { deviceId: MAC, savedSha256: await sha256Hex(bytes) });
+      return { wrote: false, backup: null };
+    });
+    key("tab-backup").click();
+    type("pw1", PASS);
+    type("pw2", PASS);
+    key("go").click();
+    await vi.waitFor(() => {
+      expect(logged()).toContain("Finished.");
+    });
+    // The Install tab goes by it either way.
+    expect(lastRun()[1].accepts).toBeUndefined();
+    go("#/other");
+    expect(offer() !== null).toBe(dialog);
+  });
+
   it("keeps the copy with the app when the next backup of the node has none", async () => {
     await openNrf();
     runs(1, { unverified: "unknown" }, false, declined);
@@ -1640,7 +1833,9 @@ describe("Flash other firmware", () => {
       type("pw2", PASS);
       savesThen(1, declined);
       key("go").click();
-      await settle();
+      await vi.waitFor(() => {
+        expect(logged()).toContain("Cancelled.");
+      });
       expect(typeof fake.saveFile.mock.lastCall?.[2]).toBe(asks ? "function" : "undefined");
     }
   });

@@ -922,6 +922,14 @@ async function leaveUnwritten(d: DeviceDriver, saved: boolean, ctx: RunCtx): Pro
   }
 }
 
+/** `FlashRequest.accepts` said no to the backup that the install would go by. */
+function notAccepted(): OpError {
+  return new OpError(
+    "E_NO_BACKUP",
+    "The page can't tell that the newest backup of this node in this tab was saved as a file. The new firmware was not installed. Take a new backup, then install.",
+  );
+}
+
 export async function flash(
   d: DeviceDriver,
   r: FlashRequestEsp,
@@ -953,6 +961,7 @@ export async function flash(
   // nRF52 before maint ran: a candidate found by app.bin (from memory, no device read).
   // With `first` the run relies on its own backup only, never on an older one.
   const backup = first === null ? await sessionBackupFor(d, s, id, ctx) : null;
+  if (backup !== null && r.accepts?.(backup) === false) throw notAccepted();
   // Every check of the image and its plan comes before the backup requirement, so a file that
   // cannot go on is refused at once, not after the user has taken a backup for it.
   const plan = nrf
@@ -1105,7 +1114,12 @@ async function confirmAndInstall(
           data = `Its data now comes from the backup file you opened. ${ONLY_IN_TAB}`;
         } else if (needed && backup !== null) {
           run.step("check device", true);
-          await confirmBackupDevice(d, id, s, backup, ctx);
+          // It may be another one than the backup found by the app.
+          const used = await confirmBackupDevice(d, id, s, backup, ctx);
+          if (r.accepts?.(used) === false) {
+            await leaveNrf(d, ctx);
+            throw notAccepted();
+          }
         }
         if (!r.keepData) {
           // nRF52 erases through maint, which takes the app area: erase first, then the app.

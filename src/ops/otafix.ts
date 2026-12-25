@@ -113,6 +113,11 @@ export type OtafixRequestNrf = OtafixRequest & {
 export type OtafixFinishRequestNrf = OtafixRequestNrf & {
   /** The backup file saved by the stopped run, to put the data back from. */
   archive?: { bytes: Uint8Array; passphrase: string | null; name?: string };
+  /**
+   * Called before the wipe when an earlier backup file stands for the node's data, so this run
+   * saves none: with the file's name, or null when that is not known.
+   */
+  goesBy?: (name: string | null) => void;
 };
 
 /** Journal steps of an OTAFIX run before the updater was sent: nothing to finish. */
@@ -739,6 +744,8 @@ export async function otafixFinish(
       else if (own === null) file = await askForData(d, { ...o, wiped: isWiped(now), used }, ctx);
     }
     const kept = own ?? now;
+    if (own !== null && own.savedSha256 !== null) r.goesBy?.(own.savedName ?? null);
+    else if (own === null && used !== null && isWiped(now)) r.goesBy?.(used === "" ? null : used);
     if (r.save !== undefined && kept.savedSha256 === null) {
       run.step("finish save backup", false);
       await saveOwn(kept, r, r.save, id.source, ctx);
