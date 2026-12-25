@@ -78,4 +78,18 @@ describe("leaving the page", () => {
     expect(reload).toHaveBeenCalledTimes(1);
     expect(traverseTo).not.toHaveBeenCalled();
   });
+
+  it("does not reload between the views of one page, and stays on the one shown last", () => {
+    Object.assign(navigation, { currentEntry: { key: "other view" } });
+    followRoute(true);
+    expect(reload).not.toHaveBeenCalled();
+    running = true;
+    followRoute();
+    expect(reload).toHaveBeenCalledTimes(1);
+    stay();
+    expect(traverseTo).toHaveBeenCalledExactlyOnceWith("other view");
+    followRoute(true); // the hash change of going back
+    followRoute();
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
 });

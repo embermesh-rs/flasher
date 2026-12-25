@@ -543,6 +543,18 @@ export async function restartAfter(d: DeviceDriver, done: string, ctx: RunCtx): 
   }
 }
 
+export const WAITS_IN_LOADER =
+  "The node waits and does not run its firmware. Disconnect to start it. If it stays off, press RST.";
+
+/**
+ * After a backup's reads, an ESP32-S3 on its own USB is left in its loader, so that its data stays
+ * as backed up. Says so.
+ */
+export function sayWaitsInLoader(d: DeviceDriver, ctx: RunCtx): void {
+  if (!isEsp(d) || d.board.usb === "uart-bridge") return;
+  ctx.log("info", WAITS_IN_LOADER);
+}
+
 /** What an unverified backup's file name starts with. */
 export const UNVERIFIED_NAME = "UNVERIFIED-";
 /** What the `source` line in its board.txt starts with. */
@@ -587,7 +599,8 @@ export async function saveBackup(
     const name = b.unverified === undefined ? built.name : `${UNVERIFIED_NAME}${built.name}`;
     const chosen = await save(name, built.bytes);
     b.savedSha256 = await sha256Hex(built.bytes);
-    ctx.log("info", `Saved ${typeof chosen === "string" ? chosen : name}, sha256 ${b.savedSha256}`);
+    b.savedName = typeof chosen === "string" ? chosen : name;
+    ctx.log("info", `Saved ${b.savedName}, sha256 ${b.savedSha256}`);
   } finally {
     built.bytes.fill(0);
   }
@@ -680,6 +693,7 @@ export class Run {
     if (writes) {
       checkAbort(this.#ctx);
       this.wrote = true;
+      this.#ctx.wrote?.();
     }
     const e: JournalEntry = { op: this.#op, board: this.#board.name, step };
     if (this.#device !== null) e.device = this.#device;

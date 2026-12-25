@@ -21,6 +21,7 @@ import type {
   BackupRequest,
   RecoverRequest,
   RestoreRequest,
+  FlashRequest,
   SaveFile,
   Session,
   SessionBackup,
@@ -63,11 +64,18 @@ export interface ActionInput {
   ctx: RunCtx;
   /** Hands a finished backup file to the user (a save dialog or download). */
   save: SaveFile;
+  /** Install of the user's own file: which session backups it may rely on; absent: any. */
+  accepts?: NonNullable<FlashRequest["accepts"]>;
 }
 
 export interface ActionResult {
   /** Set when a backup file was saved. */
   backup: SavedBackup | null;
+  /**
+   * Finishing a bootloader update: the file saved earlier that the run went by, in place of a new
+   * one; null when its name is not known. Absent: there was none.
+   */
+  earlier?: string | null;
   /** True when the device was written to and its facts are out of date. */
   wrote: boolean;
 }
@@ -104,25 +112,66 @@ function requireRelease(r: Release | null): Release {
   return r;
 }
 
-async function installRequest(i: ActionInput): Promise<FlashRequestEsp> {
+/** What the save callback handed out, for `savedAs`. */
+interface Saved {
+  name?: string;
+  size?: number;
+}
+
+/** `i.save`, noting under which name the file was saved. */
+function noteSave(i: ActionInput, saved: Saved): SaveFile {
+  return async (name, bytes) => {
+    const chosen = await i.save(name, bytes);
+    saved.name = typeof chosen === "string" ? chosen : name;
+    saved.size = bytes.length;
+    return saved.name;
+  };
+}
+
+/** The backup file a run saved on its way, or null when it saved none. */
+function savedAs(
+  i: ActionInput,
+  saved: Saved,
+  how: { enc: boolean; viaBootloader: boolean },
+): SavedBackup | null {
+  const b = i.session.current(i.board.id, null);
+  return saved.name !== undefined && saved.size !== undefined && typeof b?.savedSha256 === "string"
+    ? {
+        boardId: i.board.id,
+        name: saved.name,
+        enc: how.enc,
+        size: formatSize(saved.size),
+        hash: b.savedSha256,
+        viaBootloader: how.viaBootloader,
+      }
+    : null;
+}
+
+/** The user's own file as an image, or a refusal while the risk is not accepted. */
+function ownImage(i: ActionInput): ReturnType<typeof localImage> {
+  const { local, localAck } = i.state;
+  if (local === null || !localAck) {
+    throw new OpError("E_NOT_ACKNOWLEDGED", "Choose a file and acknowledge that it is unverified.");
+  }
+  i.ctx.log("warn", `Installing ${local.name}: not from a signed release, not verified.`);
+  return localImage(local.name, local.bytes, true);
+}
+
+async function installRequest(i: ActionInput, saved: Saved): Promise<FlashRequestEsp> {
   const { state: s, board, ctx } = i;
   const have = i.session.current(board.id, board.deviceId === "" ? null : board.deviceId) !== null;
   const skipBackup = skipBackupChosen(board, s, have);
   if (s.src === "local") {
-    if (s.local === null || !s.localAck) {
-      throw new OpError(
-        "E_NOT_ACKNOWLEDGED",
-        "Choose a file and acknowledge that it is unverified.",
-      );
-    }
-    ctx.log("warn", `Installing ${s.local.name}: not from a signed release, not verified.`);
-    return {
-      image: localImage(s.local.name, s.local.bytes, true),
+    const req: FlashRequestEsp = {
+      image: ownImage(i),
       role: null,
       keepData: s.keep,
       ota: null,
       skipBackup,
     };
+    if (i.accepts !== undefined) req.accepts = i.accepts;
+    if (s.backupFirst) req.backupFirst = { passphrase: s.pw1, save: noteSave(i, saved) };
+    return req;
   }
   const release = requireRelease(i.release);
   const role = s.role ?? board.defaultRole;
@@ -196,21 +245,17 @@ async function run(tab: TabId, i: ActionInput, ops: Ops): Promise<ActionResult> 
   const { state: s, board, driver, session, ctx } = i;
   switch (tab) {
     case "install": {
-      await ops.flash(driver, await installRequest(i), session, ctx);
-      return { backup: null, wrote: true };
+      const saved: Saved = {};
+      await ops.flash(driver, await installRequest(i, saved), session, ctx);
+      return { backup: savedAs(i, saved, { enc: true, viaBootloader: false }), wrote: true };
     }
     case "backup": {
-      const saved: { name?: string; size?: number } = {};
+      const saved: Saved = {};
       const b = await ops.backup(
         driver,
         {
           passphrase: s.enc ? s.pw1 : null,
-          save: async (name, bytes) => {
-            const chosen = await i.save(name, bytes);
-            saved.name = typeof chosen === "string" ? chosen : name;
-            saved.size = bytes.length;
-            return saved.name;
-          },
+          save: noteSave(i, saved),
         },
         session,
         ctx,
@@ -267,30 +312,28 @@ async function run(tab: TabId, i: ActionInput, ops: Ops): Promise<ActionResult> 
       return { backup: null, wrote: true };
     }
     case "bootloader": {
-      const saved: { name?: string; size?: number } = {};
+      const saved: Saved = {};
+      const by: Pick<ActionResult, "earlier"> = {};
       const req = await otafixRequest(i, saved);
       if (finishingBoot(board, s)) {
         // A backup file opened on the Restore tab is where the data comes back from.
         const bytes = s.bk?.bytes;
-        const fin: OtafixFinishRequestNrf =
-          bytes === undefined
-            ? req
-            : { ...req, archive: { bytes, passphrase: passOf(s), name: s.bk?.name ?? "" } };
+        const fin: OtafixFinishRequestNrf = {
+          ...req,
+          goesBy: (name) => {
+            by.earlier = name;
+          },
+        };
+        if (bytes !== undefined) {
+          fin.archive = { bytes, passphrase: passOf(s), name: s.bk?.name ?? "" };
+        }
         await ops.otafixFinish(driver, fin, session, ctx);
       } else await ops.otafix(driver, req, session, ctx);
-      const b = session.current(board.id, null);
-      const backup: SavedBackup | null =
-        saved.name !== undefined && saved.size !== undefined && typeof b?.savedSha256 === "string"
-          ? {
-              boardId: board.id,
-              name: saved.name,
-              enc: s.enc,
-              size: formatSize(saved.size),
-              hash: b.savedSha256,
-              viaBootloader: true,
-            }
-          : null;
-      return { backup, wrote: true };
+      return {
+        backup: savedAs(i, saved, { enc: s.enc, viaBootloader: true }),
+        ...by,
+        wrote: true,
+      };
     }
   }
 }
@@ -329,11 +372,11 @@ function gdfuUpdaters(i: ActionInput, release: Release): [ManifestFile, ...Manif
   return [first, ...rest];
 }
 
-/** The Bootloader tab: the board's OTAFIX or GDFU updater, wipe tool and chosen app, all fetched and checked. */
-async function otafixRequest(
-  i: ActionInput,
-  saved: { name?: string; size?: number },
-): Promise<OtafixRequestNrf> {
+/**
+ * The Bootloader tab: the board's OTAFIX or GDFU updater, wipe tool and chosen app, all fetched and
+ * checked. The app can also be the user's own file (`blFw` "local"), which starts fresh.
+ */
+async function otafixRequest(i: ActionInput, saved: Saved): Promise<OtafixRequestNrf> {
   const { state: s, board, ctx } = i;
   if (board.chip !== "nRF52840") {
     throw new OpError("E_UNSUPPORTED", "Bootloader updates are for nRF52840 boards only.");
@@ -358,7 +401,9 @@ async function otafixRequest(
   if (wipe === undefined) {
     throw new OpError("E_BAD_IMAGE", `Release ${release.tag} has no wipe tool for ${board.name}.`);
   }
-  const role = s.blFw === "none" ? null : (s.blFw ?? s.role ?? board.defaultRole);
+  const own = s.blFw === "local" ? ownImage(i) : null;
+  const role =
+    s.blFw === "none" || s.blFw === "local" ? null : (s.blFw ?? s.role ?? board.defaultRole);
   let appEntry: ManifestFile | null = null;
   if (role !== null) {
     const e = installImages(files, { name: board.id, chip: board.chip })[role];
@@ -380,7 +425,7 @@ async function otafixRequest(
   const req: OtafixRequestNrf = {
     updater: fetched,
     wipe: await release.fetchVerified(wipe, ctx.signal),
-    install: appEntry === null ? null : await release.fetchVerified(appEntry, ctx.signal),
+    install: appEntry === null ? own : await release.fetchVerified(appEntry, ctx.signal),
     after: role === null ? "fresh" : s.blAfter,
   };
   if (otherUpdaters.length > 0) req.otherUpdaters = otherUpdaters;
@@ -389,12 +434,7 @@ async function otafixRequest(
   if (boot === "otafix" && s.bootChoice === "otafix") req.replaceGdfu = true;
   if (s.blSave) {
     req.passphrase = s.enc ? s.pw1 : null;
-    req.save = async (name, bytes) => {
-      const chosen = await i.save(name, bytes);
-      saved.name = typeof chosen === "string" ? chosen : name;
-      saved.size = bytes.length;
-      return saved.name;
-    };
+    req.save = noteSave(i, saved);
   }
   return req;
 }

@@ -12,6 +12,8 @@ export interface SessionBackup {
   deviceId: string;
   files: Map<BackupFileName, Uint8Array>;
   savedSha256: string | null;
+  /** The name of the file it was last saved as. */
+  savedName?: string;
   /**
    * Read from an nRF52840 without a complete app the page can name, and why: it may hold only a
    * part of the node's data. A copy of what was there, never taken as the good one.
@@ -35,6 +37,13 @@ export interface Session {
   current(board: string, deviceId: string | null): SessionBackup | null;
 }
 
+/** The backup an install takes and saves itself, before it writes anything. */
+export type BackupFirst = {
+  /** Always sealed: there is no plaintext backup here. */
+  passphrase: string;
+  /** Must reject when the file was not saved: the install goes on once this resolves. */
+  save: SaveFile;
+};
 export type FlashRequest = {
   image: ImageSource;
   role: string | null;
@@ -45,6 +54,19 @@ export type FlashRequest = {
    * required). Everything else (device id, keep-data and data-window refusals) still applies.
    */
   skipBackup?: boolean;
+  /**
+   * Take a full backup in this run and save it, after the one confirm and before any write, in
+   * place of the session backup an install needs. Honoured by flash only. When the backup fails,
+   * is stopped or is not saved, nothing is written. Not together with `skipBackup`, and on the
+   * nRF52840 only with `keepData: false`.
+   */
+  backupFirst?: BackupFirst;
+  /**
+   * Whether the install may rely on this session backup. Asked for the very one it would use; a no
+   * refuses the install (E_NO_BACKUP) before anything is erased or installed. Without it, any
+   * session backup of the node will do.
+   */
+  accepts?: (b: SessionBackup) => boolean;
 };
 /**
  * Hands a sealed backup file to the user. May resolve with the name the file was saved under when

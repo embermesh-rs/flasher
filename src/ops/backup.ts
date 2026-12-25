@@ -10,11 +10,11 @@ import {
   ask,
   begin,
   cleanupCtx,
-  isEsp,
   isNrf,
   isNrf54,
   leaveNrf,
   saveBackup,
+  sayWaitsInLoader,
   takeBackup,
 } from "./common";
 import type { BackupRequest, Session, SessionBackup } from "./types";
@@ -83,13 +83,7 @@ export async function backup(
         );
       }
     }
-    // Left in its loader, so that its data stays as backed up.
-    if (isEsp(d) && d.board.usb !== "uart-bridge") {
-      ctx.log(
-        "info",
-        "The node waits and does not run its firmware. Disconnect to start it. If it stays off, press RST.",
-      );
-    }
+    sayWaitsInLoader(d, ctx);
     return b;
   });
 }

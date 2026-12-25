@@ -38,8 +38,11 @@ function nodeOf(d: DeviceDriver, id: Identity): EspNode | null {
   return id.espNode;
 }
 
+/** The part of a driver that judging a file needs: no node is read for it. */
+type OfBoard = Pick<DeviceDriver, "board">;
+
 function refuseMarked(
-  d: DeviceDriver,
+  d: OfBoard,
   app: EspAppBoard,
   what: string,
   next: (made: string) => string,
@@ -205,7 +208,7 @@ function holds(b: Uint8Array, want: Uint8Array): boolean {
 }
 
 /** A T-Deck app from before the marker, told by the board's name in it. */
-function namedTdeck(d: DeviceDriver, app: Uint8Array): boolean {
+function namedTdeck(d: OfBoard, app: Uint8Array): boolean {
   return d.board.name === "lilygo-tdeck" && holds(app, TDECK_NAME);
 }
 
@@ -297,7 +300,7 @@ export async function recoverAsk(d: DeviceDriver, full: Uint8Array): Promise<Ask
  * em-web cannot tell).
  */
 export async function checkEspFile(
-  d: DeviceDriver,
+  d: OfBoard,
   bytes: Uint8Array,
   own: Uint8Array | null,
 ): Promise<boolean> {

@@ -6,12 +6,28 @@ export const MAX_INFO_BYTES = 64 * 1024;
 export const MAX_CURRENT_UF2_BYTES = 4 * 1024 * 1024; // an nRF52 app (<1 MiB) is under 2 MiB as UF2
 
 export class FsaError extends Error {
-  code: "E_CANCELLED" | "E_FILE_TOO_BIG" | "E_DRIVE_FILES";
+  code: "E_CANCELLED" | "E_FILE_TOO_BIG" | "E_DRIVE_FILES" | "E_NOT_SAVED";
   constructor(code: FsaError["code"], message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "FsaError";
     this.code = code;
   }
+}
+
+const MAX_NAME = 120;
+/** A longer "extension" is no file type, and would leave no room for the name. */
+const MAX_EXTENSION = 16;
+
+/**
+ * The name of a file from the user's disk, for display: no control, formatting or line-break
+ * characters (they could split or reorder the text of a dialog), and not too long.
+ */
+export function displayName(name: string): string {
+  const chars = Array.from(name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "_"));
+  if (chars.length <= MAX_NAME) return chars.join("");
+  const dot = chars.lastIndexOf(".");
+  const ext = dot > 0 && chars.length - dot <= MAX_EXTENSION ? chars.slice(dot) : [];
+  return [...chars.slice(0, MAX_NAME - ext.length), ...ext].join("");
 }
 
 interface SaveWindow {
@@ -39,12 +55,22 @@ function ownBytes(b: Uint8Array): Uint8Array<ArrayBuffer> {
   return o;
 }
 
+/** Whether `saveFile` knows that the file was written: not for a download. */
+export function seesSaves(): boolean {
+  return win().showSaveFilePicker !== undefined;
+}
+
 /**
  * Save through the save dialog; fall back to a download link. Resolves with the name the file was
  * saved under: the one the user chose in the dialog (which may differ from `name`), or `name` for
- * a download.
+ * a download. The page is not told whether a download arrives: `arrived` asks the user, for a file
+ * that what follows depends on, and a no rejects with E_NOT_SAVED.
  */
-export async function saveFile(name: string, bytes: Uint8Array): Promise<string> {
+export async function saveFile(
+  name: string,
+  bytes: Uint8Array,
+  arrived?: () => Promise<boolean>,
+): Promise<string> {
   const w = win();
   const blob = new Blob([ownBytes(bytes)], { type: "application/octet-stream" });
   if (w.showSaveFilePicker) {
@@ -56,7 +82,7 @@ export async function saveFile(name: string, bytes: Uint8Array): Promise<string>
       } finally {
         await ws.close();
       }
-      return h.name === "" ? name : h.name;
+      return h.name === "" ? name : displayName(h.name);
     } catch (e) {
       if (isAbort(e)) throw new FsaError("E_CANCELLED", "Save cancelled.", { cause: e });
       throw e;
@@ -77,11 +103,17 @@ export async function saveFile(name: string, bytes: Uint8Array): Promise<string>
       URL.revokeObjectURL(url);
     }, 10_000);
   }
+  if (arrived !== undefined && !(await arrived())) {
+    throw new FsaError(
+      "E_NOT_SAVED",
+      "The backup file was not saved, so the run stopped before it installed anything.",
+    );
+  }
   return name;
 }
 
 async function readCapped(f: File, cap: number): Promise<Uint8Array> {
-  if (f.size > cap) throw new FsaError("E_FILE_TOO_BIG", `${f.name} is too large.`);
+  if (f.size > cap) throw new FsaError("E_FILE_TOO_BIG", `${displayName(f.name)} is too large.`);
   return new Uint8Array(await f.arrayBuffer());
 }
 
@@ -119,7 +151,10 @@ export async function openBackupFile(): Promise<{ name: string; bytes: Uint8Arra
       if (!h) throw new FsaError("E_CANCELLED", "Selection cancelled.");
       file = await h.getFile();
     } catch (e) {
-      if (isAbort(e)) throw new FsaError("E_CANCELLED", "Selection cancelled.", { cause: e });
+      // NotAllowedError: a second click while the dialog is open. That dialog still counts.
+      if (isAbort(e) || (e instanceof DOMException && e.name === "NotAllowedError")) {
+        throw new FsaError("E_CANCELLED", "Selection cancelled.", { cause: e });
+      }
       throw e;
     }
   } else {
@@ -127,7 +162,7 @@ export async function openBackupFile(): Promise<{ name: string; bytes: Uint8Arra
     if (!f) throw new FsaError("E_CANCELLED", "Selection cancelled.");
     file = f;
   }
-  return { name: file.name, bytes: await readCapped(file, MAX_OPEN_BYTES) };
+  return { name: displayName(file.name), bytes: await readCapped(file, MAX_OPEN_BYTES) };
 }
 
 async function fileIn(dir: FileSystemDirectoryHandle, name: string): Promise<File> {

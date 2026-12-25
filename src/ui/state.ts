@@ -2,6 +2,7 @@
 import type { BootKind, GdfuBand, GdfuBootloader, OtafixBootloader } from "../catalog/types";
 import type { NodeVersion } from "../drivers/types";
 import type { Chip } from "../wasm/types";
+import type { FileCheck } from "./inspect-file";
 
 export type TabId = "install" | "backup" | "restore" | "erase" | "bootloader" | "recover";
 export type RoleId = "companion" | "repeater" | "room-server" | "sensor" | "kiss" | "observer";
@@ -163,6 +164,44 @@ export interface SavedBackup {
   viaBootloader: boolean;
 }
 
+/**
+ * The backup file that "Flash other firmware" keeps of this node, still encrypted: the last one
+ * saved before a run began to change the node.
+ */
+export interface SealedBackup {
+  boardId: string;
+  /** The node it was read from. */
+  deviceId: string;
+  name: string;
+  bytes: Uint8Array;
+  /** The hash of `bytes`, as in the session backup's `savedSha256`: tells a later save apart. */
+  savedSha256: Promise<string>;
+  /** What it was sealed with: the fields may hold another passphrase by the time it is needed. */
+  passphrase: string;
+  /** False: it holds no firmware (an nRF52840 without an app), only data. */
+  hasApp: boolean;
+  /** The page could not tell whether the node's firmware and data were complete (nRF52840). */
+  unverified: boolean;
+  /** A run since then began to change the node: a newer backup may be of a half-written one. */
+  wrote: boolean;
+}
+
+/** How the last run of "Flash other firmware" ended, for the page that says so. */
+export interface OtherDone {
+  /** The name of the firmware file that went on. */
+  file: string;
+  /** The backup file saved by that run; null when it used the one in this tab. */
+  backup: SavedBackup | null;
+  /** A bootloader update that was finished with an earlier file: see actions.ts `ActionResult`. */
+  earlier?: string | null;
+  /** The bootloader that went on with it, if any. */
+  boot: BootKind | null;
+  /** "Put the old firmware back": not tried, cut short, or done. */
+  back: "no" | "stopped" | "done";
+  /** The backup that was put back was an unverified one. */
+  unverified?: boolean;
+}
+
 export interface WipeChoice {
   bonds: boolean;
   lfs: boolean;
@@ -181,7 +220,8 @@ export interface UiState {
   confirm: string;
   bk: RestoreFile | null;
   clone: boolean;
-  blFw: RoleId | "none" | null;
+  /** "local": the user's own file (`local`), from "Flash other firmware" only. */
+  blFw: RoleId | "none" | "local" | null;
   blAfter: "restore" | "fresh";
   blSave: boolean;
   /** Which bootloader is chosen; null: the default for the node (ui/rules.ts bootChoice). */
@@ -215,6 +255,23 @@ export interface UiState {
    * it follows the node (ticked for a node with no firmware).
    */
   newNode: boolean | null;
+  /** What the page can say about `local`; null while there is no file or it is being checked. */
+  fileCheck: FileCheck | null;
+  /** Install: the run takes and saves its own backup before it writes. */
+  backupFirst: boolean;
+  /** Other firmware: use the backup held in this tab, where that is offered. */
+  useTabBackup: boolean;
+  /**
+   * The id of the ESP32-S3 whose partition table a run may have changed since the last Back up. An
+   * install refuses the backups taken before that.
+   */
+  tableChanged: string | null;
+  otherDone: OtherDone | null;
+  /**
+   * Kept across retries once a run has begun to change the node: after a write that stopped, the
+   * next backup is of a node that is only half written.
+   */
+  sealed: SealedBackup | null;
 }
 
 export function initialState(boardId: string | null): UiState {
@@ -247,6 +304,12 @@ export function initialState(boardId: string | null): UiState {
     saveSafety: false,
     downloads: new Map(),
     newNode: null,
+    fileCheck: null,
+    backupFirst: false,
+    useTabBackup: false,
+    tableChanged: null,
+    otherDone: null,
+    sealed: null,
   };
 }
 

@@ -97,7 +97,10 @@ import {
 export type OtafixRequestNrf = OtafixRequest & {
   /** The board's wipe-dfu package from the same release. */
   wipe: VerifiedImage;
-  /** With `save`: seal the step-2 backup with this passphrase (null: plaintext, after a warning). */
+  /**
+   * Required with `save`: seal the step-2 backup with this passphrase (null: plaintext, after a
+   * warning).
+   */
   passphrase?: string | null;
   /** Save the step-2 backup as a file. Required with `after: "fresh"`. */
   save?: SaveFile;
@@ -110,6 +113,11 @@ export type OtafixRequestNrf = OtafixRequest & {
 export type OtafixFinishRequestNrf = OtafixRequestNrf & {
   /** The backup file saved by the stopped run, to put the data back from. */
   archive?: { bytes: Uint8Array; passphrase: string | null; name?: string };
+  /**
+   * Called before the wipe when an earlier backup file stands for the node's data, so this run
+   * saves none: with the file's name, or null when that is not known.
+   */
+  goesBy?: (name: string | null) => void;
 };
 
 /** Journal steps of an OTAFIX run before the updater was sent: nothing to finish. */
@@ -405,6 +413,17 @@ async function wipeAndInstall(
   }
 }
 
+/** What the backup is sealed with; null only when a plaintext file was asked for in so many words. */
+function passphraseOf(r: OtafixRequestNrf): string | null {
+  if (r.passphrase === undefined) {
+    throw new OpError(
+      "E_BAD_REQUEST",
+      "The backup file needs a passphrase, or a choice to save it without one.",
+    );
+  }
+  return r.passphrase;
+}
+
 function checkRequest(r: OtafixRequestNrf, fileGiven: boolean): void {
   if (r.install === null && r.after === "restore") {
     throw new OpError(
@@ -412,6 +431,7 @@ function checkRequest(r: OtafixRequestNrf, fileGiven: boolean): void {
       "Putting the data back needs an app to install; with no app the node is left wiped.",
     );
   }
+  if (r.save !== undefined) passphraseOf(r);
   // The run can stop part way (before its drive is back, or after the wipe with the tab then closed):
   // the saved file is the way back, whatever is chosen after the wipe.
   if (r.save === undefined && !fileGiven) {
@@ -605,7 +625,7 @@ async function saveOwn(
     ctx.log("info", "The node holds no data, so no backup file is saved.");
     return;
   }
-  await saveBackup(b, r.passphrase ?? null, save, source, ctx);
+  await saveBackup(b, passphraseOf(r), save, source, ctx);
 }
 
 /**
@@ -724,6 +744,8 @@ export async function otafixFinish(
       else if (own === null) file = await askForData(d, { ...o, wiped: isWiped(now), used }, ctx);
     }
     const kept = own ?? now;
+    if (own !== null && own.savedSha256 !== null) r.goesBy?.(own.savedName ?? null);
+    else if (own === null && used !== null && isWiped(now)) r.goesBy?.(used === "" ? null : used);
     if (r.save !== undefined && kept.savedSha256 === null) {
       run.step("finish save backup", false);
       await saveOwn(kept, r, r.save, id.source, ctx);

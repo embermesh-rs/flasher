@@ -280,7 +280,7 @@ describe("identify", () => {
   });
 
   it("takes the late reply to a tagged ver, and passes over that of another command", async () => {
-    b = await opened("repeater", {}, { replyMs: 40 });
+    b = await opened();
     const run = b.node.run.bind(b.node);
     let untagged = "";
     vi.spyOn(b.node, "run").mockImplementation((l) => {

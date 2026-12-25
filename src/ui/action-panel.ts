@@ -25,6 +25,7 @@ import {
 import { fileDownload, fileName, firmwareFiles } from "./firmware-files";
 import { verifyLines } from "./restore-text";
 import { updateHint } from "./update-hint";
+import { VIEW_HREF } from "./view";
 import { ACK_WHY_TEXT, ackBlocks, needsUntestedAck } from "./untested";
 import {
   ROLE_BLURBS,
@@ -81,7 +82,7 @@ export interface ActionDeps {
   copy(text: string): Promise<boolean>;
 }
 
-function radio(
+export function radio(
   name: string,
   value: string,
   checked: boolean,
@@ -248,8 +249,8 @@ function passphraseForm(cls: string, ...children: Child[]): HTMLElement {
  * aria-describedby; `refresh` is called on every keystroke to update the message and the button.
  * A backup passphrase is not a site password: nothing offers to save it (passphraseForm).
  */
-function passphraseFields(
-  deps: ActionDeps,
+export function passphraseFields(
+  deps: Pick<ActionDeps, "quiet">,
   s: UiState,
   msg: HTMLElement,
   refresh: () => void,
@@ -455,7 +456,25 @@ function bootChoiceField(
   );
 }
 
-function bandField(g: UiGdfu, s: UiState, deps: ActionDeps): HTMLElement {
+/** The tick that GDFU needs on a board where its install is not tested. */
+export function gdfuAckField(s: UiState, deps: Pick<ActionDeps, "update">): HTMLElement {
+  return h(
+    "div",
+    { class: "warn danger" },
+    h("b", {}, "Not tested on this board"),
+    checkbox(
+      "bl-ack",
+      s.blAck,
+      "I understand that a failed bootloader install needs an SWD probe to recover",
+      "",
+      (c) => {
+        deps.update({ blAck: c });
+      },
+    ),
+  );
+}
+
+export function bandField(g: UiGdfu, s: UiState, deps: Pick<ActionDeps, "update">): HTMLElement {
   return h(
     "div",
     { class: "field" },
@@ -753,9 +772,15 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
         fold(
           host,
           "fold-local",
-          "Install a file from my computer instead",
+          "Install my own EmberMesh build",
           local,
-          h("p", { class: "hint" }, "Unverified: nobody has checked it."),
+          h(
+            "p",
+            { class: "hint" },
+            "For a file you built yourself. The page can't check who made it. For MeshCore, Meshtastic or ZephCore, use ",
+            h("a", { href: VIEW_HREF.other, "data-key": "to-other" }, "Flash other firmware"),
+            ".",
+          ),
           sourceSwitch(host, local, s.running, deps),
         ),
       );
@@ -1121,6 +1146,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
 
   if (tab === "bootloader") {
     const none = s.blFw === "none";
+    const chosen = s.blFw === "local" ? role : (s.blFw ?? role);
     const after = none ? "fresh" : s.blAfter;
     const kind = bootChoice(board, s);
     const g = kind === "gdfu" ? (board.gdfu ?? null) : null;
@@ -1190,22 +1216,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
     if (g !== null && !finishing) {
       body.push(bandField(g, s, deps));
       if (!g.tested) {
-        body.push(
-          h(
-            "div",
-            { class: "warn danger" },
-            h("b", {}, "Not tested on this board"),
-            checkbox(
-              "bl-ack",
-              s.blAck,
-              "I understand that a failed bootloader install needs an SWD probe to recover",
-              "",
-              (c) => {
-                deps.update({ blAck: c });
-              },
-            ),
-          ),
-        );
+        body.push(gdfuAckField(s, deps));
       }
       if (offer?.state === "same") {
         body.push(
@@ -1373,7 +1384,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
           "div",
           { class: "field" },
           h("span", { class: "lbl", id: "blfw-l" }, "Then install"),
-          roleChoice("blfw", "blfw-l", board.roles, none ? "none" : (s.blFw ?? role), true, (r) => {
+          roleChoice("blfw", "blfw-l", board.roles, chosen, true, (r) => {
             deps.update(r === "none" ? { blFw: "none" } : { blFw: r, role: r });
           }),
         ),
@@ -1384,10 +1395,7 @@ export function renderActionPanel(host: HTMLElement, board: UiBoard, deps: Actio
               "The node ends up blank in its bootloader: the UF2 drive shows and the node runs nothing until you install firmware. Use this to hand a board on or to start clean with another firmware.",
             )
           : null,
-        g !== null &&
-          !finishing &&
-          board.roles.includes("companion") &&
-          (s.blFw ?? role) === "companion"
+        g !== null && !finishing && board.roles.includes("companion") && chosen === "companion"
           ? h(
               "div",
               { class: "warn" },

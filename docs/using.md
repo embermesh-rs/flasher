@@ -1,6 +1,6 @@
 # Using the EmberMesh web flasher
 
-For node owners. You can install EmberMesh, back up a node, restore a backup, erase a node's data,
+For node owners. You can install EmberMesh or [other firmware](#flash-other-firmware), back up a node, restore a backup, erase a node's data,
 and (nRF52840 boards) update the bootloader. You can also change a node's settings and use a serial
 terminal. You need desktop Chrome or Edge and a USB data cable.
 
@@ -271,7 +271,7 @@ writes anything.
 - is being installed with **Start fresh**, or
 - has EmberMesh's layout and an app that does not say it is for the board you chose, where that
   board's firmware always does, or no app at all (**This is a new node** does not lift this one), or
-- gets a file of your own (below).
+- gets an EmberMesh build of your own (below).
 
 A backup taken earlier in the same browser tab counts. Reloading the page loses it. On an ESP32-S3 it
 must also match what is on the node now: before it asks you anything, the page compares the partition
@@ -307,21 +307,73 @@ How it installs:
 - nRF52840: the file is sent to the bootloader over serial DFU, like a phone's BLE update.
 - nRF54L15: written over SWD and read back.
 
-### A file from my computer (unverified)
+### My own EmberMesh build (unverified)
 
-On the Install tab, open **Install a file from my computer instead** and choose **Use a file from my
-computer** to install firmware that is not from a signed release, for example
-another firmware's UF2. **Unverified** means nobody has checked the file: it is not in a signed
-release, so the page cannot tell where it came from or whether it was changed. It can stop the node
-from working, erase its contacts or expose its keys.
+To install an EmberMesh build of your own and keep the node's contacts, open **Install my own
+EmberMesh build** on the Install tab and choose **Use a file from my computer**. For other firmware,
+use [Flash other firmware](#flash-other-firmware). **Unverified** means nobody has checked the file:
+it is not in a signed release, so the page cannot tell where it came from or whether it was changed.
+It can stop the node from working, erase its contacts or expose its keys.
 
 You must tick "I understand this file is not verified and I accept the risk", and the page asks
 again before it writes. The page still checks that the file fits your board and refuses it if it
 would write over the node's identity and contacts while you chose to keep them. On an ESP32-S3 it also
 refuses a file made for another EmberMesh board, and an EmberMesh file that does not say its board when
-all of that board's own files do. Back up first. The
-accepted file types: an EmberMesh or other ESP32-S3 image, a UF2 for nRF52840, Intel HEX for
-nRF54L15.
+all of that board's own files do. Back up first. The accepted file types: an ESP32-S3 image, a UF2
+for nRF52840, Intel HEX for nRF54L15.
+
+## Flash other firmware
+
+Puts MeshCore, Meshtastic, ZephCore or your own build on a node. The page saves a backup first, so you
+can go back. Choose **Other firmware** at the top of the page.
+
+1. Choose your board and **Connect**. This only reads.
+2. Choose the firmware file, or drop it on the box. The page says whether it fits your board. Most
+   files do not say which board they are for, so check the name.
+3. nRF52840 only: keep the bootloader, or install a new one.
+4. Type a passphrase for the backup, twice.
+5. Read the line beside **Back up and flash**. It says what will happen, or what is missing. Choose
+   the button and confirm.
+
+| Chip     | File                                                                    | What happens after the backup                                                                                                                  |
+| -------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| ESP32-S3 | The full image. Its name usually ends in `merged.bin` or `factory.bin`. | The image goes on with its own bootloader, and the areas where EmberMesh keeps its data are erased, except where the image writes.             |
+| ESP32-S3 | Firmware only, if it fits the partition table on the node.              | Only the firmware is replaced. The rest of the node stays: the new firmware can read the keys and contacts on it, but may not understand them. |
+| nRF52840 | The `.uf2` file.                                                        | The areas where EmberMesh keeps its data are erased, then the firmware goes on.                                                                |
+| nRF54L15 | The `.hex` file.                                                        | The firmware goes on, then the areas where EmberMesh keeps its data are erased.                                                                |
+
+Only those areas are erased, so keys and passwords that other firmware saved elsewhere may stay in the
+flash.
+
+An nRF52840 needs a small tool from an EmberMesh release. If no release is loaded, the button stays
+off and the page says so. The other chips need no release.
+
+**The bootloader.** On an ESP32-S3 it comes with the full image. On an nRF52840, **Keep the one on the
+node** is the safest. **OTAFIX** and **GDFU** show when the release has them for your board. A new one
+erases the whole node, and you press reset twice when the page asks. Keep the node plugged in. If the
+node already has that bootloader or a newer one, the run stops before it writes anything. Read
+[Update the bootloader](#update-the-bootloader-nrf52840) first, also for what GDFU risks.
+
+**Using a backup you already took.** The page offers the backup in this tab only when the newest one of
+this node was saved as a file. If your browser can only download files, a backup from the **Back up** tab
+does not count, because the page can't tell whether the file arrived. On an ESP32-S3 it does not count
+either after a run that may have changed the node's partition table. The run then takes a new backup.
+
+**Putting the old firmware back.** When the run is done, or stopped after it had begun to change the
+node, **Put the old firmware back** restores the backup. If a bootloader update stopped, finish it first.
+On an nRF52840 a new bootloader stays. The button is there until you disconnect or close the
+page, and only if this page saved the backup in that run. Otherwise, use **Restore** on the Install page with the backup file and its passphrase.
+
+If the page says that a backup is **unverified**, it could not tell whether the node's firmware and data
+were complete, so putting it back may leave a part missing.
+
+**If the run stops.** If it stops before the backup file is saved, the new firmware was not installed and
+your data was not changed. On an nRF52840 a small tool runs in place of the app while the page reads the
+node, so keep it plugged in until the run ends. After the file is saved, the node may be half written: keep it
+plugged in and choose **Back up and flash** again, or **Put the old firmware back**. Keep the
+**first** backup file, because a later one may hold only a part of the node. If a bootloader update
+stopped, the page offers to finish it with your file. When that is done, the page names the backup file it went by, also if you saved it on the
+Bootloader tab. If you closed the page, choose the file again, or use **Restore** (or **Recover** on an ESP32-S3 or nRF54L15) with the first backup file.
 
 ## Untested boards
 

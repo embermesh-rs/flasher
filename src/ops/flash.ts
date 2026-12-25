@@ -6,9 +6,12 @@
 // Order: request and chip checks, identify, every image and plan check (seconds, no device read,
 // nothing asked), the session backup requirement, one confirm, then the writes. The confirm lists
 // everything the user agrees to at once: the node's facts, an unverified file and what em-web asks
-// about it, and erasing the data. A backup found on nRF52 by its app.bin is proven to be this
+// about it, and erasing the data. With `backupFirst` the run takes and saves the backup itself,
+// between the confirm and the first write. A backup found on nRF52 by its app.bin is proven to be this
 // node's (maint INFO) before the first write.
+import { MIN_PASSPHRASE_CODE_POINTS, passphraseLength } from "../backup/envelope";
 import { VerifiedImage } from "../catalog/manifest";
+import { noProofText } from "../drivers/nrf52/app-proof";
 import {
   NRF52840_UNLOCK_REV,
   NRF52_DEVICE_TYPE,
@@ -35,6 +38,7 @@ import {
   ask,
   askFirst,
   checkAbort,
+  cleanupCtx,
   confirmBackupDevice,
   dataRiskError,
   factsText,
@@ -47,17 +51,26 @@ import {
   leaveNrf,
   planConfirmAsks,
   restartAfter,
+  saveBackup,
+  sayWaitsInLoader,
   sessionBackupFor,
   takeBackup,
   unproven,
+  WAITS_IN_LOADER,
   windowText,
   type Ask,
   type NrfDriver,
 } from "./common";
 import { opsDeps } from "./deps";
-import { checkEspFile, espFlashGate, requireCurrentEspBackup, requireEspBackup } from "./esp-board";
+import {
+  checkEspFile,
+  espFlashGate,
+  requireCurrentEspBackup,
+  requireEspBackup,
+  requireEspBoard,
+} from "./esp-board";
 import { clearForFinish, fileForFinish, markForFinish } from "./session";
-import type { FlashRequest, ImageSource, Session, SessionBackup } from "./types";
+import type { BackupFirst, FlashRequest, ImageSource, Session, SessionBackup } from "./types";
 import { askForData, dropBackup, fromNode, nameForFinish, type OpenedFile } from "./unproven";
 
 /** `FlashRequest` plus the release's `.ota` file, which the base contract has no field for. */
@@ -211,9 +224,17 @@ interface Planned<T> {
   note?: string;
 }
 
-/** Ask each of a plan's questions as a confirm of its own (restore and otafix). */
-async function askEach(ctx: RunCtx, p: Planned<unknown>): Promise<void> {
-  for (const a of p.asks) await ask(ctx, a);
+/** The parts of a joined confirm, each under its own title. */
+function partsText(parts: readonly Ask[]): string[] {
+  return parts.map((a) => `${a.title}: ${a.body}`);
+}
+
+/** Ask a plan's questions as one confirm, under the first one's title (restore and otafix). */
+async function askPlan(ctx: RunCtx, p: Planned<unknown>): Promise<void> {
+  const [first, ...rest] = p.asks;
+  if (first !== undefined) {
+    await ask(ctx, { title: first.title, body: [first.body, ...partsText(rest)].join("\n\n") });
+  }
   if (p.note !== undefined) ctx.log("info", p.note);
 }
 
@@ -237,17 +258,60 @@ export function skipBackupAsk(blank: boolean): Ask {
 }
 
 /**
+ * The confirm line for an install that takes its own backup. `doubt`: why it is unverified. `nrf`:
+ * an nRF52840, whose data can only be read by a tool that is sent over the app area.
+ */
+function backupFirstAsk(doubt: ReturnType<typeof unproven>, nrf: boolean): Ask {
+  const lead = `A full backup of this node is taken first, and you save it as an encrypted file. ${
+    nrf
+      ? "A small tool runs in place of the app while the page reads the node. Your data is not changed, and the new firmware is not installed, until the file is saved. Keep it plugged in."
+      : "Nothing is written to the node before that file is saved."
+  }`;
+  return {
+    title: "Back up first",
+    body:
+      doubt === null
+        ? lead
+        : `${lead} The backup will be UNVERIFIED: it may hold only a part of the node's data. ${noProofText(doubt)} Keep any backup file you saved earlier.`,
+  };
+}
+
+/**
+ * What starting fresh erases. Only the areas where EmberMesh keeps its data are blanked, and other
+ * firmware may keep keys anywhere, so only for EmberMesh does it say that the node's keys go.
+ */
+function erasedText(id: Identity): string {
+  return id.firmware === "embermesh"
+    ? "This install also erases the node's keys and contacts."
+    : "This install also erases the areas where EmberMesh keeps its keys and contacts. Keys and passwords that other firmware saved elsewhere may stay in the flash.";
+}
+
+/** `startFreshAsk` for an install that takes its own backup. */
+function freshAfterBackupAsk(id: Identity, unverified: boolean): Ask {
+  return {
+    title: "Erase contacts and identity",
+    body: `${erasedText(id)} ${
+      unverified
+        ? "The backup saved first is UNVERIFIED: it may hold only a part of what is erased."
+        : "The backup saved first has what is erased; restore it to get it back."
+    }`,
+  };
+}
+
+/**
  * What starting fresh does, as part of the install's confirm. `saved`: the session backup was
  * written to a file, so it is not the only copy. `unverified`: it may not hold everything.
  */
-export function startFreshAsk(saved: boolean, unverified = false): Ask {
+export function startFreshAsk(id: Identity, saved: boolean, unverified: boolean): Ask {
   return {
     title: "Erase contacts and identity",
-    body: unverified
-      ? `This install also erases the node's keys and contacts. The backup ${saved ? "you saved" : "in this tab"} is UNVERIFIED: it may hold only a part of them.`
-      : saved
-        ? "This install also erases the node's keys and contacts. Your session backup was saved to a file; restore it to get them back."
-        : "This install also erases the node's keys and contacts. Your session backup is the only copy.",
+    body: `${erasedText(id)} ${
+      unverified
+        ? `The backup ${saved ? "you saved" : "in this tab"} is UNVERIFIED: it may hold only a part of what is erased.`
+        : saved
+          ? "Your session backup was saved to a file; restore it to get back what is erased."
+          : "Your session backup is the only copy."
+    }`,
   };
 }
 
@@ -313,7 +377,7 @@ function checkLocal(d: DeviceDriver, bytes: Uint8Array, espTable?: Uint8Array): 
 async function planLocalEsp(
   d: DeviceDriver,
   image: Extract<ImageSource, { verified: false }>,
-  backup: SessionBackup | null,
+  backedUp: boolean,
   table: Uint8Array | undefined,
   keepData: boolean,
 ): Promise<Planned<InstallImage>> {
@@ -331,7 +395,7 @@ async function planLocalEsp(
   }
   // The node's table as it is now, not the backup's.
   const v = checkLocal(d, image.bytes, table);
-  if (v.refusals.length === 0 && v.format === "EspApp" && backup === null) {
+  if (v.refusals.length === 0 && v.format === "EspApp" && !backedUp) {
     throw new OpError(
       "E_NO_BACKUP",
       "This is an app without a partition table, which goes into the layout the node has now: back up this device first.",
@@ -369,7 +433,8 @@ async function planEsp(
   image: ImageSource,
   role: string | null,
   ota: VerifiedImage | null,
-  backup: SessionBackup | null,
+  /** There is a session backup of this node, or this run takes one before it writes. */
+  backedUp: boolean,
   table: Uint8Array | undefined,
   keepData: boolean,
 ): Promise<Planned<InstallImage>> {
@@ -377,7 +442,7 @@ async function planEsp(
   if (image instanceof VerifiedImage) {
     return { img: verifiedEsp(d, image, role, ota), asks: [] };
   }
-  return planLocalEsp(d, image, backup, table, keepData);
+  return planLocalEsp(d, image, backedUp, table, keepData);
 }
 
 /**
@@ -396,8 +461,8 @@ export async function prepareEspImage(
   keepData: boolean,
   ctx: RunCtx,
 ): Promise<InstallImage> {
-  const p = await planEsp(d, image, role, ota, backup, table, keepData);
-  await askEach(ctx, p);
+  const p = await planEsp(d, image, role, ota, backup !== null, table, keepData);
+  await askPlan(ctx, p);
   return p.img;
 }
 
@@ -534,7 +599,7 @@ export async function prepareNrfImage(
 ): Promise<NrfInstall> {
   const p = await planNrf(d, image, role, keepData);
   try {
-    await askEach(ctx, p);
+    await askPlan(ctx, p);
   } catch (e) {
     p.img.bin.fill(0);
     throw e;
@@ -664,7 +729,7 @@ export async function prepareNrf54Image(
 ): Promise<Nrf54Install> {
   const p = planNrf54(d, image, role, keepData);
   try {
-    await askEach(ctx, p);
+    await askPlan(ctx, p);
   } catch (e) {
     for (const sp of p.img.spans) sp.data.fill(0);
     throw e;
@@ -770,6 +835,101 @@ async function fileWrites(
   return { writes, deviceId: safety.deviceId };
 }
 
+/** A `backupFirst` that cannot be honoured is refused before the node is touched. */
+function checkBackupFirst(d: DeviceDriver, r: FlashRequest): BackupFirst | null {
+  const first = r.backupFirst;
+  if (first === undefined) return null;
+  if (r.skipBackup === true) {
+    throw new OpError(
+      "E_BAD_REQUEST",
+      "An install cannot both take a backup first and go without one.",
+    );
+  }
+  if (isNrf(d) && r.keepData) {
+    throw new OpError(
+      "E_BAD_REQUEST",
+      `On ${d.board.chip}, an install that takes its own backup also erases the data. To keep the data, back up this device first, then install.`,
+    );
+  }
+  // An untyped caller could still pass null, which would save the backup in plaintext.
+  const pass: unknown = first.passphrase;
+  if (typeof pass !== "string" || passphraseLength(pass) < MIN_PASSPHRASE_CODE_POINTS) {
+    throw new OpError(
+      "E_BAD_REQUEST",
+      `The backup needs a passphrase of at least ${String(MIN_PASSPHRASE_CODE_POINTS)} characters.`,
+    );
+  }
+  return first;
+}
+
+/**
+ * `backupFirst`: read the node and have the backup saved. Returns only once both are done; until
+ * then the run writes nothing, and on any failure or Stop the node is left as after Back up.
+ */
+async function backupBeforeWrite(
+  d: DeviceDriver,
+  id: Identity,
+  s: Session,
+  first: BackupFirst,
+  run: Run,
+  ctx: RunCtx,
+): Promise<SessionBackup> {
+  run.step("backup", false);
+  let b: SessionBackup;
+  try {
+    b = await takeBackup(d, id, s, ctx);
+  } catch (e) {
+    // On nRF52, takeBackup has put the app back already.
+    if (!isNrf(d)) await leaveUnwritten(d, false, ctx);
+    throw e;
+  }
+  try {
+    run.step("save backup", false);
+    await saveBackup(b, first.passphrase, first.save, id.source, ctx);
+    checkAbort(ctx);
+  } catch (e) {
+    await leaveUnwritten(d, b.savedSha256 !== null, ctx);
+    throw e;
+  }
+  return b;
+}
+
+/**
+ * The node was only read and the run ends: nRF52 gets its app back and an nRF54L15 is restarted
+ * (its core was halted), both best effort. An ESP32-S3 on its own USB stays in its loader, as after
+ * Back up. Behind a USB-UART bridge its app is started again, unless the backup was `saved`: that
+ * one can serve the next try only while the node does not run and change its data.
+ */
+async function leaveUnwritten(d: DeviceDriver, saved: boolean, ctx: RunCtx): Promise<void> {
+  if (isNrf(d)) {
+    await leaveNrf(d, ctx);
+  } else if (isNrf54(d)) {
+    try {
+      await d.reset(cleanupCtx(ctx));
+    } catch (e) {
+      ctx.log("warn", `Nothing was written, but the node could not be restarted: ${messageOf(e)}`);
+    }
+  } else if (d.board.usb !== "uart-bridge") {
+    sayWaitsInLoader(d, ctx);
+  } else if (saved) {
+    ctx.log("info", WAITS_IN_LOADER);
+  } else {
+    await d.startApp?.();
+    ctx.log(
+      "info",
+      "The new firmware was not installed. If the node does not start its firmware by itself, press RST.",
+    );
+  }
+}
+
+/** `FlashRequest.accepts` said no to the backup that the install would go by. */
+function notAccepted(): OpError {
+  return new OpError(
+    "E_NO_BACKUP",
+    "The page can't tell that the newest backup of this node in this tab was saved as a file. The new firmware was not installed. Take a new backup, then install.",
+  );
+}
+
 export async function flash(
   d: DeviceDriver,
   r: FlashRequestEsp,
@@ -782,6 +942,7 @@ export async function flash(
     throw new OpError("E_UNSUPPORTED", `Installing on ${d.board.chip} is not available yet.`);
   }
   checkAcknowledged(r.image);
+  const first = checkBackupFirst(d, r);
   preflightDataRisk(d, r);
   // identify only: the one confirm comes after every check, the backup requirement included, so
   // an install that cannot go on is refused before the user is asked anything.
@@ -795,18 +956,30 @@ export async function flash(
   }
   // ESP32-S3: a node that runs another board's image is refused here, whatever the backup.
   const espUnproven = espFlashGate(d, id);
+  // What Back up refuses to read, this run must not read either.
+  if (first !== null) requireEspBoard(d, id);
   // nRF52 before maint ran: a candidate found by app.bin (from memory, no device read).
-  const backup = await sessionBackupFor(d, s, id, ctx);
+  // With `first` the run relies on its own backup only, never on an older one.
+  const backup = first === null ? await sessionBackupFor(d, s, id, ctx) : null;
+  if (backup !== null && r.accepts?.(backup) === false) throw notAccepted();
   // Every check of the image and its plan comes before the backup requirement, so a file that
   // cannot go on is refused at once, not after the user has taken a backup for it.
   const plan = nrf
     ? await planNrf(d, r.image, r.role, r.keepData)
     : nrf54
       ? planNrf54(d, r.image, r.role, r.keepData)
-      : await planEsp(d, r.image, r.role, r.ota ?? null, backup, id.espTable, r.keepData);
+      : await planEsp(
+          d,
+          r.image,
+          r.role,
+          r.ota ?? null,
+          backup !== null || first !== null,
+          id.espTable,
+          r.keepData,
+        );
   const img = plan.img;
   // Before the "new node" box and the keep-data rule: neither lifts this one.
-  if (espUnproven) requireEspBackup(id, backup);
+  if (espUnproven && first === null) requireEspBackup(id, backup);
   // Addendum 10: nothing about an nRF54L15's app proves it is EmberMesh, so a backup is always
   // required there, whatever the image and keepData say.
   const skip = r.skipBackup === true && !nrf54;
@@ -815,13 +988,13 @@ export async function flash(
   const blankKept = r.keepData && id.firmware === "blank" && !nrf54;
   const why = unproven(d, id);
   const needed = nrf54 || (!skip && !blankKept && needsBackup(r.image, r.keepData, id));
-  if (needed && backup === null) {
+  if (needed && backup === null && first === null) {
     throw new OpError(
       "E_NO_BACKUP",
       `Back up this device first. Installing here can erase its identity and contacts.${why === null ? "" : " If you have a backup file of this node, you can also open it on the Restore tab."}`,
     );
   }
-  if (blankKept && !skip && backup === null) {
+  if (blankKept && !skip && backup === null && first === null) {
     ctx.log("info", "No firmware on the node, and its data is kept: no backup needed.");
   }
   // ESP32-S3: a backup this install relies on must hold what is on the node now.
@@ -842,7 +1015,7 @@ export async function flash(
     }
   }
   try {
-    await confirmAndInstall(d, r, s, { id, img, plan, backup, file, needed, skip }, ctx);
+    await confirmAndInstall(d, r, s, { id, img, plan, backup, first, file, needed, skip }, ctx);
   } finally {
     dropBackup(file);
   }
@@ -858,6 +1031,8 @@ interface Settled {
   img: InstallImage;
   plan: Planned<InstallImage>;
   backup: SessionBackup | null;
+  /** The backup this run takes and saves before it writes; `backup` is null then. */
+  first: BackupFirst | null;
   /** nRF52840: the backup file whose data goes on before the app, in place of the node's own. */
   file: OpenedFile | null;
   needed: boolean;
@@ -868,14 +1043,16 @@ async function confirmAndInstall(
   d: DeviceDriver,
   r: FlashRequestEsp,
   s: Session,
-  { id, img, plan, backup, file, needed, skip }: Settled,
+  { id, img, plan, backup: tabBackup, first, file, needed, skip }: Settled,
   ctx: RunCtx,
 ): Promise<void> {
   const nrf = isNrf(d);
+  let backup = tabBackup;
   // One confirm for the one decision: the facts, then each thing the user agrees to.
   const noBackup = skip && backup === null && file === null;
   const parts = [
     ...plan.asks,
+    ...(first === null ? [] : [backupFirstAsk(unproven(d, id), nrf)]),
     ...(noBackup ? [skipBackupAsk(id.firmware === "blank")] : []),
     ...(file === null
       ? []
@@ -891,12 +1068,15 @@ async function confirmAndInstall(
           noBackup
             ? {
                 title: "Erase contacts and identity",
-                body: "This install also erases the node's keys and contacts. There is no backup.",
+                body: `${erasedText(id)} There is no backup.`,
               }
-            : startFreshAsk(
-                backup !== null && backup.savedSha256 !== null,
-                backup?.unverified !== undefined,
-              ),
+            : first !== null
+              ? freshAfterBackupAsk(id, unproven(d, id) !== null)
+              : startFreshAsk(
+                  id,
+                  backup !== null && backup.savedSha256 !== null,
+                  backup?.unverified !== undefined,
+                ),
         ]),
   ];
   await askFirst(d, id, ctx, {
@@ -904,13 +1084,14 @@ async function confirmAndInstall(
     body: [
       `This will write firmware to the ${d.board.name} you connected.`,
       factsText(id, backup?.deviceId ?? null),
-      ...parts.map((a) => `${a.title}: ${a.body}`),
+      ...partsText(parts),
     ].join("\n\n"),
   });
   checkAbort(ctx);
   if (plan.note !== undefined) ctx.log("info", plan.note);
   const run = new Run("flash", d.board, ctx);
   await run.exec(async () => {
+    if (first !== null) backup = await backupBeforeWrite(d, id, s, first, run, ctx);
     if (nrf) {
       // maint runs from here on: on a refusal, a Stop or a failure the app goes back, unless the
       // data is half written or half erased.
@@ -933,7 +1114,12 @@ async function confirmAndInstall(
           data = `Its data now comes from the backup file you opened. ${ONLY_IN_TAB}`;
         } else if (needed && backup !== null) {
           run.step("check device", true);
-          await confirmBackupDevice(d, id, s, backup, ctx);
+          // It may be another one than the backup found by the app.
+          const used = await confirmBackupDevice(d, id, s, backup, ctx);
+          if (r.accepts?.(used) === false) {
+            await leaveNrf(d, ctx);
+            throw notAccepted();
+          }
         }
         if (!r.keepData) {
           // nRF52 erases through maint, which takes the app area: erase first, then the app.

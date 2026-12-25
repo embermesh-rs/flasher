@@ -7,11 +7,36 @@ import { PLAIN_BACKUP_WARNING } from "../backup/archive";
 import type { UserPort } from "../drivers/types";
 import { UserCancelledError } from "./userport";
 import type { RunView } from "./run-log";
-import type { SavedBackup, TabId, UiBoard, UiState } from "./state";
+import type { FileCheck } from "./inspect-file";
+import type { LocalFile, SavedBackup, TabId, UiBoard, UiState } from "./state";
 import { TAB_NAMES } from "./state";
 
 /** Boards whose simulated bootloader is the stock one (an OTAFIX update is suggested). */
 const STOCK_BOOTLOADER: readonly string[] = ["lilygo-techo", "rak3401-1w"];
+
+const DEMO_PIN = {
+  name: "OTAFIX",
+  version: "0.9.2",
+  boardId: "simulated",
+  softdevice: "simulated",
+  upstreamUrl: "",
+  upstreamSha256: "",
+};
+
+/** Stands in for a firmware file that the user chose, and for what its check says. */
+export function sampleFirmware(b: UiBoard): { local: LocalFile; fileCheck: FileCheck } {
+  const esp = b.chip === "ESP32-S3";
+  const end = esp ? "merged.bin" : b.chip === "nRF52840" ? "v1.19.0.uf2" : "v1.19.0.hex";
+  return {
+    local: { name: `${b.id}_companion-${end}`, bytes: new Uint8Array(1) },
+    fileCheck: {
+      ok: true,
+      kind: esp ? "full" : "app",
+      namesBoard: false,
+      text: `Right chip, and it fits the memory. The file doesn't say which board it is for: check its name. It is ${esp ? "a full image with its own bootloader" : "firmware only, with no bootloader"}.`,
+    },
+  };
+}
 
 /** The simulated node behind a board: what a driver would read once connected. */
 export function withDemoDevice(b: UiBoard): UiBoard {
@@ -27,6 +52,8 @@ export function withDemoDevice(b: UiBoard): UiBoard {
   const stock = STOCK_BOOTLOADER.includes(b.id);
   return {
     ...b,
+    // Stands in when no release is loaded, so that the choice shows.
+    otafixPin: b.otafixPin ?? (stock ? DEMO_PIN : null),
     // The demo simulates OTAFIX only.
     gdfu: null,
     deviceId: "9F2C41D07A3E55B1",
@@ -46,7 +73,7 @@ function plan(b: UiBoard, tab: TabId, s: UiState): PlanStep[] {
   const esp = b.chip === "ESP32-S3";
   const role = s.role ?? b.defaultRole;
   const ext = b.ext !== null;
-  const roleLabel = (s.blFw ?? role).replace("-", " ");
+  const roleLabel = s.blFw === "local" ? (s.local?.name ?? "") : (s.blFw ?? role).replace("-", " ");
   const out: PlanStep[] = [];
   const add = (label: string, weight: number): void => {
     out.push([label, weight]);
@@ -54,11 +81,15 @@ function plan(b: UiBoard, tab: TabId, s: UiState): PlanStep[] {
   switch (tab) {
     case "install":
       add("Check board identity", 4);
-      if (!s.keep || b.firmware.startsWith("Zeph")) add("Safety backup (two reads, compared)", 10);
+      if (s.backupFirst) {
+        add("Read the node twice and compare", 14);
+        add("Encrypt and save the backup file", 3);
+      } else if (!s.keep || b.firmware.startsWith("Zeph"))
+        add("Safety backup (two reads, compared)", 10);
       if (nrf) {
         add("Reset to bootloader (1200-baud touch)", 4);
         add("Pick the bootloader port", 3);
-        add(`Send ${role} over serial DFU`, 14);
+        add(`Send ${(s.src === "local" ? s.local?.name : null) ?? role} over serial DFU`, 14);
       } else if (esp) {
         add("Stop in ROM loader", 3);
         add("Write bootloader + partition table", 5);
@@ -117,7 +148,7 @@ function plan(b: UiBoard, tab: TabId, s: UiState): PlanStep[] {
         add("Leave the node in the bootloader (UF2 drive)", 3);
       } else {
         if (s.blAfter === "restore") add("Restore identity and contacts from the backup", 10);
-        add(`Install EmberMesh ${roleLabel}`, 12);
+        add(`Install ${s.blFw === "local" ? "" : "EmberMesh "}${roleLabel}`, 12);
         add("Restart and read version", 4);
       }
       break;
@@ -162,6 +193,8 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 export interface DemoRun {
   board: UiBoard;
   tab: TabId;
+  /** What the run panel is titled, when not after the tab. */
+  title?: string;
   state: UiState;
   ui: UserPort;
   view: RunView;
@@ -180,6 +213,14 @@ export type DemoOutcome =
  */
 async function preflight(run: DemoRun): Promise<boolean> {
   const { board, tab, state: s, ui } = run;
+  if (tab === "install" && s.src === "local") {
+    return ui.confirm({
+      title: "Install firmware",
+      body: `This will write ${s.local?.name ?? "the file"} to the ${board.name} you connected.${
+        s.backupFirst ? " A full backup is saved first, as an encrypted file." : ""
+      }\n\nNobody has checked this file.`,
+    });
+  }
   if (tab === "install" && !s.keep) {
     return ui.confirm({
       title: "Start fresh?",
@@ -239,7 +280,7 @@ export async function runDemo(run: DemoRun): Promise<DemoOutcome> {
   const steps = plan(board, tab, s);
   run.onBegin();
   view.begin(
-    `${TAB_NAMES[tab]} · ${board.name}`,
+    run.title ?? `${TAB_NAMES[tab]} · ${board.name}`,
     steps.map((st) => st[0]),
   );
   view.log("info", `> ${tab} on ${board.name} (${board.idKind} ${board.deviceId})`);
@@ -260,7 +301,11 @@ export async function runDemo(run: DemoRun): Promise<DemoOutcome> {
     view.setProgress(done / total);
   }
   let backup: SavedBackup | null = null;
-  if (tab === "backup" || (tab === "bootloader" && s.blSave)) {
+  if (
+    tab === "backup" ||
+    (tab === "install" && s.backupFirst) ||
+    (tab === "bootloader" && s.blSave)
+  ) {
     const name = demoBackupName(board);
     backup = {
       boardId: board.id,
@@ -280,7 +325,7 @@ export async function runDemo(run: DemoRun): Promise<DemoOutcome> {
         ? "backup ok: both reads identical, file saved"
         : tab === "erase"
           ? "erase ok: node restarted with a new identity"
-          : `ok: node restarted, running ${tab === "install" ? `EmberMesh ${run.release ?? "(no release)"} ${role}` : "as expected"}`;
+          : `ok: node restarted, running ${tab === "install" && s.src === "local" ? (s.local?.name ?? "") : tab === "install" ? `EmberMesh ${run.release ?? "(no release)"} ${role}` : "as expected"}`;
   view.log("info", closing);
   view.finish("done");
   return { status: "done", backup };
