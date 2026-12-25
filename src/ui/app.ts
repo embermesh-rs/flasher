@@ -7,9 +7,16 @@ import { parseBackup, savedApp } from "../backup/archive";
 import { hasMagic } from "../backup/envelope";
 import { catalogBoards, withRelease } from "../catalog/boards";
 import { loadRelease, type Release } from "../catalog/manifest";
-import { defaultTag, loadReleaseTags, shippedPolicy, tagLabels } from "../catalog/releases";
+import {
+  canHideCandidates,
+  defaultTag,
+  listedTags,
+  loadReleaseTags,
+  shippedPolicy,
+  tagLabels,
+} from "../catalog/releases";
 import type { BootKind } from "../catalog/types";
-import { compareTags } from "../../scripts/lib/releases-list.mjs";
+import { compareTags, isFinalTag } from "../../scripts/lib/releases-list.mjs";
 import { createDriver } from "../drivers";
 import { DeviceError, type DeviceDriver, type Identity } from "../drivers/types";
 import { isNrf } from "../ops/common";
@@ -171,16 +178,51 @@ function releaseControls(onSelect: (tag: string) => void, onRetry: () => void): 
   const note = h("p", { class: "hint", id: "release-note", "data-key": "release-note" });
   let ready = false;
   let busy = false;
+  // Kept across a new list; a reload starts unticked.
+  const candidates = h("input", {
+    type: "checkbox",
+    id: "release-rcs",
+    "data-key": "release-rcs",
+  });
+  const candidatesRow = h(
+    "label",
+    { class: "rel-rcs", for: "release-rcs", hidden: true },
+    candidates,
+    "Show release candidates",
+  );
+  const candidateBadge = h("span", { class: "badge b-rc", hidden: true }, "Release candidate");
   const sync = (): void => {
     select.disabled = busy || !ready;
+    candidates.disabled = select.disabled;
+    candidatesRow.hidden = !ready || !canHideCandidates(offered);
+    candidateBadge.hidden = !ready || isFinalTag(select.value);
   };
   const only = (text: string): void => {
     ready = false;
     select.replaceChildren(h("option", {}, text));
     sync();
   };
+  const list = (selected: string): void => {
+    select.replaceChildren(
+      ...tagLabels(listedTags(offered, candidates.checked)).map(({ tag, label, candidate }) =>
+        h("option", { value: tag, class: candidate ? "rc" : null }, label),
+      ),
+    );
+    select.value = selected;
+    sync();
+  };
   select.addEventListener("change", () => {
+    sync();
     onSelect(select.value);
+  });
+  candidates.addEventListener("change", () => {
+    const was = select.value;
+    // A candidate about to leave the list gives way to the latest final, which is then loaded.
+    const now = listedTags(offered, candidates.checked).includes(was)
+      ? was
+      : (defaultTag(offered) ?? "");
+    list(now);
+    if (now !== was) onSelect(now);
   });
   retry.addEventListener("click", () => {
     if (retryFor === "manifest") onSelect(select.value);
@@ -193,7 +235,9 @@ function releaseControls(onSelect: (tag: string) => void, onRetry: () => void): 
       { class: "rel" },
       h("label", { for: "release" }, "Release"),
       select,
+      candidatesRow,
       retry,
+      candidateBadge,
       badge,
       note,
     ),
@@ -224,17 +268,13 @@ function releaseControls(onSelect: (tag: string) => void, onRetry: () => void): 
         only("No releases");
         return;
       }
-      select.replaceChildren(
-        ...tagLabels(tags).map(({ tag, label }) => h("option", { value: tag }, label)),
-      );
-      select.value = defaultTag(tags) ?? "";
       ready = true;
-      sync();
+      list(defaultTag(tags) ?? "");
     },
     show(status, detail, signed) {
       retryFor = "manifest";
       retry.hidden = status !== "error";
-      // The date comes from the signed manifest, not from the list. A pre-release above the latest
+      // The date comes from the signed manifest, not from the list. A candidate above the latest
       // final is not pointed at: it is for whoever looks for it.
       const latest = defaultTag(offered);
       const older =

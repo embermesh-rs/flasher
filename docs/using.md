@@ -17,9 +17,11 @@ To only get the firmware files, see [Download the firmware](#download-the-firmwa
 - Take a backup before you change a node that matters. A backup holds the node's identity (its
   private key) and, on most boards, its contacts. See [Back up](#back-up).
 - Pick a release in the **Release** box at the top right. The page starts with the newest final
-  release, marked **(latest)**. A newer one marked **(pre-release)** is for testing. The badge next to it says **Manifest
-  signed** when the page has checked the release's signature. If it says **Manifest rejected**, do
-  not use that release. See [security.md](security.md).
+  release, marked **(latest)**. Release candidates are for testing: tick **Show release candidates**
+  to list them too. A selected candidate has a yellow **Release candidate** label. While there is no
+  final release, the candidates are listed without the tick. Another badge says **Manifest signed**
+  when the page has checked the release's signature. If it says **Manifest rejected**, do not use that
+  release. See [security.md](security.md).
 
 ## Connect a node
 

@@ -191,6 +191,8 @@ await t("G5 releases: drafts, bad tags, missing assets skipped; newest first; ma
   ];
   const p = await page(); await mount(p, { list: ok(list) }); await open(p);
   await p.waitForFunction(() => document.querySelector("#release")?.options.length > 1);
+  A(!(await p.locator("#release option").allInnerTexts()).join().includes("-rc."), "candidate listed before the tick");
+  await p.locator("#release-rcs").check();
   const vals = await p.locator("#release option").allInnerTexts();
   A(!vals.join().match(/9\.9|\.99|\.98|\n/), vals.join());
   A(vals.filter((v) => /v1\./.test(v)).length === 10, "count " + vals.length + vals.join());

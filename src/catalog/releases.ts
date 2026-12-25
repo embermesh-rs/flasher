@@ -98,11 +98,29 @@ export function defaultTag(tags: readonly string[]): string | undefined {
   return tags.find(isFinalTag) ?? tags[0];
 }
 
-/** The offered tags as the picker words them: `(latest)` for the default, `(pre-release)` above it. */
-export function tagLabels(tags: readonly string[]): { tag: string; label: string }[] {
-  const latest = tags.indexOf(defaultTag(tags) ?? "");
-  return tags.map((tag, i) => ({
-    tag,
-    label: i === latest ? `${tag} (latest)` : i < latest ? `${tag} (pre-release)` : tag,
-  }));
+/** Whether release candidates can be left out: only beside a final release to use instead. */
+export function canHideCandidates(tags: readonly string[]): boolean {
+  return tags.some(isFinalTag) && !tags.every(isFinalTag);
+}
+
+/** The offered tags the picker lists: without the candidates unless they are asked for. */
+export function listedTags(tags: readonly string[], candidates: boolean): string[] {
+  return candidates || !canHideCandidates(tags) ? [...tags] : tags.filter(isFinalTag);
+}
+
+/**
+ * The offered tags as the picker words them. `candidate` is true for a release candidate; the word
+ * is in the label too, because not every system shows the colour of an option.
+ */
+export function tagLabels(
+  tags: readonly string[],
+): { tag: string; label: string; candidate: boolean }[] {
+  const latest = defaultTag(tags);
+  return tags.map((tag) => {
+    const candidate = !isFinalTag(tag);
+    const words = [tag === latest && "latest", candidate && "release candidate"]
+      .filter(Boolean)
+      .join(", ");
+    return { tag, label: words === "" ? tag : `${tag} (${words})`, candidate };
+  });
 }
