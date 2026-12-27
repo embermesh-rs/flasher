@@ -12,6 +12,7 @@ import { FsaError } from "../transport/fsa";
 import { parseBootInfo } from "../wasm/em";
 import type { runAction as runActionType } from "./actions";
 import { mountApp } from "./app";
+import type { UiBoard } from "./state";
 import { holdNode } from "./tab-lock";
 import { UserCancelledError } from "./userport";
 
@@ -40,6 +41,19 @@ vi.mock("../drivers", async (original) => ({
   ...(await original<typeof import("../drivers")>()),
   createDriver: fake.createDriver,
 }));
+/** The real boards, but the two of these tests have a fixed status: a release may change theirs. */
+vi.mock("../catalog/boards", async (original) => {
+  const real = await original<typeof import("../catalog/boards")>();
+  const status: Record<string, UiBoard["status"]> = {
+    "lilygo-tdeck": "untested",
+    "xiao-esp32s3": "ok",
+  };
+  return {
+    ...real,
+    catalogBoards: () =>
+      real.catalogBoards().map((b) => ({ ...b, status: status[b.id] ?? b.status })),
+  };
+});
 vi.mock("../catalog/releases", async (original) => ({
   ...(await original<typeof import("../catalog/releases")>()),
   loadReleaseTags: fake.loadReleaseTags,
@@ -98,15 +112,11 @@ vi.mock("../backup/archive", async (original) => ({
 let doc: FakeDocument;
 let root: FakeElement;
 const windowListeners = new Map<string, (e: Event) => void>();
-/** An untested ESP32-S3 board, whichever the vendored board list still has. */
-let UNTESTED = "";
+const UNTESTED = "lilygo-tdeck";
 const TESTED = "xiao-esp32s3";
 
 beforeEach(async () => {
   loadEm();
-  const untested = catalogBoards().find((b) => b.status === "untested" && b.chip === "ESP32-S3");
-  if (untested === undefined) throw new Error("the board list has no untested ESP32-S3 board");
-  UNTESTED = untested.id;
   doc = installFakeDom({});
   const el = doc.createElement("div");
   doc.body.append(el);
