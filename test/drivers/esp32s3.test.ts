@@ -88,9 +88,10 @@ class Hw {
   disconnects = 0;
   /** How long letting go of a session takes; null: it never ends. */
   releaseMs: number | null = 0;
-  /** Sessions that hold the port now, and the most at one time. */
-  open = 0;
-  maxOpen = 0;
+  /** Letting go of a session fails with this, and the port stays open. */
+  releaseError: Error | null = null;
+  /** The open ports, each with the session that opened it: a port opens only once. */
+  held = new Map<SerialPort, object>();
   connectError: Error | null = null;
   writeError: Error | null = null;
   /** The next flash read fails with this. */
@@ -123,14 +124,23 @@ class Hw {
     this.ports.push(port);
     this.sessions++;
     this.links.push(link);
+    const holder = {};
+    const free = (): void => {
+      if (this.held.get(port) === holder) this.held.delete(port);
+    };
     const loader: EspLoaderLike = {
       chip: { CHIP_NAME: this.chipName, readMac: () => Promise.resolve(this.mac) },
       main: () => {
-        this.maxOpen = Math.max(this.maxOpen, ++this.open);
         this.onConnect(link);
         if (port === this.badPort) {
           return Promise.reject(new DOMException("Failed to open serial port.", "NetworkError"));
         }
+        if (this.held.has(port)) {
+          return Promise.reject(new DOMException("The port is already open.", "InvalidStateError"));
+        }
+        this.held.set(port, holder);
+        // An unplug ends the connection, so the port no longer counts as open.
+        port.addEventListener("disconnect", free, { once: true });
         return this.connectError ? Promise.reject(this.connectError) : Promise.resolve("ok");
       },
       detectFlashSize: () => Promise.resolve(this.sizeText),
@@ -192,11 +202,12 @@ class Hw {
       transport: {
         disconnect: () => {
           this.disconnects++;
+          if (this.releaseError !== null) return Promise.reject(this.releaseError);
           const ms = this.releaseMs;
           return new Promise((resolve) => {
             if (ms === null) return;
             setTimeout(() => {
-              this.open--;
+              free();
               resolve();
             }, ms);
           });
@@ -1836,11 +1847,10 @@ describe("behind a USB-UART bridge (Heltec V3)", () => {
           const c = closing(at, 2400);
           expect(await run(c)).toEqual({ error: null, ms: 2400 });
           expect(c.hw.links).toEqual([FAST, SLOW]);
-          expect(c.hw.maxOpen).toBe(1);
           expect(c.picks).toHaveLength(1);
         }
       });
-      it("gives the first error when it never closes, and the next try is slow", async () => {
+      it("gives the first error when it does not close; the next try is slow, once it has", async () => {
         for (const at of ["read", "connect"] as const) {
           const c = closing(at, null);
           const { error, ms } = await run(c);
@@ -1848,8 +1858,24 @@ describe("behind a USB-UART bridge (Heltec V3)", () => {
           expect(ms).toBe(10_000);
           expect(c.hw.links).toEqual([FAST]);
           expect(c.logs.filter((l) => l.startsWith("warn"))).toEqual([]);
-          await c.drv.read(["bond.bin"], c.ctx);
-          expect(c.hw.links).toEqual([FAST, SLOW]);
+          const refused = await run(c);
+          expect(refused.error).toMatchObject({
+            code: "ESP_CONNECT_FAILED",
+            message: expect.stringContaining("The port is already open.") as string,
+          });
+          c.hw.held.clear();
+          expect((await run(c)).error).toBeNull();
+          expect(c.hw.links).toEqual([FAST, SLOW, SLOW]);
+        }
+      });
+      it("gives the first error, at once, when closing fails", async () => {
+        for (const at of ["read", "connect"] as const) {
+          const c = closing(at, 0);
+          c.hw.releaseError = new Error("The port could not be closed.");
+          const { error, ms } = await run(c);
+          expect(error).toMatchObject({ code: "ESP_TIMEOUT" });
+          expect(ms).toBe(0);
+          expect(c.hw.links).toEqual([FAST]);
         }
       });
       it("a Stop ends the wait", async () => {
