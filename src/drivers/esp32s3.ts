@@ -10,6 +10,7 @@
 //   exception to both: its line is a real UART, so the baud goes up once the stub runs, and its
 //   port belongs to the bridge, so it stays through a chip reset and is kept. Bridges cannot be
 //   told apart by USB, so the user always picks the port and the MAC is compared at every connect.
+//   When the link fails at the higher baud, the action runs once more at the ROM loader's.
 //
 // The board checks (PSRAM, whose image the node runs) are em-web's, as in `cargo xtask`; see
 // esp-board.ts. An em-web without them gets no board that needs them (catalog/policy.ts).
@@ -18,6 +19,7 @@
 // "interrupted" from then on.
 //
 // Payload bytes are never logged; only names, addresses and lengths.
+import type { FlashReadCallback } from "esptool-js";
 import { boardUi } from "../catalog/boards-ui";
 import { espUncheckable } from "../catalog/policy";
 import type {
@@ -61,7 +63,7 @@ import {
   type RunCtx,
   type WriteOptions,
 } from "./types";
-import { boardLabel, isAborted, restate, sha256Hex } from "./util";
+import { boardLabel, hex, isAborted, restate, sha256Hex } from "./util";
 
 export const SECTOR = 0x1000;
 export const WINDOW = 0x10_0000; // 1 MiB
@@ -100,6 +102,8 @@ const RTC_WDT_TICKS = 20000;
 const GONE_MS = 3000;
 /** How long letting go of a session waits: esptool-js waits for its streams without an end. */
 const RELEASE_MS = 2000;
+/** How much longer the slow retry waits for that: it opens the same port, and gets one chance. */
+const REOPEN_MS = 8000;
 /**
  * How long close() gives the register writes of the restart, and then the port to go. With
  * RELEASE_MS (at the same time as the second) this is the 3 s that the page waits for (ui/app.ts,
@@ -112,8 +116,25 @@ const NOT_RESTARTED =
   "The board did not restart. Press RST (or unplug it and plug it in) to start it.";
 /** The chip on the port is not the board it should be: a bridge starts its app again. */
 const WRONG_BOARD: readonly string[] = ["ESP_FLASH_SIZE_MISMATCH", "ESP_PSRAM_MISMATCH"];
+/** The port is there, but the chip went silent or data did not get across whole. */
+const LINK_BAD: readonly string[] = [
+  "ESP_TIMEOUT",
+  "ESP_SHORT_READ",
+  "ESP_READ_DAMAGED",
+  "ESP_SEND_FAILED",
+];
 /** Codes after which the link is not in step with the chip any more. */
-const LINK_BROKEN: readonly string[] = ["ESP_TIMEOUT", "SERIAL_LOST", "ESP_SHORT_READ"];
+const LINK_BROKEN: readonly string[] = [...LINK_BAD, "SERIAL_LOST"];
+/** The block size esptool-js's readFlash asks the stub for: every packet but the last has it. */
+const READ_BLOCK = 0x1000;
+/**
+ * How long one packet of a flash read may take. At 115200 baud it needs about 0.4 s; esptool-js
+ * waits 100 s, which leaves the user looking at a dead link.
+ */
+const READ_PACKET_MS = 10_000;
+/** The stub's MD5 of what it read, sent after the data, and how long to wait for it. */
+const DIGEST_LEN = 16;
+const DIGEST_MS = 3000;
 
 /** The slice of esptool-js's ESPLoader this driver calls (what tests fake). */
 export interface EspLoaderLike {
@@ -161,6 +182,8 @@ export type EspSessionFactory = (port: SerialPort, o: EspLink) => Promise<EspSes
 export interface EspLink {
   /** Through a USB-UART bridge, not the chip's own USB-Serial-JTAG. */
   bridge: boolean;
+  /** Behind a bridge: stay at the ROM loader's baud, because the higher one failed. */
+  slow?: boolean;
 }
 
 /** The serial settings for a link: esptool-js changes to `baudrate` once its stub runs. */
@@ -171,16 +194,29 @@ export function espLinkOptions(o: EspLink): {
 } {
   return o.bridge
     ? {
-        baudrate: BRIDGE_BAUD,
+        baudrate: o.slow === true ? BAUD : BRIDGE_BAUD,
         romBaudrate: BAUD,
         serialOptions: { bufferSize: BRIDGE_BUFFER },
       }
     : { baudrate: BAUD, romBaudrate: BAUD };
 }
 
+/** A flash read whose data did not arrive as the chip sent it. Says nothing about the flash. */
+export class DamagedReadError extends Error {
+  override name = "DamagedReadError";
+}
+
+/** What esptool-js threw (the cause) while it sent data to write through a bridge. */
+class SendError extends Error {
+  override name = "SendError";
+}
+
 /**
- * esptool-js's loader with register reads that check the status bytes of the answer, as its other
- * commands do: its own readReg takes the value of a failed read (0) for the register's.
+ * esptool-js's loader with two changes:
+ * - Register reads check the status bytes of the answer, as its other commands do: its own readReg
+ *   takes the value of a failed read (0) for the register's.
+ * - Flash reads take the MD5 that the stub sends after the data, and compare it. Its own readFlash
+ *   leaves it unread, where the next command can trip over it.
  */
 export function checkedLoader(m: Pick<typeof import("esptool-js"), "ESPLoader">) {
   return class extends m.ESPLoader {
@@ -195,6 +231,38 @@ export function checkedLoader(m: Pick<typeof import("esptool-js"), "ESPLoader">)
       );
       if (typeof v !== "number") throw new Error("The register read gave no value.");
       return v;
+    }
+
+    override async readFlash(
+      addr: number,
+      size: number,
+      onPacketReceived: FlashReadCallback = null,
+    ): Promise<Uint8Array> {
+      const pkt = new Uint8Array(16);
+      [addr, size, READ_BLOCK, 1024].forEach((v, i) => {
+        pkt.set(this._intToByteArray(v), i * 4);
+      });
+      const res = await this.checkCommand("read flash", this.ESP_READ_FLASH, pkt);
+      if (res !== 0) throw new Error("The flash read was refused.");
+      const out = new Uint8Array(size);
+      let got = 0;
+      while (got < size) {
+        const packet = await this.transport.read(READ_PACKET_MS);
+        if (packet.length === 0) continue;
+        // Checked at once: after lost bytes the full size would never come.
+        if (packet.length !== Math.min(READ_BLOCK, size - got)) {
+          throw new DamagedReadError("A packet of the flash read has the wrong length.");
+        }
+        out.set(packet, got);
+        got += packet.length;
+        await this.transport.write(this._intToByteArray(got));
+        onPacketReceived?.(packet, got, size);
+      }
+      const digest = await this.transport.read(DIGEST_MS);
+      if (digest.length !== DIGEST_LEN || hex(digest) !== md5Hex(out)) {
+        throw new DamagedReadError("The flash read does not match the chip's digest of it.");
+      }
+      return out;
     }
   };
 }
@@ -304,8 +372,14 @@ export class Esp32s3 implements DeviceDriver {
   /** Behind a USB-UART bridge (Heltec V3), not the chip's own USB. */
   readonly #bridge: boolean;
   #port: SerialPort | null = null;
+  /** The port of the last connect, for the second try at the slow speed. */
+  #lastPort: SerialPort | null = null;
+  /** The link failed at BRIDGE_BAUD: every later session stays at BAUD. */
+  #slow = false;
   #session: EspSession | null = null;
-  /** The session whose port went away last (USB-Serial-JTAG only). */
+  /** The last session's port closing: whether it closed cleanly. */
+  #closing: Promise<boolean> = Promise.resolve(true);
+  /** The session whose port went away last. */
   #lost: EspSession | null = null;
   #mac: string | null = null;
   #wrote = false;
@@ -345,28 +419,46 @@ export class Esp32s3 implements DeviceDriver {
     return new DeviceError(code, this.#state, message, cause === undefined ? undefined : { cause });
   }
 
-  /** Turn whatever esptool-js or the browser threw into a DeviceError carrying the right state. */
-  #map(e: unknown, code: string, what: string): DeviceError {
-    if (e instanceof DeviceError) return restate(e, this.#state);
+  /**
+   * Turn whatever esptool-js or the browser threw on session `s` into a DeviceError carrying the
+   * right state.
+   */
+  #map(thrown: unknown, code: string, what: string, s = this.#session): DeviceError {
+    if (thrown instanceof DeviceError) return restate(thrown, this.#state);
+    const sending = thrown instanceof SendError;
+    const e = sending ? thrown.cause : thrown;
     const msg = e instanceof Error ? e.message : String(e);
     const name = e instanceof Error ? e.name : "";
-    if (name === "TimeoutError") {
-      return this.#err("ESP_TIMEOUT", `${what}: the chip stopped answering.`, e);
-    }
-    // "Serial data stream stopped" is what esptool-js makes of an unplug. A silent chip gives it
-    // too; taking that for a lost port only means the next try looks the port up again.
+    // esptool-js says "Serial data stream stopped" (or "No serial data received", in the middle of
+    // a packet) whenever nothing comes in. Only the port's own event tells an unplug from a silent
+    // chip.
+    const silent =
+      name === "TimeoutError" || /serial data stream stopped|no serial data received/i.test(msg);
+    const gone = s !== null && s === this.#lost;
     if (
       name === "NetworkError" ||
-      /device has been lost|port.*(closed|lost)|serial data stream stopped/i.test(msg)
+      /device has been lost|port.*(closed|lost)/i.test(msg) ||
+      (gone && (silent || this.#bridge))
     ) {
       return this.#err("SERIAL_LOST", `${what}: the device went away.`, e);
     }
-    if (/md5/i.test(msg)) {
+    if (silent) return this.#err("ESP_TIMEOUT", `${what}: the chip stopped answering.`, e);
+    // Before the MD5 of written data below: this is about what was read. The other two are what
+    // esptool-js makes of bytes that are not a whole packet.
+    if (e instanceof DamagedReadError || /invalid head of packet|invalid slip escape/i.test(msg)) {
+      return this.#err("ESP_READ_DAMAGED", `${what}: data from the chip arrived damaged.`, e);
+    }
+    // While sending, only the comparison itself speaks about the written data: the command that asks
+    // for the MD5 can fail on a bad link too.
+    if ((sending ? /md5 of file does not match/i : /md5/i).test(msg)) {
       return this.#err(
         "ESP_VERIFY_FAILED",
         `${what}: the chip's MD5 of the written data differs.`,
         e,
       );
+    }
+    if (sending) {
+      return this.#err("ESP_SEND_FAILED", `${what}: sending data to the chip failed: ${msg}`, e);
     }
     return this.#err(code, `${what}: ${msg}`, e);
   }
@@ -375,18 +467,67 @@ export class Esp32s3 implements DeviceDriver {
     try {
       return await fn();
     } catch (e) {
-      const err = this.#map(e, code, what);
+      let err = this.#map(e, code, what);
       // Whatever esptool-js or the browser threw, or a broken link: the session may be dead or out
       // of step, so the next call connects again (#mac stays, to compare).
       if (!(e instanceof DeviceError) || LINK_BROKEN.includes(err.code)) {
         const s = this.#session;
         this.#session = null;
-        if (s) await this.#release(s);
-        if (err.code === "SERIAL_LOST") this.#port = null;
+        if (s) {
+          await this.#release(s);
+          // The port's event may have come only now.
+          err = this.#map(e, code, what, s);
+        }
+        // On its own USB a silent chip may have been unplugged without the event: look again.
+        if (err.code === "SERIAL_LOST" || (!this.#bridge && err.code === "ESP_TIMEOUT")) {
+          this.#port = null;
+        }
         // Without the session startApp cannot reset a bridge board out of its loader.
         if (s) throw this.#withResetHint(err);
       }
       throw err;
+    }
+  }
+
+  /**
+   * #guard for an action that can run again from its start. Behind a bridge, when the link fails at
+   * the higher baud, it runs once more at the ROM loader's, on the same port; #connect compares the
+   * MAC. The driver then stays at that speed, so a failure there is final. `fn` is told whether this
+   * is the second run.
+   */
+  async #guardLink<T>(
+    code: string,
+    what: string,
+    ctx: RunCtx,
+    fn: (again: boolean) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await this.#guard(code, what, () => fn(false));
+    } catch (e) {
+      if (
+        !this.#bridge ||
+        this.#slow ||
+        isAborted(ctx.signal) ||
+        !(e instanceof DeviceError) ||
+        !LINK_BAD.includes(e.code)
+      ) {
+        throw e;
+      }
+      this.#slow = true;
+      // A port that is still closing cannot be opened: leave the slow try to the user then.
+      const closed = await this.#closed(ctx);
+      this.#checkAbort(ctx);
+      if (!closed) throw e;
+      // A failed connect forgot the port, but the user has just picked it: do not ask again.
+      this.#port ??= this.#lastPort;
+      const why =
+        e.code === "ESP_TIMEOUT"
+          ? "The chip stopped answering."
+          : e.code === "ESP_SEND_FAILED"
+            ? "Sending data to the chip failed."
+            : "Data from the chip arrived damaged.";
+      ctx.log("warn", `${why} Starting this step again at a slower speed. It will take longer.`);
+      return await this.#guard(code, what, () => fn(true));
     }
   }
 
@@ -403,7 +544,23 @@ export class Esp32s3 implements DeviceDriver {
 
   /** Let go of the port; a stream that never unlocks does not hold up the caller for good. */
   async #release(s: EspSession): Promise<void> {
-    await settled(s.transport.disconnect(), RELEASE_MS);
+    this.#closing = s.transport.disconnect().then(
+      () => true,
+      () => false,
+    );
+    await settled(this.#closing, RELEASE_MS);
+  }
+
+  /** Whether the released port has closed cleanly, within REOPEN_MS; a Stop ends the wait. */
+  async #closed(ctx: RunCtx): Promise<boolean> {
+    const done = new AbortController();
+    const late = sleep(REOPEN_MS, AbortSignal.any([ctx.signal, done.signal])).then(
+      () => false,
+      () => false,
+    );
+    const closed = await Promise.race([this.#closing, late]);
+    done.abort();
+    return closed;
   }
 
   #checkAbort(ctx: RunCtx): void {
@@ -454,9 +611,15 @@ export class Esp32s3 implements DeviceDriver {
         pick.asked = true;
       }));
     this.#port = port;
+    this.#lastPort = port;
     let session: EspSession | null = null;
     try {
-      session = await this.#factory(port, { bridge: this.#bridge });
+      session = await this.#factory(
+        port,
+        this.#slow ? { bridge: true, slow: true } : { bridge: this.#bridge },
+      );
+      // A bridge's port stays through the reset of the chip, so its going is an unplug from here on.
+      if (this.#bridge) this.#watch(session, port);
       try {
         await session.loader.main("default_reset");
       } catch (e) {
@@ -498,6 +661,7 @@ export class Esp32s3 implements DeviceDriver {
         e,
         "ESP_CONNECT_FAILED",
         `Could not connect to the chip (${hint}, then retry)`,
+        session,
       );
       // connect's own reset puts the chip in its loader, before the sync that may then fail.
       throw session !== null && !(e instanceof DeviceError) ? this.#withResetHint(err) : err;
@@ -570,7 +734,7 @@ export class Esp32s3 implements DeviceDriver {
     this.#checkAbort(ctx);
     this.#wrote = true; // from here the flash may have changed
     this.#unfinished = true;
-    await s.loader.writeFlash({
+    const sent = s.loader.writeFlash({
       fileArray: [{ data, address: addr }],
       flashMode: "keep",
       flashFreq: "keep",
@@ -587,6 +751,12 @@ export class Esp32s3 implements DeviceDriver {
       },
       calculateMD5Hash: md5Hex,
     });
+    // Behind a bridge a failed transfer may be the link's fault (#guardLink): keep it apart.
+    await (this.#bridge
+      ? sent.catch((e: unknown) => {
+          throw new SendError("The write failed.", { cause: e });
+        })
+      : sent);
   }
 
   /** Write `data` at `addr` in WINDOW chunks, then read back and compare SHA-256. */
@@ -594,15 +764,15 @@ export class Esp32s3 implements DeviceDriver {
     s: EspSession,
     addr: number,
     data: Uint8Array,
-    step: string,
+    name: string,
     ctx: RunCtx,
   ): Promise<void> {
     const total = data.length * 2;
     for (let off = 0; off < data.length; off += WINDOW) {
       const chunk = data.subarray(off, Math.min(off + WINDOW, data.length));
-      await this.#writeRun(s, addr + off, chunk, step, ctx, { base: off, total });
+      await this.#writeRun(s, addr + off, chunk, `Writing ${name}`, ctx, { base: off, total });
     }
-    const back = await this.#readRange(s, addr, data.length, step, ctx, {
+    const back = await this.#readRange(s, addr, data.length, `Checking ${name}`, ctx, {
       base: data.length,
       total,
     });
@@ -698,7 +868,7 @@ export class Esp32s3 implements DeviceDriver {
   }
 
   async #identify(ctx: RunCtx): Promise<Identity> {
-    return this.#guard("ESP_IDENTIFY_FAILED", "Identify", async () => {
+    return this.#guardLink("ESP_IDENTIFY_FAILED", "Identify", ctx, async () => {
       const s = await this.#connect(ctx);
       const mac = this.#mac;
       if (mac === null) throw this.#err("ESP_MAC_UNREADABLE", "The chip's MAC could not be read.");
@@ -870,7 +1040,7 @@ export class Esp32s3 implements DeviceDriver {
   }
 
   async read(files: BackupFileName[], ctx: RunCtx): Promise<Map<BackupFileName, Uint8Array>> {
-    return this.#guard("ESP_READ_FAILED", "Read", async () => {
+    return this.#guardLink("ESP_READ_FAILED", "Read", ctx, async () => {
       const list = files.map((n) => this.#file(n));
       const total = list.reduce((a, f) => a + f.size, 0);
       for (const f of list) this.#checkRange(f.addr, f.size, false);
@@ -906,10 +1076,12 @@ export class Esp32s3 implements DeviceDriver {
         throw this.#err("BAD_RANGE", `${f.name} is not a whole number of 4 KiB sectors.`);
       }
     }
-    await this.#guard("ESP_WRITE_FAILED", "Write", async () => {
+    await this.#guardLink("ESP_WRITE_FAILED", "Write", ctx, async (again) => {
       const s = await this.#connect(ctx);
+      // A second run finds what the first one wrote: the regions may not be erased any more.
+      const erased = o.skipPreRead === true && !again;
       for (const { f, data } of items) {
-        await this.#syncFile(s, f, data, `Writing ${f.name}`, ctx, o.skipPreRead === true);
+        await this.#syncFile(s, f, data, `Writing ${f.name}`, ctx, erased);
       }
     });
   }
@@ -922,7 +1094,7 @@ export class Esp32s3 implements DeviceDriver {
         throw this.#err("BAD_RANGE", `${f.name} is not a whole number of 4 KiB sectors.`);
       }
     }
-    await this.#guard("ESP_ERASE_FAILED", "Erase", async () => {
+    await this.#guardLink("ESP_ERASE_FAILED", "Erase", ctx, async () => {
       const s = await this.#connect(ctx);
       for (const f of items) {
         await this.#syncFile(s, f, new Uint8Array(f.size).fill(0xff), `Erasing ${f.name}`, ctx);
@@ -960,9 +1132,10 @@ export class Esp32s3 implements DeviceDriver {
     }
     // Unchanged sectors were just read and equal `data`; read back only what was written.
     const merged = have;
+    const check = `Checking ${f.name}`;
     let rb = changed;
     for (const r of runs) {
-      const back = await this.#readRange(s, f.addr + r.start, r.end - r.start, step, ctx, {
+      const back = await this.#readRange(s, f.addr + r.start, r.end - r.start, check, ctx, {
         base: rb,
         total,
       });
@@ -985,17 +1158,11 @@ export class Esp32s3 implements DeviceDriver {
       steps.push({ addr: r.addr, data: new Uint8Array(r.len).fill(0xff), name: "otadata" });
     }
     for (const x of steps) this.#checkRange(x.addr, x.data.length, true);
-    await this.#guard("ESP_INSTALL_FAILED", "Install", async () => {
+    await this.#guardLink("ESP_INSTALL_FAILED", "Install", ctx, async () => {
       const s = await this.#connect(ctx);
       for (const x of steps) {
         if (x.data.length === 0) continue;
-        await this.#writeAndVerify(
-          s,
-          x.addr,
-          x.data,
-          `Writing ${x.name} at 0x${x.addr.toString(16)}`,
-          ctx,
-        );
+        await this.#writeAndVerify(s, x.addr, x.data, `${x.name} at 0x${x.addr.toString(16)}`, ctx);
       }
     });
   }
@@ -1114,7 +1281,7 @@ export class Esp32s3 implements DeviceDriver {
     const s = this.#session;
     if (!this.#bridge || s === null || this.#unfinished) return;
     this.#session = null;
-    await this.#restartBridge(s);
+    if (s !== this.#lost) await this.#restartBridge(s);
     await this.#release(s);
   }
 

@@ -925,6 +925,11 @@ data lines. On an ESP32-S3, hold BOOT while you plug it in (a Heltec V3 may need
 On an nRF52840, double-tap reset so the bootloader drive appears (T1000-E and ThinkNode M3: see
 **Double-tap reset** below).
 
+**"The chip stopped answering".** The port is still there, but no answer came from the chip. Try again.
+If it happens again, use another cable or USB port, and no USB hub. A Heltec V3 slows its connection
+down by itself and starts the step again: an install then takes a few minutes, a full backup much
+longer. The run log says so when it happens.
+
 **"This node runs an EmberMesh image made for ..." / "This is not a ...".** The board you picked is not
 the one attached, or the wrong image was put on it. See
 [Is it the right board?](#esp32-s3-xiao-esp32-s3).
