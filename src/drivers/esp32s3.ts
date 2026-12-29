@@ -102,6 +102,8 @@ const RTC_WDT_TICKS = 20000;
 const GONE_MS = 3000;
 /** How long letting go of a session waits: esptool-js waits for its streams without an end. */
 const RELEASE_MS = 2000;
+/** How much longer the slow retry waits for that: it opens the same port, and gets one chance. */
+const REOPEN_MS = 8000;
 /**
  * How long close() gives the register writes of the restart, and then the port to go. With
  * RELEASE_MS (at the same time as the second) this is the 3 s that the page waits for (ui/app.ts,
@@ -375,6 +377,8 @@ export class Esp32s3 implements DeviceDriver {
   /** The link failed at BRIDGE_BAUD: every later session stays at BAUD. */
   #slow = false;
   #session: EspSession | null = null;
+  /** The last session's port closing: whether it closed cleanly. */
+  #closing: Promise<boolean> = Promise.resolve(true);
   /** The session whose port went away last. */
   #lost: EspSession | null = null;
   #mac: string | null = null;
@@ -510,6 +514,10 @@ export class Esp32s3 implements DeviceDriver {
         throw e;
       }
       this.#slow = true;
+      // A port that is still closing cannot be opened: leave the slow try to the user then.
+      const closed = await this.#closed(ctx);
+      this.#checkAbort(ctx);
+      if (!closed) throw e;
       // A failed connect forgot the port, but the user has just picked it: do not ask again.
       this.#port ??= this.#lastPort;
       const why =
@@ -536,7 +544,23 @@ export class Esp32s3 implements DeviceDriver {
 
   /** Let go of the port; a stream that never unlocks does not hold up the caller for good. */
   async #release(s: EspSession): Promise<void> {
-    await settled(s.transport.disconnect(), RELEASE_MS);
+    this.#closing = s.transport.disconnect().then(
+      () => true,
+      () => false,
+    );
+    await settled(this.#closing, RELEASE_MS);
+  }
+
+  /** Whether the released port has closed cleanly, within REOPEN_MS; a Stop ends the wait. */
+  async #closed(ctx: RunCtx): Promise<boolean> {
+    const done = new AbortController();
+    const late = sleep(REOPEN_MS, AbortSignal.any([ctx.signal, done.signal])).then(
+      () => false,
+      () => false,
+    );
+    const closed = await Promise.race([this.#closing, late]);
+    done.abort();
+    return closed;
   }
 
   #checkAbort(ctx: RunCtx): void {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DamagedReadError,
   Esp32s3,
@@ -86,8 +86,11 @@ class Hw {
   resets = 0;
   sessions = 0;
   disconnects = 0;
-  /** How long letting go of a session takes. */
-  releaseMs = 0;
+  /** How long letting go of a session takes; null: it never ends. */
+  releaseMs: number | null = 0;
+  /** Sessions that hold the port now, and the most at one time. */
+  open = 0;
+  maxOpen = 0;
   connectError: Error | null = null;
   writeError: Error | null = null;
   /** The next flash read fails with this. */
@@ -123,6 +126,7 @@ class Hw {
     const loader: EspLoaderLike = {
       chip: { CHIP_NAME: this.chipName, readMac: () => Promise.resolve(this.mac) },
       main: () => {
+        this.maxOpen = Math.max(this.maxOpen, ++this.open);
         this.onConnect(link);
         if (port === this.badPort) {
           return Promise.reject(new DOMException("Failed to open serial port.", "NetworkError"));
@@ -188,7 +192,14 @@ class Hw {
       transport: {
         disconnect: () => {
           this.disconnects++;
-          return new Promise((resolve) => setTimeout(resolve, this.releaseMs));
+          const ms = this.releaseMs;
+          return new Promise((resolve) => {
+            if (ms === null) return;
+            setTimeout(() => {
+              this.open--;
+              resolve();
+            }, ms);
+          });
         },
       },
     };
@@ -1785,6 +1796,69 @@ describe("behind a USB-UART bridge (Heltec V3)", () => {
       expect(e.state).toBe("interrupted");
       expect(hw.links).toEqual([FAST, SLOW]);
       expect(hw.writes).toHaveLength(1);
+    });
+    describe("while the port is still closing", () => {
+      /** A V3 whose link fails in a read, or already while connecting, at the higher baud. */
+      function closing(at: "read" | "connect", releaseMs: number | null) {
+        const c = checked(V3);
+        c.hw.releaseMs = releaseMs;
+        if (at === "read") c.hw.linkError = (link) => (link.slow === true ? null : silent());
+        else {
+          c.hw.onConnect = (link) => {
+            c.hw.connectError = link.slow === true ? null : silent();
+          };
+        }
+        return c;
+      }
+      /** Runs a read on fake timers; resolves to its error, or null, and how long it took. */
+      async function run(c: ReturnType<typeof closing>, stopAt?: number) {
+        vi.useFakeTimers();
+        try {
+          const begun = Date.now();
+          if (stopAt !== undefined) {
+            setTimeout(() => {
+              c.ac.abort();
+            }, stopAt);
+          }
+          const end = c.drv.read(["bond.bin"], c.ctx).then(
+            () => ({ error: null, ms: Date.now() - begun }),
+            (error: unknown) => ({ error, ms: Date.now() - begun }),
+          );
+          await vi.advanceTimersByTimeAsync(30_000);
+          return await end;
+        } finally {
+          vi.useRealTimers();
+        }
+      }
+
+      it("waits for it, then opens it again", async () => {
+        for (const at of ["read", "connect"] as const) {
+          const c = closing(at, 2400);
+          expect(await run(c)).toEqual({ error: null, ms: 2400 });
+          expect(c.hw.links).toEqual([FAST, SLOW]);
+          expect(c.hw.maxOpen).toBe(1);
+          expect(c.picks).toHaveLength(1);
+        }
+      });
+      it("gives the first error when it never closes, and the next try is slow", async () => {
+        for (const at of ["read", "connect"] as const) {
+          const c = closing(at, null);
+          const { error, ms } = await run(c);
+          expect(error).toMatchObject({ code: "ESP_TIMEOUT" });
+          expect(ms).toBe(10_000);
+          expect(c.hw.links).toEqual([FAST]);
+          expect(c.logs.filter((l) => l.startsWith("warn"))).toEqual([]);
+          await c.drv.read(["bond.bin"], c.ctx);
+          expect(c.hw.links).toEqual([FAST, SLOW]);
+        }
+      });
+      it("a Stop ends the wait", async () => {
+        const c = closing("read", null);
+        const { error, ms } = await run(c, 3000);
+        expect(error).toMatchObject({ code: "ABORTED" });
+        expect(ms).toBe(3000);
+        expect(c.hw.links).toEqual([FAST]);
+      });
     });
     it("does not try again on USB-Serial-JTAG", async () => {
       const { hw, drv, ctx, logs } = checked(G2);
