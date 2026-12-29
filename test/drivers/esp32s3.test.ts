@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+  DamagedReadError,
   Esp32s3,
   changedRuns,
   checkedLoader,
@@ -12,7 +13,7 @@ import {
   type EspSessionFactory,
 } from "../../src/drivers/esp32s3";
 import { md5Hex } from "../../src/drivers/md5";
-import { DeviceError, type RunCtx } from "../../src/drivers/types";
+import { DeviceError, type InstallImage, type RunCtx } from "../../src/drivers/types";
 import { PortBroker } from "../../src/transport/serial";
 import type { BoardInfo, TableKind } from "../../src/wasm/types";
 import {
@@ -81,13 +82,20 @@ class Hw {
   reads: { addr: number; size: number }[] = [];
   writes: { addr: number; len: number; md5: string | null }[] = [];
   erased = 0;
+  eraseError: Error | null = null;
   resets = 0;
   sessions = 0;
   disconnects = 0;
+  /** How long letting go of a session takes. */
+  releaseMs = 0;
   connectError: Error | null = null;
   writeError: Error | null = null;
   /** The next flash read fails with this. */
   readError: Error | null = null;
+  /** What a read or a write fails with over this link, every time; null: it works. */
+  linkError: (link: EspLink, at: "read" | "write") => Error | null = () => null;
+  /** Called when a session begins to connect. */
+  onConnect: (link: EspLink) => void = () => undefined;
   corruptAfterWrite = false;
   /** Opening this port fails. */
   badPort: SerialPort | null = null;
@@ -115,6 +123,7 @@ class Hw {
     const loader: EspLoaderLike = {
       chip: { CHIP_NAME: this.chipName, readMac: () => Promise.resolve(this.mac) },
       main: () => {
+        this.onConnect(link);
         if (port === this.badPort) {
           return Promise.reject(new DOMException("Failed to open serial port.", "NetworkError"));
         }
@@ -123,14 +132,15 @@ class Hw {
       detectFlashSize: () => Promise.resolve(this.sizeText),
       readFlash: (addr, size, onPacket) => {
         this.reads.push({ addr, size });
-        const bad = this.readError;
+        const bad = this.readError ?? this.linkError(link, "read");
         this.readError = null;
         if (bad !== null) return Promise.reject(bad);
         onPacket?.(new Uint8Array(0), size, size);
         return Promise.resolve(this.flash.slice(addr, addr + size));
       },
       writeFlash: (o) => {
-        if (this.writeError) return Promise.reject(this.writeError);
+        const bad = this.writeError ?? this.linkError(link, "write");
+        if (bad !== null) return Promise.reject(bad);
         for (const f of o.fileArray) {
           this.flash.set(f.data, f.address);
           this.writes.push({
@@ -144,6 +154,7 @@ class Hw {
         return Promise.resolve();
       },
       eraseFlash: () => {
+        if (this.eraseError !== null) return Promise.reject(this.eraseError);
         this.erased++;
         this.flash.fill(0xff);
         return Promise.resolve(0);
@@ -177,7 +188,7 @@ class Hw {
       transport: {
         disconnect: () => {
           this.disconnects++;
-          return Promise.resolve();
+          return new Promise((resolve) => setTimeout(resolve, this.releaseMs));
         },
       },
     };
@@ -573,6 +584,29 @@ describe("eraseData", () => {
     const e = await fails(drv.eraseData(["bond.bin"], ctx));
     expect(e.code).toBe("ESP_VERIFY_FAILED");
     expect(e.state).toBe("interrupted");
+  });
+});
+
+describe("progress", () => {
+  it("says Checking while it reads back what it wrote", async () => {
+    const { hw, drv, ctx, progress } = setup();
+    const steps = (): string[] => [...new Set(progress.splice(0).map((p) => p.step))];
+    const writes = [{ addr: 0x10000, data: new Uint8Array(0x1000), name: "app" }];
+    await drv.install({ kind: "esp", writes, blankOtadata: null }, ctx);
+    expect(steps()).toEqual(["Writing app at 0x10000", "Checking app at 0x10000"]);
+    await drv.writeData([{ file: "bond.bin", data: new Uint8Array(0x8000) }], ctx);
+    expect(steps()).toEqual([
+      "Writing bond.bin (comparing)",
+      "Writing bond.bin",
+      "Checking bond.bin",
+    ]);
+    await drv.eraseData(["bond.bin"], ctx);
+    expect(steps()).toEqual([
+      "Erasing bond.bin (comparing)",
+      "Erasing bond.bin",
+      "Checking bond.bin",
+    ]);
+    expect(hw.sessions).toBe(1);
   });
 });
 
@@ -1178,11 +1212,130 @@ describe("register reads", () => {
   });
 });
 
+describe("flash reads", () => {
+  const data = new Uint8Array(0x1800).map((_, i) => (i * 7 + (i >> 8)) & 0xff);
+  const OK = Uint8Array.from([1, 0xd2, 2, 0, 0, 0, 0, 0, 0, 0]);
+  const md5 = (b: Uint8Array): Uint8Array => new Uint8Array(createHash("md5").update(b).digest());
+  const good = [data.slice(0, 0x1000), data.slice(0x1000), md5(data)];
+
+  /** esptool-js's own loader on a transport where each read command is answered by these frames. */
+  async function reader(...answers: Uint8Array[][]) {
+    const m = await import("esptool-js");
+    const frames: Uint8Array[] = [];
+    const sent: Uint8Array[] = [];
+    const waits: number[] = [];
+    class Wire extends m.Transport {
+      override write(d: Uint8Array): Promise<void> {
+        sent.push(d);
+        if (d[1] === 0xd2 && d.length === 24) frames.push(OK, ...(answers.shift() ?? []));
+        return Promise.resolve();
+      }
+      override read(timeout: number): Promise<Uint8Array> {
+        waits.push(timeout);
+        const f = frames.shift();
+        return f === undefined
+          ? Promise.reject(new m.ESPError("Serial data stream stopped: Possible serial noise."))
+          : Promise.resolve(f);
+      }
+    }
+    const l = new (checkedLoader(m))({
+      transport: new Wire(asPort(new FakeSerial().add(0x10c4, 0xea60))),
+      baudrate: 115200,
+      terminal: { clean: () => undefined, write: () => undefined, writeLine: () => undefined },
+    });
+    return { l, frames, sent, waits };
+  }
+
+  it("take the digest after the data, so that nothing is left for the next command", async () => {
+    const { l, frames, sent } = await reader(good, good);
+    const seen: number[][] = [];
+    for (let i = 0; i < 2; i++) {
+      const got = await l.readFlash(0x10000, data.length, (p, n, total) => {
+        seen.push([p.length, n, total]);
+      });
+      expect(got).toEqual(data);
+      expect(frames).toEqual([]);
+    }
+    expect(seen.slice(0, 2)).toEqual([
+      [0x1000, 0x1000, 0x1800],
+      [0x800, 0x1800, 0x1800],
+    ]);
+    // The command as esptool-js sends it, then the count of bytes so far after each packet.
+    const words = (b: Uint8Array): number[] => [
+      ...new Uint32Array(b.slice(b.length % 16 === 8 ? 8 : 0).buffer),
+    ];
+    expect(sent.slice(0, 3).map(words)).toEqual([
+      [0x10000, 0x1800, 0x1000, 1024],
+      [0x1000],
+      [0x1800],
+    ]);
+  });
+  it("reject data that does not match the digest, or is short or too long", async () => {
+    const flipped = data.slice(0, 0x1000);
+    flipped[5] = (flipped[5] ?? 0) ^ 1;
+    for (const bad of [
+      [flipped, data.slice(0x1000), md5(data)],
+      [data.slice(0, 0xffb), data.slice(0x1000), md5(data)],
+      [data.slice(0, 0x1000), data.slice(0x1001), md5(data)],
+      [data.slice(0, 0x1000), new Uint8Array(0x801), md5(data)],
+      [data.slice(0, 0x1000), data.slice(0x1000), md5(data).slice(1)],
+    ]) {
+      const { l } = await reader(bad);
+      await expect(l.readFlash(0, data.length)).rejects.toBeInstanceOf(DamagedReadError);
+    }
+  });
+  it("fail as a silent chip when the digest does not come", async () => {
+    const { l, waits } = await reader(good.slice(0, 2));
+    await expect(l.readFlash(0, data.length)).rejects.toThrow("Serial data stream stopped");
+    // The answer to the command, two packets, the digest.
+    expect(waits).toEqual([3000, 10_000, 10_000, 3000]);
+  });
+});
+
 describe("a session that broke", () => {
+  it("on USB-Serial-JTAG, a silent chip is a lost port only when the port went away", async () => {
+    const { hw, drv, ctx, port } = setup();
+    await drv.identify(ctx);
+    hw.linkError = () => {
+      port.unplug();
+      return new Error("Serial data stream stopped");
+    };
+    const e = await fails(drv.read(["bond.bin"], ctx));
+    expect(e.code).toBe("SERIAL_LOST");
+    expect(e.message).toBe("Read: the device went away.");
+  });
+  it("looks the port up again after a silent chip on USB-Serial-JTAG", async () => {
+    const { hw, drv, ctx, port, serial } = setup();
+    await drv.identify(ctx);
+    hw.readError = new Error("Serial data stream stopped");
+    const e = await fails(drv.read(["bond.bin"], ctx));
+    expect(e.message).toBe("Read: the chip stopped answering.");
+    port.unplug();
+    serial.granted.delete(port);
+    const again = serial.add(0x303a, 0x1001);
+    await drv.read(["bond.bin"], ctx);
+    expect(hw.ports).toEqual([asPort(port), asPort(again)]);
+  });
+  it("a damaged read says so, and not that written data differs", async () => {
+    for (const error of [
+      new DamagedReadError("x"),
+      new Error("Invalid head of packet (0x41): Possible serial noise or corruption."),
+      new Error("Invalid SLIP escape (0xdb, 0x41)"),
+    ]) {
+      const { hw, drv, ctx } = setup();
+      hw.linkError = () => error;
+      const e = await fails(drv.read(["bond.bin"], ctx));
+      expect(e.code).toBe("ESP_READ_DAMAGED");
+      expect(e.message).toBe("Read: data from the chip arrived damaged.");
+      // No slower speed to go to on this USB.
+      expect(hw.sessions).toBe(1);
+      expect(hw.disconnects).toBe(1);
+    }
+  });
   it("is let go of after a timeout or a lost port, and the next try connects and compares the MAC", async () => {
     for (const [error, code] of [
       [Object.assign(new Error("slow"), { name: "TimeoutError" }), "ESP_TIMEOUT"],
-      [new Error("Serial data stream stopped: Possible serial noise."), "SERIAL_LOST"],
+      [new Error("Serial data stream stopped: Possible serial noise."), "ESP_TIMEOUT"],
       [new Error("boom"), "ESP_READ_FAILED"],
       [new DOMException("The device has been lost.", "NetworkError"), "SERIAL_LOST"],
     ] as const) {
@@ -1268,7 +1421,7 @@ describe("behind a USB-UART bridge (Heltec V3)", () => {
   it("says to press RST when a broken link leaves the board in its loader", async () => {
     const a = checked(V3);
     await a.drv.identify(a.ctx);
-    a.hw.readError = Object.assign(new Error("slow"), { name: "TimeoutError" });
+    a.hw.linkError = () => Object.assign(new Error("slow"), { name: "TimeoutError" });
     const e = await fails(a.drv.read(["bond.bin"], a.ctx));
     expect(e.message).toContain(`stopped answering. ${RST}`);
     a.hw.connectError = new Error("no answer");
@@ -1406,5 +1559,252 @@ describe("behind a USB-UART bridge (Heltec V3)", () => {
     expect(hw.resetModes).toEqual([]);
     expect(hw.links).toEqual([{ bridge: false }]);
     expect(picks).toEqual([]);
+  });
+
+  describe("when the link fails at the higher baud", () => {
+    const FAST = { bridge: true };
+    const SLOW = { bridge: true, slow: true };
+    const silent = (): Error => new Error("Serial data stream stopped: Possible serial noise.");
+    const app = new Uint8Array(MIB + 0x1000).fill(0x24);
+    const image: InstallImage = {
+      kind: "esp",
+      writes: [{ addr: 0x10000, data: app, name: "app" }],
+      blankOtadata: null,
+    };
+
+    it("keeps the ROM's baud on the slow link", () => {
+      expect(espLinkOptions(SLOW)).toEqual({
+        baudrate: 115200,
+        romBaudrate: 115200,
+        serialOptions: { bufferSize: 16384 },
+      });
+    });
+    it("installs again from the start, once, on the same port, and stays slow", async () => {
+      for (const at of ["read", "write"] as const) {
+        const { hw, drv, ctx, picks, logs, port } = checked(V3);
+        await drv.identify(ctx);
+        hw.linkError = (link, op) => (link.slow !== true && op === at ? silent() : null);
+        await drv.install(image, ctx);
+        expect(hw.links).toEqual([FAST, SLOW]);
+        expect(hw.ports).toEqual([asPort(port), asPort(port)]);
+        expect(picks).toHaveLength(1);
+        expect(hw.disconnects).toBe(1);
+        expect(hw.flash.slice(0x10000, 0x10000 + app.length)).toEqual(app);
+        expect(hw.writes.slice(-2).map((w) => w.addr)).toEqual([0x10000, 0x10000 + MIB]);
+        expect(logs.filter((l) => l.startsWith("warn"))).toEqual([
+          "warn: The chip stopped answering. Starting this step again at a slower speed. It will take longer.",
+        ]);
+        await drv.reset(ctx);
+        await drv.identify(ctx);
+        expect(hw.links).toEqual([FAST, SLOW, SLOW]);
+      }
+    });
+    it("covers identify, read, writeData and eraseData, and a damaged read", async () => {
+      const data = new Uint8Array(0x4000);
+      const actions: ((d: Esp32s3, c: RunCtx) => Promise<unknown>)[] = [
+        (d, c) => d.identify(c),
+        (d, c) => d.read(["bond.bin"], c),
+        (d, c) => d.writeData([{ file: "bond.bin", data }], c),
+        (d, c) => d.eraseData(["bond.bin"], c),
+      ];
+      for (const run of actions) {
+        const { hw, drv, ctx, picks, logs } = checked(V3);
+        hw.linkError = (link) => (link.slow === true ? null : new DamagedReadError("x"));
+        await run(drv, ctx);
+        expect(hw.links).toEqual([FAST, SLOW]);
+        expect(picks).toHaveLength(1);
+        expect(logs.join()).toContain("arrived damaged");
+      }
+    });
+    it("does not ask for the port again when the chip goes silent while connecting", async () => {
+      const { hw, drv, ctx, picks } = checked(V3);
+      hw.connectError = new Error(`Unable to verify flash chip connection ${String(silent())}`);
+      // The warning is logged right before the second try.
+      ctx.log = () => {
+        hw.connectError = null;
+      };
+      await drv.identify(ctx);
+      expect(hw.links).toEqual([FAST, SLOW]);
+      expect(picks).toHaveLength(1);
+    });
+    it("a failure at the slow speed is final, and the flash still counts as half written", async () => {
+      const { hw, drv, ctx } = checked(V3);
+      hw.linkError = (_l, op) => (op === "write" ? silent() : null);
+      const e = await fails(drv.install(image, ctx));
+      expect(e.code).toBe("ESP_TIMEOUT");
+      expect(e.state).toBe("interrupted");
+      expect(e.message).toBe("Install: the chip stopped answering.");
+      expect(hw.links).toEqual([FAST, SLOW]);
+      await fails(drv.install(image, ctx));
+      expect(hw.links).toEqual([FAST, SLOW, SLOW]);
+      await drv.identify(ctx);
+      await drv.close();
+      expect(hw.resetModes).toEqual([]);
+    });
+    it("refuses another device on the second try", async () => {
+      const { hw, drv, ctx } = checked(V3);
+      await drv.identify(ctx);
+      hw.linkError = () => {
+        hw.mac = "3c:dc:75:aa:bb:02";
+        return silent();
+      };
+      const e = await fails(drv.install(image, ctx));
+      expect(e.code).toBe("DEVICE_CHANGED");
+      expect(e.state).toBe("interrupted");
+      expect(hw.writes).toEqual([]);
+      expect(hw.sessions).toBe(2);
+    });
+    it("does not try again after a Stop, a failed verification or a lost port", async () => {
+      const stopped = checked(V3);
+      stopped.hw.linkError = () => {
+        stopped.ac.abort();
+        return silent();
+      };
+      await fails(stopped.drv.install(image, stopped.ctx));
+      expect(stopped.hw.sessions).toBe(1);
+      const differs = checked(V3);
+      differs.hw.corruptAfterWrite = true;
+      expect((await fails(differs.drv.install(image, differs.ctx))).code).toBe("ESP_VERIFY_FAILED");
+      expect(differs.hw.sessions).toBe(1);
+      for (const [error, code] of [
+        [new Error("MD5 of file does not match data in flash!"), "ESP_VERIFY_FAILED"],
+        [new DOMException("The device has been lost.", "NetworkError"), "SERIAL_LOST"],
+      ] as const) {
+        const { hw, drv, ctx } = checked(V3);
+        hw.linkError = () => error;
+        expect((await fails(drv.install(image, ctx))).code).toBe(code);
+        expect(hw.sessions).toBe(1);
+      }
+    });
+    it("an unplug is a lost port, and the next action asks for it at full speed", async () => {
+      for (const error of [silent(), new Error("Failed to write compressed data")]) {
+        for (const late of [false, true]) {
+          const { hw, drv, ctx, port, picks, logs } = checked(V3);
+          await drv.identify(ctx);
+          hw.linkError = () => {
+            // The event may also come right after the failure.
+            if (late) {
+              setTimeout(() => {
+                port.unplug();
+              }, 0);
+            } else port.unplug();
+            return error;
+          };
+          if (late) hw.releaseMs = 20;
+          const e = await fails(drv.install(image, ctx));
+          expect(e.code).toBe("SERIAL_LOST");
+          expect(e.message).toBe("Install: the device went away.");
+          expect(e.state).toBe("interrupted");
+          expect(logs.filter((l) => l.startsWith("warn"))).toEqual([]);
+          port.replug();
+          hw.linkError = () => null;
+          await drv.identify(ctx);
+          expect(hw.links).toEqual([FAST, FAST]);
+          expect(picks).toHaveLength(2);
+        }
+      }
+    });
+    it("an unplug while connecting, or between actions, does not slow it down either", async () => {
+      const a = checked(V3);
+      a.hw.connectError = silent();
+      a.hw.onConnect = () => {
+        a.port.unplug();
+      };
+      expect((await fails(a.drv.identify(a.ctx))).code).toBe("SERIAL_LOST");
+      expect(a.hw.links).toEqual([FAST]);
+      const b = checked(V3);
+      await b.drv.identify(b.ctx);
+      b.port.unplug();
+      b.port.replug();
+      await b.drv.identify(b.ctx);
+      expect(b.hw.links).toEqual([FAST, FAST]);
+      expect(b.picks).toHaveLength(2);
+      b.port.unplug();
+      expect((await fails(b.drv.read(["bond.bin"], b.ctx))).code).toBe("SERIAL_LOST");
+      expect(b.hw.sessions).toBe(2);
+      const c = checked(V3);
+      await c.drv.identify(c.ctx);
+      c.port.unplug();
+      await c.drv.close();
+      expect(c.hw.resetModes).toEqual([]);
+      expect(c.hw.disconnects).toBe(1);
+    });
+    it("tries again after a failed transfer; at the slow speed that is final", async () => {
+      for (const text of [
+        "Failed to write compressed data to flash after seq 3 failed with status 193,0",
+        "invalid response",
+        "Failed to calculate md5sum.\n Only got 2 bytes of data.",
+      ]) {
+        const { hw, drv, ctx, logs } = checked(V3);
+        hw.linkError = (link, op) =>
+          link.slow !== true && op === "write" ? new Error(text) : null;
+        await drv.install(image, ctx);
+        expect(hw.links).toEqual([FAST, SLOW]);
+        expect(hw.flash.slice(0x10000, 0x10000 + app.length)).toEqual(app);
+        expect(logs.join()).toContain("warn: Sending data to the chip failed. Starting");
+        hw.writeError = new Error(text);
+        const e = await fails(drv.install(image, ctx));
+        expect(e.code).toBe("ESP_SEND_FAILED");
+        expect(e.message).toContain(text);
+        expect(hw.sessions).toBe(2);
+      }
+      const native = checked(G2);
+      native.hw.writeError = new Error("invalid response");
+      const e = await fails(native.drv.install(image, native.ctx));
+      expect(e.code).toBe("ESP_INSTALL_FAILED");
+      expect(native.hw.sessions).toBe(1);
+    });
+    it("reads an erased region after all when writeData runs again", async () => {
+      const { hw, drv, ctx } = checked(V3);
+      const bond = V3.backupFiles.find((f) => f.name === "bond.bin");
+      if (bond === undefined) throw new Error("no bond.bin");
+      hw.flash.fill(0xff, bond.addr, bond.addr + bond.size);
+      const data = new Uint8Array(bond.size).fill(0xff);
+      data[0] = 1;
+      data[0x2000] = 2;
+      hw.linkError = (link, op) => {
+        if (link.slow === true || op !== "write" || hw.writes.length === 0) return null;
+        // The failed write also left something where `data` is blank.
+        hw.flash[bond.addr + 0x1000] = 0;
+        return silent();
+      };
+      await drv.writeData([{ file: "bond.bin", data }], ctx, { skipPreRead: true });
+      expect(hw.links).toEqual([FAST, SLOW]);
+      expect(hw.reads[0]).toEqual({ addr: bond.addr, size: bond.size });
+      expect(hw.flash.slice(bond.addr, bond.addr + bond.size)).toEqual(data);
+    });
+    it("a Stop during the slow reconnect writes nothing more", async () => {
+      const { hw, drv, ctx, ac } = checked(V3);
+      hw.linkError = (link, op) =>
+        link.slow !== true && op === "write" && hw.writes.length === 1 ? silent() : null;
+      hw.onConnect = (link) => {
+        if (link.slow === true) ac.abort();
+      };
+      const e = await fails(drv.install(image, ctx));
+      expect(e.code).toBe("ABORTED");
+      expect(e.state).toBe("interrupted");
+      expect(hw.links).toEqual([FAST, SLOW]);
+      expect(hw.writes).toHaveLength(1);
+    });
+    it("does not try again on USB-Serial-JTAG", async () => {
+      const { hw, drv, ctx, logs } = checked(G2);
+      hw.linkError = silent;
+      const e = await fails(drv.install(image, ctx));
+      expect(e.code).toBe("ESP_TIMEOUT");
+      expect(e.state).toBe("interrupted");
+      expect(hw.sessions).toBe(1);
+      expect(logs).toEqual([]);
+    });
+    it("does not run a chip erase or a reset again", async () => {
+      const a = checked(V3);
+      await a.drv.identify(a.ctx);
+      a.hw.eraseError = silent();
+      expect((await fails(a.drv.eraseChip(a.ctx))).code).toBe("ESP_TIMEOUT");
+      expect(a.hw.sessions).toBe(1);
+      const b = checked(V3);
+      b.hw.connectError = silent();
+      expect((await fails(b.drv.reset(b.ctx))).code).toBe("ESP_TIMEOUT");
+      expect(b.hw.sessions).toBe(1);
+    });
   });
 });
