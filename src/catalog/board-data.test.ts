@@ -77,6 +77,7 @@ describe("a board only em-web knows", () => {
     ]);
     expect(ui[0]?.notes).toEqual([]);
     expect(ui[1]?.notes).toEqual([ESP_PAGE.check, ESP_PAGE.antenna, ESP_PAGE.connect]);
+    expect(ui[1]?.screen).toBe(ESP_PAGE.screen);
     expect(searchBoards(ui, "zn1").map((b) => b.id)).toEqual([ZED]);
     expect(boardLabel(ZED)).toBe("Invented Zed Node");
     expect(boardUi(ESP)?.downloadMode).toBe("hold the invented button");
@@ -160,6 +161,61 @@ describe("a board only em-web knows", () => {
   });
 });
 
+describe("the note about a screen that is not supported", () => {
+  const DARK =
+    "EmberMesh does not support this board's screen yet, so it stays dark. That is not a fault.";
+  const STALE =
+    "EmberMesh does not support this board's screen yet. It stays dark, or keeps an old picture until the board is fully powered off. That is not a fault.";
+  const FALLBACK: [string, string][] = [
+    ["heltec-v3", DARK],
+    ["heltec-v4", DARK],
+    ["heltec-v4r8", DARK],
+    ["heltec-t114", DARK],
+    ["lilygo-tbeam-1w", STALE],
+    ["lilygo-tbeam-supreme", STALE],
+    ["station-g2", STALE],
+    ["seeed-wio-tracker-l1", STALE],
+  ];
+  const named = (name: string, page: unknown = NRF_PAGE): BoardInfo =>
+    withPage(page, { ...NRF_BOARD, name });
+
+  it.each(FALLBACK)("(%s) is the site's own with a page that has no field", (name, note) => {
+    setBoardData([named(name)]);
+    const [board] = buildBoards([named(name)], true);
+    expect(board?.screen).toBe(note);
+    expect(board?.notes).toEqual([]);
+  });
+
+  it.each(FALLBACK)("(%s) is the site's own with an em-web without pages", (name, note) => {
+    const old = { ...NRF_BOARD, name };
+    delete old.page;
+    setBoardData([old]);
+    expect(boardUi(name)?.screen).toBe(note);
+  });
+
+  it("is em-web's when the page has one", () => {
+    setBoardData([named("heltec-v3", { ...NRF_PAGE, screen: "Other words." })]);
+    expect(boardUi("heltec-v3")?.screen).toBe("Other words.");
+  });
+
+  it("is gone when em-web says null", () => {
+    const b = named("heltec-v3", { ...NRF_PAGE, screen: null });
+    setBoardData([b]);
+    expect(buildBoards([b], true)[0]).not.toHaveProperty("screen");
+  });
+
+  it("is not there for a supported screen, or none", () => {
+    for (const name of ["heltec-t1", ZED]) {
+      setBoardData([named(name)]);
+      expect(boardUi(name), name).not.toHaveProperty("screen");
+    }
+    const old = { ...NRF_BOARD, name: "heltec-t1" };
+    delete old.page;
+    setBoardData([old]);
+    expect(boardUi("heltec-t1")).not.toHaveProperty("screen");
+  });
+});
+
 describe("a malformed page", () => {
   const ports = NRF_PAGE.ports;
   const { app } = ports;
@@ -171,6 +227,9 @@ describe("a malformed page", () => {
     ["an empty title", { ...NRF_PAGE, title: " " }],
     ["a note that is a number", { ...NRF_PAGE, check: 3 }],
     ["a missing note", { ...NRF_PAGE, antenna: undefined }],
+    ["a screen note that is a number", { ...NRF_PAGE, screen: 3 }],
+    ["a screen note that is false", { ...NRF_PAGE, screen: false }],
+    ["an empty screen note", { ...NRF_PAGE, screen: "" }],
     ["otafixTested as text", { ...NRF_PAGE, otafixTested: "yes" }],
     ["no ports", { ...NRF_PAGE, ports: undefined }],
     ["no app port", { ...NRF_PAGE, ports: { ...ports, app: [] } }],

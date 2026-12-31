@@ -20,11 +20,38 @@ export interface BoardUi {
   connect?: string;
   /** How to put it in download mode by hand: completes "Could not connect (..., then retry)". */
   downloadMode?: string;
+  /** The board has a screen that EmberMesh does not drive yet: what to expect of it. */
+  screen?: string;
 }
 
 const BOOT_RST = "hold BOOT, press and release RST, then release BOOT";
 const PA_ANTENNA =
   "Attach an antenna before you power the board. It has a power amplifier, which can be damaged without one.";
+
+const SCREEN_DARK =
+  "EmberMesh does not support this board's screen yet, so it stays dark. That is not a fault.";
+const SCREEN_STALE =
+  "EmberMesh does not support this board's screen yet. It stays dark, or keeps an old picture until the board is fully powered off. That is not a fault.";
+
+/**
+ * The screen notes for an em-web whose pages have no `screen` field, or no pages at all. Once em-web
+ * has the field it wins completely, null included, so a firmware release that adds screen support
+ * removes the note without a flasher change.
+ */
+const SCREEN_FALLBACK: Readonly<Record<string, string>> = {
+  "heltec-v3": SCREEN_DARK,
+  "heltec-v4": SCREEN_DARK,
+  "heltec-v4r8": SCREEN_DARK,
+  "heltec-t114": SCREEN_DARK,
+  "lilygo-tbeam-1w": SCREEN_STALE,
+  "lilygo-tbeam-supreme": SCREEN_STALE,
+  "station-g2": SCREEN_STALE,
+  "seeed-wio-tracker-l1": SCREEN_STALE,
+};
+
+function screenFallback(name: string): string | null {
+  return Object.hasOwn(SCREEN_FALLBACK, name) ? (SCREEN_FALLBACK[name] ?? null) : null;
+}
 
 const NO_USB: BoardUsb = { app: [], bootloader: [], serialOnly: [], maint: [] };
 
@@ -235,6 +262,7 @@ export function boardUi(name: string): BoardUi | null {
   if (data.kind === "malformed") return null;
   if (data.kind === "page") {
     const { chip, page } = data;
+    const screen = page.screen === undefined ? screenFallback(name) : page.screen;
     return {
       name: page.title,
       maker: page.maker,
@@ -246,7 +274,10 @@ export function boardUi(name: string): BoardUi | null {
       ...(page.antenna === null ? {} : { antenna: page.antenna }),
       ...(page.connect === null ? {} : { connect: page.connect }),
       ...(page.downloadMode === null ? {} : { downloadMode: page.downloadMode }),
+      ...(screen === null ? {} : { screen }),
     };
   }
-  return Object.hasOwn(BOARD_UI, name) ? (BOARD_UI[name] ?? null) : null;
+  const ui = Object.hasOwn(BOARD_UI, name) ? (BOARD_UI[name] ?? null) : null;
+  const screen = screenFallback(name);
+  return ui === null || screen === null ? ui : { ...ui, screen };
 }

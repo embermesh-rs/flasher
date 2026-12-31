@@ -125,7 +125,7 @@ function readHints(v: unknown, chip: Chip): BootloaderHints | null {
 
 function readPage(v: unknown, chip: Chip): BoardPage {
   const o = fields(v, "page");
-  const { otafixTested } = o;
+  const { otafixTested, screen } = o;
   if (typeof otafixTested !== "boolean") throw new Malformed("otafixTested is not a boolean");
   return {
     title: filled(o, "title"),
@@ -135,6 +135,8 @@ function readPage(v: unknown, chip: Chip): BoardPage {
     antenna: filledOrNull(o, "antenna"),
     connect: filledOrNull(o, "connect"),
     downloadMode: filledOrNull(o, "downloadMode"),
+    // Absent is not null: boards-ui has its own note for an em-web without the field.
+    ...(screen === undefined ? {} : { screen: filledOrNull(o, "screen") }),
     ports: readPorts(o["ports"], chip),
     hints: readHints(o["hints"], chip),
     otafixTested,

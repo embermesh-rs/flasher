@@ -109,6 +109,7 @@ export function toUiBoard(b: BoardInfo): UiBoard | null {
     otafixImage: null,
     aliases: ui.aliases ?? "",
     notes: [ui.check, ui.antenna, ui.connect].filter((n) => n !== undefined),
+    ...(ui.screen === undefined ? {} : { screen: ui.screen }),
     slowLink: b.usb === "uart-bridge",
   };
 }
