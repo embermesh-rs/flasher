@@ -153,6 +153,18 @@ describe("before connecting", () => {
   });
 });
 
+describe("a screen EmberMesh does not drive", () => {
+  it("is not spoken of: the other firmware may drive it", () => {
+    const b: UiBoard = { ...ESP, notes: ["Antenna first."], screen: "The screen stays dark." };
+    const { host } = render(b, {}, {}, false);
+    expect(host.textContent).toContain("Antenna first.");
+    expect(host.textContent).not.toContain("screen stays dark");
+    const only = render({ ...ESP, screen: "The screen stays dark." }, {}, {}, false).host;
+    expect(only.textContent).not.toContain("Before you connect");
+    expect(only.textContent).not.toContain("screen stays dark");
+  });
+});
+
 describe("the form", () => {
   it("says why the button is off, and starts nothing", () => {
     const start = vi.fn();

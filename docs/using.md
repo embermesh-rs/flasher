@@ -986,6 +986,13 @@ in your file manager first, then choose its folder.
 itself (unverified). If the nRF54L15 probe cannot be opened, another driver may have claimed it. Close
 other tools that use the probe and replug the board.
 
+**The screen stays blank.** EmberMesh does not support the screen of these boards yet: Heltec WiFi
+LoRa 32 V3, V4 and V4-R8, Heltec Mesh Node T114, LilyGo T-Beam 1W and T-Beam Supreme, B&Q Station G2,
+and Seeed Wio Tracker L1. That is not a fault. The screen stays dark. On the T-Beams, the Station G2
+and the Wio Tracker L1 it can also keep an old picture until the board is fully powered off, battery
+included. On boards with a supported screen only some roles use it (on the Heltec T1 and T096 only the
+companion does), so another role leaves it blank or, on e-paper, showing the last picture.
+
 **"This backup is for X, not Y".** The backup is for another board model. Pick the board it came
 from.
 

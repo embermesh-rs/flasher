@@ -99,6 +99,8 @@ export interface UiBoard {
   aliases?: string;
   /** What to know before connecting this board (look-alikes, antenna, how to connect). */
   notes?: string[];
+  /** A screen that EmberMesh does not drive yet. Only where EmberMesh gets installed: another firmware may drive it. */
+  screen?: string;
   /** The release's firmware files of this board, by role; absent or empty without a release. */
   downloads?: readonly UiRoleFiles[];
   /** Behind a USB-UART bridge: reading the flash takes longer. */

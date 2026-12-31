@@ -49,6 +49,7 @@ export const ESP_PAGE: BoardPage = {
   antenna: "Attach the invented antenna.",
   connect: "Turn the invented switch on.",
   downloadMode: "hold the invented button",
+  screen: "The invented screen stays dark.",
   ports: {
     app: [{ vid: 0x303a, pid: 0x1001 }],
     bootloader: [{ vid: 0x303a, pid: 0x1001 }],

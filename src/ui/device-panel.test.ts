@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { G2, TBEAM1W, V3, V4 } from "../../test/esp-boards";
+import { NRF_BOARD } from "../../test/board-pages";
+import { G2, TBEAM1W, TDECK, V3, V4 } from "../../test/esp-boards";
 import { FakeDocument } from "../../test/ui/fake-dom";
 import { toUiBoard } from "../catalog/boards";
+import type { BoardInfo } from "../wasm/types";
 import { modeFact, renderDevicePanel, type DevicePanelDeps } from "./device-panel";
 
 describe("modeFact", () => {
@@ -25,7 +27,7 @@ describe("what to know before connecting", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
-  function text(info: typeof V3, status: "disconnected" | "connected"): string {
+  function text(info: BoardInfo, status: "disconnected" | "connected"): string {
     const doc = new FakeDocument();
     vi.stubGlobal("document", doc);
     const el = (): HTMLElement => doc.createElement("div") as unknown as HTMLElement;
@@ -57,6 +59,18 @@ describe("what to know before connecting", () => {
     expect(text(V3, "disconnected")).toContain("CP2102 USB to UART Bridge");
     expect(text(V4, "disconnected")).toMatch(/not the V4-R8.*Attach an antenna/s);
     expect(text(V4, "connected")).not.toContain("Before you connect");
+  });
+  it("says that a blank screen is not a fault, after the other notes", () => {
+    expect(text(V3, "disconnected")).toMatch(/CP2102.*screen yet, so it stays dark/s);
+    expect(text(G2, "disconnected")).toContain("keeps an old picture");
+    expect(text(V3, "connected")).not.toContain("screen yet");
+    expect(text(TDECK, "disconnected")).not.toContain("screen yet");
+  });
+  it("has the box for a board whose only note is about its screen", () => {
+    const t114 = { ...NRF_BOARD, name: "heltec-t114" };
+    delete t114.page;
+    expect(toUiBoard(t114)?.notes).toEqual([]);
+    expect(text(t114, "disconnected")).toMatch(/Before you connect.*screen yet/s);
   });
   it("names only real look-alikes: same flash size and embedded PSRAM", () => {
     for (const b of [TBEAM1W, G2]) {

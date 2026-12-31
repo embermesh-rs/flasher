@@ -127,11 +127,14 @@ describe("boards that need the ESP32-S3 checks", () => {
     expect(of("heltec-v4")?.notes?.join(" ")).toMatch(/V4-R8.*antenna/s);
     expect(of("station-g2")?.notes?.join(" ")).toContain("27 dBm");
     expect(of("lilygo-tbeam-supreme")?.notes?.join(" ")).toContain("LR1121");
+    for (const b of ui) expect(b.screen, b.id).toMatch(/screen yet.*not a fault\.$/);
     for (const n of [V3, V4]) expect(boardUi(n.name)?.antenna === undefined).toBe(n === V3);
     const find = (q: string) => searchBoards(ui, q).map((b) => b.id);
     expect(find("v4r8")).toEqual(["heltec-v4r8"]);
     expect(find("tbeam")).toEqual(["lilygo-tbeam-1w", "lilygo-tbeam-supreme"]);
     expect(find("g2")).toEqual(["station-g2"]);
-    for (const b of ui) expect(b.notes?.join(" "), b.id).not.toContain("\u2014");
+    for (const b of ui) {
+      expect([...(b.notes ?? []), b.screen].join(" "), b.id).not.toContain("\u2014");
+    }
   });
 });

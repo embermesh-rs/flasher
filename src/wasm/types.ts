@@ -67,6 +67,8 @@ export interface BoardPage {
   antenna: string | null;
   connect: string | null;
   downloadMode: string | null;
+  /** About a built-in screen the firmware does not drive; null: no note. Absent in an older em-web. */
+  screen?: string | null;
   /** All empty for the nRF54L15 (a WebUSB probe). */
   ports: BoardPorts;
   /** nRF52840 only, null elsewhere. */

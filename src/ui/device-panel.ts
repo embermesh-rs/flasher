@@ -87,6 +87,8 @@ export function connectParts(
   host: HTMLElement,
   board: UiBoard,
   deps: Pick<DevicePanelDeps, "connection" | "onConnect">,
+  /** Notes of one view only, shown after the board's. */
+  extra: readonly string[] = [],
 ): { notes: HTMLElement | null; button: HTMLElement; result: Child[]; missing: HTMLElement } {
   const c = deps.connection;
   const button = h(
@@ -102,7 +104,7 @@ export function connectParts(
   button.addEventListener("click", () => {
     deps.onConnect();
   });
-  const notes = board.notes ?? [];
+  const notes = [...(board.notes ?? []), ...extra];
   return {
     notes:
       notes.length === 0
@@ -144,7 +146,8 @@ export function untestedWarning(board: UiBoard, releaseTag: string | null, what:
 /** The notes of the board and the Connect button, until the node is connected. */
 function beforeConnect(host: HTMLElement, board: UiBoard, deps: DevicePanelDeps): HTMLElement {
   const c = deps.connection;
-  const parts = connectParts(host, board, deps);
+  const screen = board.screen === undefined ? [] : [board.screen];
+  const parts = connectParts(host, board, deps, screen);
   return h(
     "div",
     { class: "prep" },
